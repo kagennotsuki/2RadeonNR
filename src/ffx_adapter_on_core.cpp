@@ -243,17 +243,10 @@ static void MarqueeDraw(ID3D12Resource* color, ID3D12GraphicsCommandList* cl, UI
 }
 // 本帧 desc（给 trampoline 用；核心在同一调用栈里同步回调）
 static thread_local const ffxDispatchDescUpscale* g_pending = nullptr;
-static thread_local const ffxDispatchDescUpscale* g_a3Override = nullptr;
 
-// Legacy callers still pass a 72-byte CoreParams packet. Only A3's typed bridge
-// opts in to a complete replacement; it never reinterprets those legacy bytes.
-static int RealDispatchTrampoline(void* ctx, void* cmdList, const void* params) {
+static int RealDispatchTrampoline(void* ctx, void* /*cmdList*/, const void* /*params*/) {
     if (!g_real.Dispatch || !g_pending) return FFX_API_RETURN_ERROR;
-    const auto* d = params && params == g_a3Override ? g_a3Override : g_pending;
-    if (d == g_a3Override && (d->commandList != cmdList || cmdList != g_pending->commandList ||
-        d->output.resource != g_pending->output.resource || d->header.pNext != g_pending->header.pNext))
-        return FFX_API_RETURN_ERROR_PARAMETER;
-    return (int)g_real.Dispatch((ffxContext*)ctx, &d->header);
+    return (int)g_real.Dispatch((ffxContext*)ctx, &g_pending->header);
 }
 static bool ToD3D12State(uint32_t ffx, D3D12_RESOURCE_STATES& out) {
     switch (ffx) {
@@ -278,37 +271,6 @@ static AdapterResource ToAdapterRes(const FfxApiResource& src) {
     r.resource = src.resource;
     if (src.resource) r.valid = ToD3D12State(src.state, r.state);
     return r;
-}
-
-extern "C" int AdapterDispatchA3(void* ctx, const AdapterFrameDesc* d) {
-    if (!g_real.Dispatch || !g_pending || !d || d->nativeSize != sizeof(ffxDispatchDescUpscale))
-        return FFX_API_RETURN_ERROR_PARAMETER;
-    ffxDispatchDescUpscale rebuilt{};
-    memcpy(&rebuilt, d->nativeStorage, sizeof(rebuilt));
-    rebuilt.header = g_pending->header;
-    rebuilt.commandList = d->commandList;
-    rebuilt.output = g_pending->output;
-    auto patchRes = [](FfxApiResource& dst, const AdapterResource& src, bool isComposed) {
-        if (src.resource) {
-            dst.resource = src.resource;
-            dst.state = FFX_API_RESOURCE_STATE_COMMON;
-            if (isComposed) dst.description.usage |= FFX_API_RESOURCE_USAGE_UAV;
-        } else {
-            dst.resource = nullptr;
-        }
-    };
-    patchRes(rebuilt.color, d->color, d->colorComposed);
-    patchRes(rebuilt.motionVectors, d->motionVectors, false);
-    patchRes(rebuilt.depth, d->depth, false);
-    patchRes(rebuilt.exposure, d->exposure, false);
-    patchRes(rebuilt.reactive, d->reactive, false);
-    patchRes(rebuilt.transparencyAndComposition, d->transparencyAndComposition, false);
-    rebuilt.reset = d->reset;
-    const auto* saved = g_a3Override;
-    g_a3Override = &rebuilt;
-    const int rc = RealDispatchTrampoline(ctx, rebuilt.commandList, &rebuilt);
-    g_a3Override = saved;
-    return rc;
 }
 
 // 核心 layout（RE2 实测）：q[0]=color q[1]=mv q[2]=depth q[5]=output

@@ -1,5 +1,6 @@
-# Build outputs
+# Build outputs and local scratch backups
 out/
+backups/
 build/
 bin/
 *.obj
@@ -15,7 +16,8 @@ bin/
 *.cache
 aco-cache/
 model/
-shaders/
+/shaders/
+!src/vulkan/shaders/
 
 # Editor / OS clutter
 .vs/

@@ -1,3 +1,3 @@
-LIBRARY cogpu_nr
+LIBRARY cogpu_nr.asi
 EXPORTS
     InitializeASI

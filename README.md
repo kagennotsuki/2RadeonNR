@@ -1,17 +1,19 @@
-# CoGPU-For-FSRtoAMD
+# 2RadeonNR（原 CoGPU-For-FSRtoAMD）
 
-**使用 FSR/OptiScaler 注入游戏采集帧数据，交由 AMD 副卡进行神经渲染（NR）后再跨卡回传合成的双 A 卡协同方案。**
+> 项目已更名为 **2RadeonNR**；仓库内部分内部文件名与标识符（如 `cogpu_nr.asi`、`cogpu_nr_vk.asi`、`CoGPU Vulkan` 等）将在下一轮代码整理中逐步迁移，当前版本使用说明仍按现有文件名标注。
 
-本仓库对应已验收冻结定版 **`基于mochizuki的FSR跨卡NR-20261121`**（OptiScaler ASI 插件 + `DLSSNR-AMD v0.0.9` 纯净核心 + 无 ReShade 直连 DXGI Present 抓帧），在 **Cyberpunk 2077（主卡 RX 7900 XT + 副卡 RX 9070 XT）** 上完成双形态实机验收。
+**基于 OptiScaler / FSR 注入采集游戏渲染帧数据，由 AMD 副卡独立执行 Neural Radiance（NR）推理、上采样与合成，并通过 DComp 透明覆盖层直接呈现在副卡显示器上的双卡协同方案。**
+
+本版（`v2026.12.02`）已全面升级至 `DLSSNR-AMD 0.1.0-hotfix` 无头核心，同时支持 **DX12（如《赛博朋克 2077》）** 与 **Vulkan（如《明日方舟：终末地》）** 双图形 API，并已全线收敛为**神经卡 DComp 直接出画架构**（零 UI 穿帮、不篡改游戏原版超分输入输出）。
 
 ---
 
 ## 致谢与项目起源 / Acknowledgments & Inspiration
 
 - **核心神经渲染运行时参考**：[**mochizuki0323 / DLSSNR-AMD**](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases)（MIT License）
-  - 本项目副卡端神经网络推理核心基于 `mochizuki0323/DLSSNR-AMD` **v0.0.9**，并通过 `src/stage1_dlssnr_core/` 中的剥离脚本在编译期禁用单卡 `NR Control` DXGI Hook 与 `D3D12Passthrough`，生成专供跨卡调度的无头 `dlssnr_core.dll`（保留 ACO 模式、4 套模型热切换、INT4 优化档位、16/32-bit 历史精度与 Style Grade）。
+  - 本项目副卡端神经网络推理核心基于 `mochizuki0323/DLSSNR-AMD` **0.1.0-hotfix**（提交 `c538883e79d0b13601f7ddd0d5e6e231bb619aa9`），通过 `src/stage1_dlssnr_core/build_dlssnr_core_010.py` 剥离单卡 Hook，生成专供跨卡调度的无头 `dlssnr_core.dll`（同时保留 `build_dlssnr_core_009.py` 供历史回溯）。
 - **最初架构思路启发**：[**maohgad-web / Neural-coprocessor**](https://github.com/maohgad-web/Neural-coprocessor)（MIT License）
-  - 本项目“渲染主卡负责常规光栅/超分、第二张 GPU 作为协处理器执行终端神经后处理再合回展示”的跨卡协同分工思想最初受 `Neural-coprocessor (MGPU Bridge)` 启发，并在此基础上彻底重写为面向 AMD 副卡、D3D12↔Vulkan 共享句柄零拷贝中转及 FSR/OptiScaler 帧生命周期同步的原生实现。
+  - “渲染主卡负责常规光栅/超分、第二张 GPU 作为协处理器执行终端神经后处理与呈现”的双卡协作思想最初受其启发，并重构为面向 AMD 副卡、D3D12↔Vulkan 共享句柄零拷贝与 DComp 直出的原生实现。
 - **社区协议与协作参考**：[**TheAutomatic / dlss-5-amd-project**](https://github.com/TheAutomatic/dlss-5-amd-project)
   - 参见下方“开源协议与上游回馈授权”。
 
@@ -19,22 +21,21 @@
 
 ## 核心特性 / Features
 
-- **无需 ReShade / `finalimg.addon64`**：
-  - 通过 **OptiScaler ASI 插件 (`OptiScaler/plugins/cogpu_nr.asi`)** 接管游戏 NGX / FSR3.1+ 输入并挂载 DXGI Factory / SwapChain `Present` / `Present1` 直接抓帧。
-  - 同时保留不依赖 OptiScaler 的独立 **`amd_fidelityfx_upscaler_dx12.dll`** FFX 代理构建路径。
-- **A / B 双运行形态实时热切换（快捷键 `F3`）**：
-  - **A 形态（由【游戏卡】负责呈现最终画面 · A3 同帧合成 + 超分）**：主卡采集 Color / MV / Depth 传给副卡推理，答案回传后在同帧资源与真实超分器内合成并由游戏主卡直接呈现（副卡来不及出新帧时在缓存窗内平滑复用最近完成帧）。
-  - **B 形态（由【神经卡】负责呈现最终画面 · 4K 后置 DComp 覆盖 + 直连抓帧）**：主 SwapChain 提交前直连抓取 `PRESENT` 后缓冲送副卡完成合成，最终画面由神经卡经独立 DComp 透明覆盖层呈现（`Del` 菜单顶部实时显示当前运行形态与呈现显卡，支持一键切换）。
-- **可热切换 NR 推理分辨率倍率（NR Scale · 移植自 mochizuki）**：
-  - 支持在 `Del` 菜单内直接切换 `固定 1080p`、`50% / 67% / 75% / 100% 渲染分辨率`、`固定 720p / 900p / 1440p / 4K (3840x2160)` 共 9 档（默认保持经典 `1080p`），自动安全排空双卡队列并重建跨卡共享资源与 0.0.9 会话（`F7 / F8` 跑马灯与三横带诊断已在 A/B 双形态统一关闭）。
-- **GPU 预处理闭环实装（`[Preprocess]`）**：
-  - 在 `DownCS` / `kBformDS` 与 `ResidCS` / `kBformResid` 计算着色器内直接实现前向/逆向预处理闭环，支持预处理总开关、逆色调映射开关（`Inverse`）、曝光模式/EV 补偿、色调曲线（`none / neutral / reinhard / filmic / gt / aces / agx`）、中灰对比度与饱和度调节（SDR 与 HDR 统一采用 `PpResolveHdrDelta` 的 `PrepSafeRatio` + `log2` 亮度/色度限幅保护，并保留 BT.2020 宽色域零偏恒等保护），并双向同步 `dlssnr-amd.ini` 与 `xess_proxy.saved.ini`。
-- **完整 HDR10 PQ / scRGB 管线支持（A & B 双形态）**：
-  - 支持游戏内 `HDR10 PQ` (`R10G10B10A2_UNORM` / ST.2084) 与 `scRGB` (`RGBA16F`) 自动识别、线性归一化喂图及双形态无损彩色/高亮峰值还原。
-- **多遍快速叠层与深度全链路接入 (`Passes fast` · `DLSSNR-AMD v0.0.9`)**：
-  - 在神经卡单次 `dlssnr_core` 推理下等效 `2 ~ 8` 遍 DLSS5 叠层：支持 `Interleaved`（每槽位独立 NGX 历史句柄、完整 `R32F` 深度打包接入 `DLSSNR.Depth` 与 Depth 3 件套抗重影、6 级 Push-Pull 与末帧直出保护，且第 2 遍起 `LocalTone` 遵循上游归零以避免多次局域色调压扁发灰）、`Extrapolation`、`Feedback`、`Hybrid` 与 `Edit strength` 共 5 种模式（开启时核心统一使用 `RGBA16F`，A/B 双形态与 SDR/HDR 全共用）。
-- **完整菜单控制与配置持久化（快捷键 `Del`）**：
-  - 0.0.9 网络模型热切换（`CC_SMALL_FP8_EXPERIMENTAL` / `CC_SMALL_FP8` / `CC_SILVER_AARDWOLD_OPTIMIZED` / `CC_SILVER_AARDWOLD`）、优化档位、16/32-bit 历史精度、Style Grade、NR Scale、Intensity/Style/LocalTone/LocalStruct/SkinStruct 控制与保存/撤销/恢复默认按钮。
+- **DX12 + Vulkan 双图形 API 原生支持**：
+  - **DX12 路线**：OptiScaler ASI 插件 (`OptiScaler/plugins/cogpu_nr.asi`) + 备选独立 FFX 代理 (`amd_fidelityfx_upscaler_dx12.dll`)；
+  - **Vulkan 路线**：OptiScaler Vulkan Provider (`OptiScaler/plugins/cogpu_nr_vk.asi`) + 独立 Worker (`cogpu_vulkan_worker.dll`)，支持 DXCore / Vulkan LUID 双卡选卡，并已内置 Unity Vulkan 引擎的 `MV / Depth / Jitter` Y 轴垂直翻转修复与失焦覆盖层保留开关。
+- **纯神经卡 DComp 直出架构（移除旧回传形态）**：
+  - 彻底移除旧回传超分与重投影实验分支，超分钩子仅提取当前帧 `MV`、`Depth`、曝光与 HDR 信息给神经卡，游戏主卡原版超分与 UI 零干扰；
+  - **双卡显示器摆放提示**：游戏窗口请放在**神经副卡直连显示器**上，避免 Windows DWM 跨卡回拷 4K 画面。
+- **接入 `DLSSNR-AMD 0.1.0-hotfix` 双处理方式与原始 HDR 管线**：
+  - 菜单可直接切换 **CoGPU 现行处理 / `wilsjo2` / `RenoDX`**，支持 `HDR10 PQ` 与 `scRGB FP16` 原始 HDR 输入输出及 Windows SDR 白点查询；
+  - 新增 `CC_SMALL_FP8_OPTIMIZED`、逐模型 `Layers` 优化档位、`Style Grade` Acceleration、`Interleaved 预设 2 (低频稳定)`，以及 `Pre history / Post history / New noise every frame` 时域与引导控制。
+- **P1–P6 防闪烁与画质稳定核心**：
+  - 修正 `DepthInverted` 标志位、`+Inf → 65504.0` 高亮保护、NGX MV/Depth 子矩形与独立 X/Y 轴缩放、250 ms 陈旧历史清零、动态分辨率防抖、10%–90% 截尾直方图自动曝光、3×3 细节时域稳定与 SDR/HDR 低阈值黑位恢复。
+- **全汉化可折叠独立菜单 & 安全交互**：
+  - DX12（默认 `Del`）与 Vulkan（默认 `End`）共用全中文可折叠独立面板；支持单键重绑热键并持久化至 `xess_proxy.saved.ini`；
+  - 默认启动关闭 NR（`xess_proxy.nrstart.txt = 0`），进游戏后按 `F10`（DX12）/ `Page Down`（Vulkan）开启；
+  - 关闭菜单时自动恢复游戏原有 `ClipCursor` 鼠标窗口锁定框（兼容 Unity 单点锁框）。
 
 ---
 
@@ -42,78 +43,89 @@
 
 ```text
 CoGPU-For-FSRtoAMD/
-├── src/                         # 核心源码（C++/HLSL/NGX Feature18 适配/A2-A3 环形同步）
-│   └── stage1_dlssnr_core/      # DLSSNR-AMD v0.0.9 无头 dlssnr_core.dll 剥离与构建脚本
-├── third_party/                 # Dear ImGui v1.90.9 (MIT) & MinHook (BSD-2-Clause)
-├── scripts/                     # 便携式本地一键编译脚本（ASI 插件 & 独立 FFX 代理）
-├── configs/                     # xess_proxy.* 开关配置、Add4K HLSL 与 dlssnr-amd.ini
-├── prebuilt/                    # 自研编译成品（cogpu_nr.asi / dlssnr_core.dll / 备选 FFX DLL）
-├── verification/                # SHA256 指纹清单 (fingerprints.tsv) 与定版实机验收日志快照
+├── src/                         # 核心源码（C++/HLSL/NGX Feature18 适配/DX12 & Vulkan 双端）
+│   ├── vulkan/                  # Vulkan Provider、Compute 打包桥与独立菜单界面
+│   └── stage1_dlssnr_core/      # DLSSNR-AMD 0.0.9 / 0.1.0-hotfix 无头 dlssnr_core.dll 构建与资产脚本
+├── third_party/                 # Dear ImGui v1.90.9 (MIT)、MinHook、OptiScaler Plugin SDK、DLSSNR-AMD Vulkan 许可
+├── scripts/                     # 一键编译脚本（DX12 ASI / FFX 代理 / Vulkan Provider & Worker / SPIR-V）
+├── configs/                     # xess_proxy.* 开关配置与 dlssnr-amd.ini
+├── prebuilt/                    # 自研编译成品（DX12 ASI / FFX 代理 / Vulkan Provider & Worker / dlssnr_core.dll）
+├── verification/                # SHA256 指纹清单 (fingerprints.tsv) 与双卡互操作探针
 ├── LICENSE                      # PolyForm Noncommercial 1.0.0 + 上游项目 MIT 协作回馈授权
 └── THIRD_PARTY_NOTICES.md       # 第三方组件与上游致谢声明
 ```
 
-> **为什么仓库里不包含 `dxgi.dll` 与 `dlssnr-amd/*.bin`？**
-> 1. `DLSSNR-AMD v0.0.9` 的神经网络权重包（`CC_SILVER_AARDWOLD*.bin`、`CC_SMALL_FP8*.bin`）单个体积达 `114 ~ 148 MB`，超过 GitHub 单文件 `100 MB` 的 Git 硬限制；
-> 2. **OptiScaler** 采用 **GPL-3.0** 协议，本仓库坚持**仅提供自研代码及自身构建产物，不捆绑分发上游闭源 SDK 或 GPL 二进制文件**。请按下述步骤从各自官方页面获取。
-
 ---
 
-## 部署方法 / Installation (Cyberpunk 2077 / DX12 FSR Games)
+## 部署方法 / Installation
 
-前置准备：**清理旧残留** —— 确认游戏 `.exe` 目录（如 `Cyberpunk 2077\bin\x64\`）内**没有**旧版 ReShade `dxgi.dll`、`finalimg.addon64` 或此前手工替换过的 `amd_fidelityfx_upscaler_dx12.dll`（如有请先还原游戏原版），并在 **Windows 图形设置** 中将游戏主程序指定给**主渲染显卡**（如 RX 7900 XT）。
+前置准备：在 **Windows 图形设置** 中将游戏 `.exe` 设为**主渲染显卡**，**并将游戏窗口放在【神经副卡】直连的显示器上**；清理游戏目录中残留的旧版 ReShade `dxgi.dll` 或 `finalimg.addon64`。
 
-### 方式一：基于 `mochizuki DLSSNR-AMD 0.0.9` 一键安装（推荐，无需单独下载 OptiScaler）
+### 一、DX12 游戏（如《赛博朋克 2077》）
 
-> `DLSSNR-AMD 0.0.9` 官方发行压缩包内已自带适配验证过的 `OptiScaler`（`v10.0.0-pre1 / nightly-20261030`）、配置与 `install.bat` 安装器。
+1. **准备 OptiScaler 与模型权重**：
+   - 使用 `mochizuki0323/DLSSNR-AMD 0.1.0-hotfix` 安装器（选择 OptiScaler 路线并导入自备 `nvngx_dlssnr.dll`）或手工放入 OptiScaler Nightly（`dxgi.dll`）与配套 `dlssnr-amd\` 目录；
+   - 进入 `<游戏.exe目录>\OptiScaler\plugins\`，**删除单卡版 `dlssnr-amd.asi`**（必须删除避免冲突）。
+2. **覆盖本仓库 Release 产物**：
+   - `core/dlssnr_core.dll` → `<游戏.exe目录>\dlssnr_core.dll`
+   - `dx12/cogpu_nr.asi` → `<游戏.exe目录>\OptiScaler\plugins\cogpu_nr.asi`
+   - `configs/dlssnr-amd.ini`、`configs/xess_proxy.gpu.txt`、`configs/xess_proxy.nrstart.txt` → `<游戏.exe目录>\`
+3. **核对 `OptiScaler.ini`**：
+   ```ini
+   [Upscalers]
+   Dx12Upscaler = ffx
+   [Plugins]
+   LoadAsiPlugins = true
+   [Spoofing]
+   Dxgi = false
+   [FrameGen]
+   Enabled = false
+   ```
+   *(若未使用 OptiScaler，可仅用 `ffx/amd_fidelityfx_upscaler_dx12.dll` 配合 `core/dlssnr_core.dll` 替换支持 FSR 3.1+ 的外置 DLL，勿与 ASI 混用。)*
 
-1. **用 mochizuki 安装器打底**：从 [**mochizuki0323 / DLSSNR-AMD v0.0.9 Releases**](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases) 下载 Windows 包并解压，运行 `install.bat`，按提示选择 **OptiScaler** 路线并导入你自备的 `nvngx_dlssnr.dll`，将游戏目标指向游戏 `.exe` 目录（会自动配齐 `dxgi.dll`、`OptiScaler\`、`dlssnr-amd\` 权重模型目录并启用 `LoadAsiPlugins=true`）。
-2. **删除单卡版插件（关键）**：进入 `<游戏目录>\OptiScaler\plugins\`，**删除单卡版 `dlssnr-amd.asi`**（必须删除，避免与本项目的跨卡插件冲突）。
-3. **覆盖本项目压缩包**：从本仓库 [**Releases**](https://github.com/kagennotsuki/CoGPU-For-FSRtoAMD/releases) 下载 `CoGPU-For-FSRtoAMD-*.zip`，解压覆盖到游戏 `.exe` 同目录（含 `dlssnr_core.dll`、`OptiScaler/plugins/cogpu_nr.asi` 及全套 `xess_proxy.*` / `dlssnr-amd.ini`）。
-4. **核对双卡与 OptiScaler 参数**：
-   - `xess_proxy.gpu.txt` **默认已全部注释（纯自动识别）**：插件会自动排除**游戏主卡 LUID** 与微软软件渲染器，**同型号双卡**也能直接选中另一张副卡，一般无需修改；若机箱内有 3 张及以上独显想人工钉死某一张，再取消对应行注释（支持 `nr=dev:` / `nr=luid:<hi>:<lo>` / `nr=sub:<SubSysId>` / `nr=idx:<序号>`）；
-   - 打开 `OptiScaler.ini` 确认以下三项（`LoadAsiPlugins=true` 已由安装器设置，请重点检查后两项）：
-     ```ini
-     [Plugins]
-     LoadAsiPlugins=true
-     [Spoofing]
-     Dxgi=false
-     [FrameGen]
-     Enabled=false
-     ```
+### 二、Vulkan 游戏（如《明日方舟：终末地》）
 
-### 方式二：从 OptiScaler 仓库单独手工安装（仅当你想使用其它版本 OptiScaler 时）
-
-1. 从 [**OptiScaler Nightly (`v10.0.0-pre1` · 实测 `nightly-20261030` / commit `e7e3872d`)**](https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261030)（[上游主仓库](https://github.com/optiscaler/OptiScaler)；旧 `0.7.x` 稳定版菜单样式不同且缺少配套 ASI 宿主支持）下载后解压至游戏 `.exe` 目录，运行 `setup_windows.bat` 选择以 **`dxgi.dll`** 注入。
-2. 从 [**mochizuki0323 / DLSSNR-AMD v0.0.9 Releases**](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases) 提取或放入 `dlssnr-amd\` 模型与着色器目录（含 `CC_*.bin`、`aco/`、`shaders/`）。
-3. 解压覆盖本仓库 Release 压缩包，并按方式一步骤 4 核对 `xess_proxy.gpu.txt` 与 `OptiScaler.ini` 三项参数。
+1. **准备宿主与权重**：在游戏 `.exe` 目录准备好支持 CoGPU Vulkan Present 扩展的 OptiScaler 宿主，以及配套 `dlssnr-amd\` 目录（含 `CC_*.bin` 与 `shaders/wilsjo2/`）。
+2. **覆盖本仓库 Release 产物**（`cogpu_nr_vk.asi` 与 `cogpu_vulkan_worker.dll` 必须成对替换）：
+   - `core/dlssnr_core.dll` → `<游戏.exe目录>\dlssnr_core.dll`
+   - `vulkan/cogpu_vulkan_worker.dll` → `<游戏.exe目录>\cogpu_vulkan_worker.dll`
+   - `vulkan/cogpu_nr_vk.asi` → `<游戏.exe目录>\OptiScaler\plugins\cogpu_nr_vk.asi`
+   - `configs/dlssnr-amd.ini`、`configs/xess_proxy.gpu.txt`、`configs/xess_proxy.nrstart.txt` → `<游戏.exe目录>\`
+3. **核对 `OptiScaler.ini`**：`[Plugins] LoadAsiPlugins=true`、`[Upscalers] VulkanUpscaler=CoGPU Vulkan`。
 
 ---
 
 ## 快捷键与菜单 / Hotkeys
 
-| 按键 | 功能 | 说明 |
-|---|---|---|
-| **`Insert`** | OptiScaler 菜单 | 切换超分后端、查看输入与性能叠加 |
-| **`Del`** | 跨卡 NR 参数菜单 | 模型热切换、强度/风格控制、GPU 预处理与存档持久化 |
-| **`F3`** | 切换 **A 形态 ↔ B 形态** | A3 同帧合成 与 B-4K 独立窗口叠加层热切换 |
-| **`F10`** | 开启 / 关闭跨卡 NR | 运行时总开关 |
+| 适用路线 | 默认按键 | 功能 | 说明 |
+|---|---|---|---|
+| **通用** | `Insert` | OptiScaler 菜单 | 切换超分后端与查看基础信息 |
+| **通用** | `Ctrl + F11` | 循环切换 NR 模型 | 在 `dlssnr-amd.ini` `[Network] Hotkey` 可改 |
+| **DX12** | `Del` | CoGPU NR 独立菜单 | 调节模型 / 处理方式 / 强度 / 多遍叠层 / HDR / 预处理（可单键改绑） |
+| **DX12** | `F10` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
+| **Vulkan** | `End` | CoGPU NR 独立菜单 | 同上（可单键改绑） |
+| **Vulkan** | `Page Down` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
 
 ---
 
 ## 本地从源码编译 / Building from Source
 
-前置要求：**Windows + Visual Studio 2022 (Build Tools / Community with C++ x64) + Windows SDK**。
+前置要求：**Windows + Visual Studio 2022 (Build Tools / Community C++ x64) + Windows SDK**（Vulkan 路线还需传递 `-VulkanInclude` 指向 Vulkan Headers `include\`）。
 
 ```powershell
-# 编译 OptiScaler ASI 插件 (输出 out/asi/cogpu_nr.asi)
+# DX12 OptiScaler ASI 插件
 powershell -ExecutionPolicy Bypass -File .\scripts\build_cogpu_asi.ps1
 
-# 编译备选独立 FFX 代理 DLL (输出 out/ffx/amd_fidelityfx_upscaler_dx12.dll)
+# DX12 独立 FFX 代理 DLL
 powershell -ExecutionPolicy Bypass -File .\scripts\build_ffx_proxy.ps1
+
+# Vulkan SPIR-V 着色器 + Provider + Worker
+python .\scripts\build_vk_shaders.py
+powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_provider.ps1 -VulkanInclude <VulkanHeadersInclude>
+powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -VulkanInclude <VulkanHeadersInclude>
 ```
 
-若需从 `mochizuki0323/DLSSNR-AMD v0.0.9` 上游源码重新剥离编译无头 `dlssnr_core.dll`，请参考 `src/stage1_dlssnr_core/build_dlssnr_core_009.py` 与 `nr_clean_ngx_stubs.cpp`（需对应 MinGW-w64 GCC 工具链与 Vulkan Headers）。
+0.1.0-hotfix 无头核心 `dlssnr_core.dll` 构建请参考 `src/stage1_dlssnr_core/build_dlssnr_core_010.py` 与 `prepare_assets_010.ps1`。
 
 ---
 
@@ -123,9 +135,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_ffx_proxy.ps1
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/cogpu_nr.asi` | `1,264,128` | `BEA7008CBA3F9CAC91C3B3F7FCB3BFCA5412A9F9717DE46E33AB1CFBEB2DFDD1` |
-| `prebuilt/dlssnr_core.dll` | `6,035,547` | `89CBA727B4440EA99F74354DB866285C3498044DFB43EF8E905EF4ECAF617642` |
-| `prebuilt/standalone_ffx_proxy/amd_fidelityfx_upscaler_dx12.dll` | `1,232,896` | `1A501EFC2C1F8D9D5F7DC4BC680254F24F7498254AC676CBD7C050AB211FB581` |
+| `prebuilt/OptiScaler/plugins/cogpu_nr.asi` | `1,135,616` | `F5CAD14A5CB19FD5A89DDFF6ECF448A72EACE05E1048CCD825A9A02781D20991` |
+| `prebuilt/dlssnr_core.dll` | `6,477,154` | `CBAA4C1D00A0202167F3155A087DDD00836859E0518B4174B30619972C246462` |
+| `prebuilt/standalone_ffx_proxy/amd_fidelityfx_upscaler_dx12.dll` | `1,090,048` | `3A62D53095ECFCC5340AE2C5BB8193F9B9F9BEC2A286C272E6882768D0479739` |
+| `prebuilt/vulkan/cogpu_nr_vk.asi` | `280,576` | `547D62C89AD7943CB58490F6FE7F11986FC8FE7E22CC3B0E4E344B855C9D325D` |
+| `prebuilt/vulkan/cogpu_vulkan_worker.dll` | `1,139,200` | `6571571CEC3FAB8BAFD14040B812BEE3C967B0379910984307FD8FED890F2455` |
 
 ---
 
@@ -133,4 +147,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_ffx_proxy.ps1
 
 - 本仓库原创源码、适配层与配置默认采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 发布：**允许个人学习、研究、修改与非商业使用；禁止任何形式的商业倒卖、付费整合包或收费代装。**
 - **上游双向协作特别授权**：为便于技术交流与上游回馈，作者 `kagennotsuki` 在 [`LICENSE`](LICENSE) 中明确向 **[mochizuki0323 / DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)** 与 **[TheAutomatic / dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-project)** 的维护者与官方仓库额外授予 **MIT License** 权限，可直接复用、适配或向上游合入本仓库中的原创代码与补丁。
-- 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`）及外部运行依赖（`OptiScaler`、`DLSSNR-AMD`、`Neural-coprocessor`）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`）及外部运行依赖（`OptiScaler`、`DLSSNR-AMD`、`Neural-coprocessor`）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

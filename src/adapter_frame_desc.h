@@ -40,6 +40,11 @@ struct AdapterFrameDesc {
     bool autoExposure = false;
     bool isPq = false;
     bool depthInverted = true;
+    uint32_t mvSubrectX = 0, mvSubrectY = 0, mvSubrectW = 0, mvSubrectH = 0;
+    uint32_t depthSubrectX = 0, depthSubrectY = 0, depthSubrectW = 0, depthSubrectH = 0;
+    float mvScaleX = 0.0f;
+    float mvScaleY = 0.0f;
+    bool mvLowRes = true;
     float preExposure = 1.0f;
     float exposureScale = 1.0f;
     int okCode = 0;
@@ -48,4 +53,3 @@ struct AdapterFrameDesc {
     alignas(16) uint8_t nativeStorage[1024]{};
 };
 
-extern "C" int AdapterDispatchA3(void* ctx, const AdapterFrameDesc* d);

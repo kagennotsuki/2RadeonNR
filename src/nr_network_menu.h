@@ -1,0 +1,186 @@
+#pragma once
+
+// Included by the DX12 and Vulkan worker builds after the common INI helpers.
+struct NrNetworkMenuState {
+    int model = 0;
+    int silverLayers = 3;
+    int smallLayers = 0;
+    int residency = 0;
+    int precision = 0;
+    bool styleGrade = true;
+    bool styleAcceleration = true;
+    bool motionWithoutDepth = true;
+    bool memoryGuard = false;
+    bool validStatus = false;
+    CoGpuNrStatus status{};
+};
+
+static constexpr const char* kNrModels010[] = {
+    "CC_SMALL_FP8_OPTIMIZED", "CC_SMALL_FP8",
+    "CC_SILVER_AARDWOLD_OPTIMIZED", "CC_SILVER_AARDWOLD",
+};
+static constexpr const char* kNrModelLabels010[] = {
+    "FP8 轻量优化版 (CC_SMALL_FP8_OPTIMIZED)",
+    "FP8 标准轻量版 (CC_SMALL_FP8)",
+    "Silver 精细优化版 (CC_SILVER_AARDWOLD_OPTIMIZED)",
+    "Silver 精细完全版 (CC_SILVER_AARDWOLD)",
+};
+static constexpr const char* kNrModels009[] = {
+    "CC_SMALL_FP8_EXPERIMENTAL", "CC_SMALL_FP8",
+    "CC_SILVER_AARDWOLD_OPTIMIZED", "CC_SILVER_AARDWOLD",
+};
+static constexpr const char* kNrModelLabels009[] = {
+    "FP8 实验轻量版 (CC_SMALL_FP8_EXPERIMENTAL)",
+    "FP8 标准轻量版 (CC_SMALL_FP8)",
+    "Silver 精细优化版 (CC_SILVER_AARDWOLD_OPTIMIZED)",
+    "Silver 精细完全版 (CC_SILVER_AARDWOLD)",
+};
+static constexpr const char* kNrResidency[] = {"auto", "resident", "offload", "minimal"};
+static constexpr const char* kNrResidencyLabels[] = {
+    "自动按需置换 (auto)",
+    "常驻显存 (resident)",
+    "卸载至内存 (offload)",
+    "最小显存占用 (minimal)",
+};
+
+static NrNetworkMenuState ReadNrNetworkMenu(bool updated) {
+    NrNetworkMenuState s;
+    std::string ini, value;
+    if (!IniReadAll(ModuleDir() + "dlssnr-amd.ini", ini)) return s;
+    const auto layers = [&](const char* section, const char* key, int fallback) {
+        if (!IniGetValue(ini, section, key, value)) return fallback;
+        static constexpr const char* words[] = {"quality", "balanced", "performance", "ultra performance"};
+        for (int i = 0; i < 4; ++i)
+            if (_stricmp(value.c_str(), words[i]) == 0 || value == std::to_string(i)) return i;
+        return fallback;
+    };
+    const auto flag = [&](const char* key, bool fallback) {
+        if (!IniGetValue(ini, "Network", key, value)) return fallback;
+        return value != "0" && _stricmp(value.c_str(), "false") != 0 &&
+               _stricmp(value.c_str(), "off") != 0 && _stricmp(value.c_str(), "no") != 0;
+    };
+    if (IniGetValue(ini, "Network", "Model", value)) {
+        const auto models = updated ? kNrModels010 : kNrModels009;
+        for (int i = 0; i < 4; ++i) if (_stricmp(value.c_str(), models[i]) == 0) s.model = i;
+    }
+    s.silverLayers = updated
+        ? layers(kNrModels010[2], "Layers", layers("Network", "OptimizedLayers", s.silverLayers))
+        : layers("Network", "OptimizedLayers", s.silverLayers);
+    s.smallLayers = layers(kNrModels010[0], "Layers", s.smallLayers);
+    if (s.smallLayers == 1) s.smallLayers = 0;
+    if (IniGetValue(ini, "Network", "Residency", value)) {
+        for (int i = 0; i < 4; ++i) if (_stricmp(value.c_str(), kNrResidency[i]) == 0) s.residency = i;
+    }
+    if (IniGetValue(ini, "Network", "History Precision", value)) {
+        s.precision = value == "32" || _stricmp(value.c_str(), "fp32") == 0 ||
+                      _stricmp(value.c_str(), "rgba32f") == 0 ? 1 : 0;
+    }
+    s.styleGrade = flag("Style Grade", true);
+    s.styleAcceleration = flag("Style Grade Acceleration", true);
+    s.motionWithoutDepth = flag("Motion Without Depth", true);
+    s.memoryGuard = flag("Memory Guard", false);
+    return s;
+}
+
+template <typename Combo, typename Checkbox, typename Slider, typename Note, typename Button>
+static void DrawNrNetworkMenu(Combo combo, Checkbox checkbox, Slider slider, Note note, Button button) {
+    const bool updated = NgxBackendHas010();
+    static bool previousVersion = updated;
+    static NrNetworkMenuState s = ReadNrNetworkMenu(updated);
+    if (previousVersion != updated || button("重读网络设置")) {
+        previousVersion = updated;
+        s = ReadNrNetworkMenu(updated);
+    }
+    if (updated) {
+        CoGpuNrStatus status{};
+        if (NgxBackendGetCoreStatus(status)) {
+            s.status = status;
+            s.validStatus = true;
+        }
+        if (s.validStatus) {
+            char line[240];
+            snprintf(line, sizeof(line), "实际模型: %s　请求: %s%s",
+                     s.status.running[0] ? s.status.running : "等待首帧",
+                     s.status.requested[0] ? s.status.requested : "—",
+                     (s.status.flags & kCoGpuNrBuilding) ? "（构建中）" : "");
+            note(line);
+            if (s.status.reason[0]) note(s.status.reason);
+        }
+    }
+    const auto put = [&](const char* section, const char* key, const std::string& value) {
+        if (IniSetValue(section, key, value)) return true;
+        note("保存 dlssnr-amd.ini 失败");
+        return false;
+    };
+    const auto models = updated ? kNrModels010 : kNrModels009;
+    const auto modelLabels = updated ? kNrModelLabels010 : kNrModelLabels009;
+    int m = s.model;
+    if (combo("NR 网络模型", m, modelLabels, 4) && m >= 0 && m < 4 &&
+        put("Network", "Model", models[m])) s.model = m;
+
+    static constexpr const char* levels[] = {"质量 (Quality)", "均衡 (Balanced)", "性能 (Performance)", "超级性能 (Ultra Performance)"};
+    static constexpr const char* smallLevels[] = {"质量 (Quality)", "性能 (Performance)", "超级性能 (Ultra Performance)"};
+    static constexpr int smallValues[] = {0, 2, 3};
+    if (updated && s.model == 0) {
+        if (s.validStatus && (s.status.flags & kCoGpuNrRdn3)) {
+            note("FP8 轻量优化版：当前显卡支持质量档 (Quality)。");
+        } else {
+            int level = s.smallLayers == 3 ? 2 : s.smallLayers == 2 ? 1 : 0;
+            if (combo("FP8 优化档位", level, smallLevels, 3) && level >= 0 && level < 3) {
+                const int modelId = level == 0 ? 3 : level == 1 ? 7 : 8;
+                if (s.validStatus && (s.status.unavailableModels & (1u << modelId))) {
+                    note("该档位不可用，请查看模型状态或内核日志。");
+                } else if (put(models[0], "Layers", std::to_string(smallValues[level]))) {
+                    s.smallLayers = smallValues[level];
+                }
+            }
+        }
+    }
+    if (s.model == 2) {
+        int level = s.silverLayers;
+        static constexpr int silverModelId[] = {4, 2, 5, 6};
+        if (combo("Silver 优化档位", level, levels, 4) && level >= 0 && level < 4) {
+            if (updated && s.validStatus && (s.status.unavailableModels & (1u << silverModelId[level]))) {
+                note("该档位不可用，请查看模型状态或内核日志。");
+            } else if (put(updated ? models[2] : "Network", updated ? "Layers" : "OptimizedLayers",
+                           std::to_string(level))) {
+                s.silverLayers = level;
+            }
+        }
+    }
+    int res = s.residency;
+    if (combo("模型显存驻留", res, kNrResidencyLabels, 4) && res >= 0 && res < 4 &&
+        put("Network", "Residency", kNrResidency[res])) s.residency = res;
+    static constexpr const char* precisions[] = {"16 位浮点 (RGBA16F)", "32 位浮点 (RGBA32F)"};
+    int precision = s.precision;
+    if (combo("时域历史精度", precision, precisions, 2) &&
+        put("Network", "History Precision", precision == 0 ? "16" : "32")) s.precision = precision;
+    const auto flag = [&](const char* label, const char* key, bool& target) {
+        bool checked = target;
+        if (checkbox(label, checked) && put("Network", key, checked ? "1" : "0")) target = checked;
+    };
+    flag("风格后分级", "Style Grade", s.styleGrade);
+    if (updated && s.styleGrade && s.validStatus && (s.status.flags & kCoGpuNrRdn4))
+        flag("风格后分级加速 (RDNA4)", "Style Grade Acceleration", s.styleAcceleration);
+    flag("历史采样仅用当前像素动态矢量（重启生效）", "Motion Without Depth", s.motionWithoutDepth);
+    if (NgxBackendHasOutputStatus()) flag("显存保护 (低显存防爆)", "Memory Guard", s.memoryGuard);
+    if (updated) {
+        bool pre = g_nrPreHistory.load(std::memory_order_relaxed);
+        float post = g_nrPostHistory.load(std::memory_order_relaxed);
+        bool noise = g_nrNewNoise.load(std::memory_order_relaxed);
+        if (checkbox("网络输入读取前帧历史", pre)) g_nrPreHistory.store(pre, std::memory_order_relaxed);
+        if (slider("网络输出历史混合", post, 0.0f, 1.0f)) g_nrPostHistory.store(post, std::memory_order_relaxed);
+        if (checkbox("每帧更新网络噪声种子", noise)) g_nrNewNoise.store(noise, std::memory_order_relaxed);
+    }
+    float mvX = g_nrMvMultiplierX.load(std::memory_order_relaxed);
+    float mvY = g_nrMvMultiplierY.load(std::memory_order_relaxed);
+    if (slider("NR 动态矢量 X 倍率", mvX, -2.0f, 2.0f)) g_nrMvMultiplierX.store(mvX, std::memory_order_relaxed);
+    if (slider("NR 动态矢量 Y 倍率", mvY, -2.0f, 2.0f)) g_nrMvMultiplierY.store(mvY, std::memory_order_relaxed);
+    static constexpr const char* depthModes[] = {"跟随游戏", "正向 Z", "反向 Z"};
+    int depthMode = g_nrDepthMode.load(std::memory_order_relaxed);
+    if (combo("NR 深度方向", depthMode, depthModes, 3))
+        g_nrDepthMode.store(depthMode, std::memory_order_relaxed);
+    bool required = g_nrRequireBMotion.load(std::memory_order_relaxed);
+    if (checkbox("B 形态缺少动态矢量时旁路 NR", required))
+        g_nrRequireBMotion.store(required, std::memory_order_relaxed);
+}

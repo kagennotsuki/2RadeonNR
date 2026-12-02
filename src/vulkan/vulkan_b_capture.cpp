@@ -1,0 +1,1037 @@
+#include "vulkan_present_host.h"
+#include "vulkan_present_copy.h"
+#include "vulkan_b_worker.h"
+#include "vulkan_compute.h"
+#include "vulkan_interop.h"
+#include "vulkan_shared_resources.h"
+#include "ffx_api_min.h"
+#include "../nr_hotkeys.h"
+
+#include <windows.h>
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace CoGpuVk {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+template<class Fn>
+Fn Proc(VkDevice device, PFN_vkGetDeviceProcAddr deviceProc, const char* name) {
+    return deviceProc ? reinterpret_cast<Fn>(deviceProc(device, name)) : nullptr;
+}
+
+template<class Fn>
+Fn Proc(const CoGpuVkPresentInfo& frame, const char* name) {
+    return Proc<Fn>(frame.device, frame.deviceProc, name);
+}
+
+struct WorkerApi {
+    decltype(&CoGpuVulkanBStartWithDevices) bStart{};
+    decltype(&CoGpuVulkanBSubmit) bSubmit{};
+    decltype(&CoGpuVulkanBPoll) bPoll{};
+    decltype(&CoGpuVulkanBSetVisible) bVisible{};
+    decltype(&CoGpuVulkanBSetPresentAllowed) bSetPresentAllowed{};
+    decltype(&CoGpuVulkanBPresented) bPresented{};
+    decltype(&CoGpuVulkanBStop) bStop{};
+
+    decltype(&CoGpuVulkanSelectMode) selectMode{};
+    decltype(&CoGpuVulkanShutdownAll) shutdownAll{};
+    decltype(&CoGpuVulkanGetNetDims) getNetDims{};
+    decltype(&CoGpuVulkanApplyRenderExtent) applyExtent{};
+    decltype(&CoGpuVulkanForgetRenderExtent) forgetExtent{};
+
+    decltype(&CoGpuVulkanGetParams) getParams{};
+    decltype(&CoGpuVulkanSetParams) setParams{};
+    decltype(&CoGpuVulkanDrawPluginTab) drawPluginTab{};
+    decltype(&CoGpuVulkanMenuInput) menuInput{};
+    decltype(&CoGpuVulkanGetHotkeys) getHotkeys{};
+    decltype(&CoGpuVulkanMenuPresent) menuPresent{};
+    decltype(&CoGpuVulkanMenuRelease) menuRelease{};
+
+    bool Load() {
+        wchar_t exe[32768]{};
+        const DWORD length = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+        if (!length || length == ARRAYSIZE(exe)) return false;
+        const auto dll = std::filesystem::path(exe).parent_path() / L"cogpu_vulkan_worker.dll";
+        HMODULE library = LoadLibraryExW(dll.c_str(), nullptr,
+                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!library) return false;
+        bStart = reinterpret_cast<decltype(bStart)>(GetProcAddress(library, "CoGpuVulkanBStartWithDevices"));
+        bSubmit = reinterpret_cast<decltype(bSubmit)>(GetProcAddress(library, "CoGpuVulkanBSubmit"));
+        bPoll = reinterpret_cast<decltype(bPoll)>(GetProcAddress(library, "CoGpuVulkanBPoll"));
+        bVisible = reinterpret_cast<decltype(bVisible)>(GetProcAddress(library, "CoGpuVulkanBSetVisible"));
+        bSetPresentAllowed = reinterpret_cast<decltype(bSetPresentAllowed)>(
+            GetProcAddress(library, "CoGpuVulkanBSetPresentAllowed"));
+        bPresented = reinterpret_cast<decltype(bPresented)>(GetProcAddress(library, "CoGpuVulkanBPresented"));
+        bStop = reinterpret_cast<decltype(bStop)>(GetProcAddress(library, "CoGpuVulkanBStop"));
+        selectMode = reinterpret_cast<decltype(selectMode)>(GetProcAddress(library, "CoGpuVulkanSelectMode"));
+        shutdownAll = reinterpret_cast<decltype(shutdownAll)>(GetProcAddress(library, "CoGpuVulkanShutdownAll"));
+        getNetDims = reinterpret_cast<decltype(getNetDims)>(GetProcAddress(library, "CoGpuVulkanGetNetDims"));
+        applyExtent = reinterpret_cast<decltype(applyExtent)>(GetProcAddress(library, "CoGpuVulkanApplyRenderExtent"));
+        forgetExtent = reinterpret_cast<decltype(forgetExtent)>(GetProcAddress(library, "CoGpuVulkanForgetRenderExtent"));
+        getParams = reinterpret_cast<decltype(getParams)>(GetProcAddress(library, "CoGpuVulkanGetParams"));
+        setParams = reinterpret_cast<decltype(setParams)>(GetProcAddress(library, "CoGpuVulkanSetParams"));
+        drawPluginTab = reinterpret_cast<decltype(drawPluginTab)>(GetProcAddress(library, "CoGpuVulkanDrawPluginTab"));
+        menuInput = reinterpret_cast<decltype(menuInput)>(GetProcAddress(library, "CoGpuVulkanMenuInput"));
+        getHotkeys = reinterpret_cast<decltype(getHotkeys)>(GetProcAddress(library, "CoGpuVulkanGetHotkeys"));
+        menuPresent = reinterpret_cast<decltype(menuPresent)>(GetProcAddress(library, "CoGpuVulkanMenuPresent"));
+        menuRelease = reinterpret_cast<decltype(menuRelease)>(GetProcAddress(library, "CoGpuVulkanMenuRelease"));
+        if (bStart && bSubmit && bPoll && bVisible && bStop &&
+            selectMode && shutdownAll && getNetDims && applyExtent && forgetExtent) {
+            return true;
+        }
+        FreeLibrary(library);
+        *this = {};
+        return false;
+    }
+};
+
+struct ColorLease {
+    VkDevice device{};
+    PFN_vkDestroyCommandPool destroyPool{};
+    PFN_vkDestroyFence destroyFence{};
+    VkCommandPool pool{};
+    VkCommandBuffer command{};
+    VkFence commandDone{};
+    ComPtr<ID3D12Resource> color;
+    ComPtr<ID3D12Fence> readyDx, retiredDx;
+    SharedImage sharedImage;
+    SharedFence readyVk, retiredVk;
+    uint64_t readyValue{};
+    uint64_t retiredValue{};
+    bool broken{};
+
+    ~ColorLease() {
+        if (commandDone) destroyFence(device, commandDone, nullptr);
+        if (pool) destroyPool(device, pool, nullptr);
+    }
+};
+
+struct PresentSemaphore {
+    VkDevice device{};
+    PFN_vkDestroySemaphore destroy{};
+    VkSemaphore handle{};
+
+    ~PresentSemaphore() {
+        if (handle) destroy(device, handle, nullptr);
+    }
+};
+
+struct SwapchainCapture {
+    VkDevice device{};
+    VkSwapchainKHR swapchain{};
+    uint32_t family{};
+    DXGI_FORMAT format{};
+    DXGI_COLOR_SPACE_TYPE colorSpace{};
+    std::vector<VkImage> images;
+    // Present waits follow the acquired image. Color copies have their own retirement fences.
+    std::vector<std::unique_ptr<PresentSemaphore>> presentSemaphores;
+    std::vector<std::unique_ptr<ColorLease>> colorSlots;
+    size_t colorSlotLimit{};
+    uint64_t busyCaptures{};
+    bool broken{};
+};
+
+struct CaptureState {
+    std::mutex mutex;
+    std::mutex bridgeMutex;
+    WorkerApi worker;
+    ComPtr<ID3D12Device> render, neural;
+    VkInstance instance{};
+    VkPhysicalDevice physical{};
+    VkDevice vkDevice{};
+    PFN_vkGetDeviceProcAddr deviceProc{};
+    VkDevice workerDevice{};
+    VulkanComputeBridge bridge;
+    std::unordered_map<void*, uint32_t> ffxCreateFlags;
+    std::vector<SwapchainCapture> swaps;
+    LogLine log{};
+    int frameNumber{};
+    int ffxFrameNumber{};
+    int lastBConsumedAuxFrame{-1};
+    bool lastBHadMv = false, lastBHadDepth = false;
+    VkSwapchainKHR boundBSwapchain = VK_NULL_HANDLE;
+    uint64_t ffxDispatches{};
+    bool nrEnabled{false};
+    bool bStarted{};
+    bool activeModeValid{};
+    bool activeNrOn{false};
+    uint32_t activeNetW{};
+    uint32_t activeNetH{};
+    uint32_t lastRenderW{};
+    uint32_t lastRenderH{};
+    void* lastFfxContext{};
+    std::array<uint32_t, 6> ffxShape{};
+    bool pageDownPressed{};
+    int hotkeyMenu{CoGpuDefaultMenuHotkey(true)};
+    int hotkeyNr{CoGpuDefaultNrHotkey(true)};
+    int prevNrVk{CoGpuDefaultNrHotkey(true)};
+    bool setupError{};
+
+    CaptureState() {
+        wchar_t exe[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            const auto ini = (std::filesystem::path(exe).parent_path() / L"xess_proxy.saved.ini").string();
+            CoGpuLoadHotkeysFromIni(ini, hotkeyMenu, hotkeyNr);
+            prevNrVk = hotkeyNr;
+        }
+    }
+
+    void Report(const char* operation, long result) const {
+        if (!log) return;
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char message[256]{};
+        std::snprintf(message, sizeof(message), "[CoGPU Vulkan %02u:%02u:%02u.%03u] %s result=0x%08lx",
+                      st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, operation, result);
+        log(message);
+    }
+
+    void Note(const char* detail) const {
+        if (!log) return;
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char message[256]{};
+        std::snprintf(message, sizeof(message), "[CoGPU Vulkan %02u:%02u:%02u.%03u] %s",
+                      st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, detail);
+        log(message);
+    }
+};
+
+CaptureState& State() {
+    static auto* state = new CaptureState;
+    return *state;
+}
+
+DXGI_FORMAT GetDxgiFormat(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+bool GetColorSpace(VkColorSpaceKHR space, DXGI_COLOR_SPACE_TYPE& result) {
+    if (space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        result = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        return true;
+    }
+    if (space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) {
+        result = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        return true;
+    }
+    if (space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        result = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        return true;
+    }
+    return false;
+}
+
+// Verbatim Windows SDR white level query from DLSSNR-AMD 0.1.0-hotfix (MIT, Copyright (c) 2026 mochizuki0323)
+// windows/src/pe/nr_asi_main.cpp:1894-1923
+float QueryWindowsSdrWhiteByDevice(const wchar_t* deviceName) {
+    if (!deviceName || !deviceName[0]) return 0.0f;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG result = ERROR_INSUFFICIENT_BUFFER;
+    UINT32 path_count = 0;
+    while (result == ERROR_INSUFFICIENT_BUFFER) {
+        UINT32 mode_count = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) return 0.0f;
+        paths.resize(path_count);
+        modes.resize(mode_count);
+        result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
+    }
+    if (result != ERROR_SUCCESS) return 0.0f;
+    for (UINT32 i = 0; i < path_count; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || wcscmp(source.viewGdiDeviceName, deviceName) != 0)
+            continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+        white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        white.header.size = sizeof(white);
+        white.header.adapterId = paths[i].targetInfo.adapterId;
+        white.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) return 0.0f;
+        const float nits = float(white.SDRWhiteLevel) / 1000.0f * 80.0f;
+        return nits == 200.0f ? 203.0f : nits;
+    }
+    return 0.0f;
+}
+
+float QueryWindowSdrWhiteNits(HWND window, DXGI_COLOR_SPACE_TYPE colorSpace) {
+    if (colorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+        colorSpace != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+        return 0.0f;
+    }
+    static ULONGLONG lastTick = 0;
+    static HMONITOR lastMon = nullptr;
+    static float cachedWhite = 0.0f;
+    const HMONITOR mon = window ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : nullptr;
+    const ULONGLONG now = GetTickCount64();
+    if (mon && mon == lastMon && lastTick != 0 && (now - lastTick) < 1500) {
+        return cachedWhite;
+    }
+    lastTick = now;
+    lastMon = mon;
+    cachedWhite = 0.0f;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        cachedWhite = QueryWindowsSdrWhiteByDevice(mi.szDevice);
+    }
+    return cachedWhite;
+}
+
+std::unique_ptr<ColorLease> CreateLease(const CoGpuVkPresentInfo& frame, ID3D12Device* render,
+                                        DXGI_FORMAT format, CaptureState& state) {
+    const auto createPool = Proc<PFN_vkCreateCommandPool>(frame, "vkCreateCommandPool");
+    const auto allocate = Proc<PFN_vkAllocateCommandBuffers>(frame, "vkAllocateCommandBuffers");
+    const auto createFence = Proc<PFN_vkCreateFence>(frame, "vkCreateFence");
+    auto lease = std::make_unique<ColorLease>();
+    lease->device = frame.device;
+    lease->destroyPool = Proc<PFN_vkDestroyCommandPool>(frame, "vkDestroyCommandPool");
+    lease->destroyFence = Proc<PFN_vkDestroyFence>(frame, "vkDestroyFence");
+    if (!createPool || !allocate || !createFence || !lease->destroyPool || !lease->destroyFence) return {};
+
+    VkCommandPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool.queueFamilyIndex = frame.queueFamily;
+    VkResult vk = createPool(frame.device, &pool, nullptr, &lease->pool);
+    VkCommandBufferAllocateInfo command{};
+    command.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command.commandPool = lease->pool;
+    command.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command.commandBufferCount = 1;
+    if (vk == VK_SUCCESS) vk = allocate(frame.device, &command, &lease->command);
+    VkFenceCreateInfo fence{};
+    fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vk == VK_SUCCESS) vk = createFence(frame.device, &fence, nullptr, &lease->commandDone);
+    if (vk != VK_SUCCESS) {
+        state.Report("create present command resources", vk);
+        return {};
+    }
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = frame.extent.width;
+    desc.Height = frame.extent.height;
+    desc.MipLevels = desc.DepthOrArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    HRESULT hr = render->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,
+                                                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&lease->color));
+    if (SUCCEEDED(hr)) hr = render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&lease->readyDx));
+    if (SUCCEEDED(hr)) hr = render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&lease->retiredDx));
+    if (FAILED(hr)) {
+        state.Report("create shared D3D12 capture resources", hr);
+        return {};
+    }
+
+    HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+    const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        GetProcAddress(loader, "vkGetPhysicalDeviceMemoryProperties"));
+    if (!properties) return {};
+    InteropDevice access{frame.device, frame.deviceProc, {}};
+    properties(frame.physical, &access.memoryProperties);
+    auto imported = lease->sharedImage.Open(access, lease->color.Get(), frame.format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!imported && frame.format == VK_FORMAT_B8G8R8A8_SRGB) {
+        imported = lease->sharedImage.Open(access, lease->color.Get(), VK_FORMAT_B8G8R8A8_UNORM,
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    } else if (!imported && frame.format == VK_FORMAT_R8G8B8A8_SRGB) {
+        imported = lease->sharedImage.Open(access, lease->color.Get(), VK_FORMAT_R8G8B8A8_UNORM,
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    }
+    if (imported) imported = lease->readyVk.Open(access, lease->readyDx.Get());
+    if (imported) imported = lease->retiredVk.Open(access, lease->retiredDx.Get());
+    if (!imported) {
+        state.Report(imported.operation, FAILED(imported.dx) ? imported.dx : imported.vk);
+        return {};
+    }
+    return lease;
+}
+
+std::unique_ptr<PresentSemaphore> CreatePresentSemaphore(const CoGpuVkPresentInfo& frame, CaptureState& state) {
+    const auto create = Proc<PFN_vkCreateSemaphore>(frame, "vkCreateSemaphore");
+    const auto destroy = Proc<PFN_vkDestroySemaphore>(frame, "vkDestroySemaphore");
+    if (!create || !destroy) return {};
+    auto semaphore = std::make_unique<PresentSemaphore>();
+    semaphore->device = frame.device;
+    semaphore->destroy = destroy;
+    VkSemaphoreCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    const VkResult result = create(frame.device, &info, nullptr, &semaphore->handle);
+    if (result == VK_SUCCESS) return semaphore;
+    state.Report("create swapchain image present semaphore", result);
+    return {};
+}
+
+ColorLease* AcquireColorSlot(SwapchainCapture& swap, const CoGpuVkPresentInfo& frame, CaptureState& state) {
+    const auto status = Proc<PFN_vkGetFenceStatus>(frame, "vkGetFenceStatus");
+    if (!status) return nullptr;
+    for (auto& slot : swap.colorSlots) {
+        if (slot->broken || (slot->readyValue && status(frame.device, slot->commandDone) != VK_SUCCESS)) continue;
+        const uint64_t retired = slot->retiredDx->GetCompletedValue();
+        if (retired != UINT64_MAX && retired >= slot->retiredValue) return slot.get();
+    }
+    if (swap.colorSlots.size() < swap.colorSlotLimit) {
+        auto slot = CreateLease(frame, state.render.Get(), swap.format, state);
+        if (slot) {
+            swap.colorSlots.push_back(std::move(slot));
+            if (swap.colorSlots.size() > swap.images.size()) state.Note("B-Capture allocated extra color slot");
+            return swap.colorSlots.back().get();
+        }
+        swap.colorSlotLimit = swap.colorSlots.size();
+        if (swap.colorSlots.empty()) swap.broken = true;
+    }
+    if ((swap.busyCaptures++ % 300) == 0) state.Note("B-Capture skipped: no reusable color slot");
+    return nullptr;
+}
+
+SwapchainCapture* FindSwapchain(CaptureState& state, VkSwapchainKHR swapchain) {
+    for (auto& item : state.swaps) {
+        if (item.swapchain == swapchain) return &item;
+    }
+    return nullptr;
+}
+
+SwapchainCapture* CreateSwapchainCapture(CaptureState& state, const CoGpuVkPresentInfo& frame) {
+    SwapchainCapture entry;
+    entry.device = frame.device;
+    entry.swapchain = frame.swapchain;
+    entry.family = frame.queueFamily;
+    entry.format = GetDxgiFormat(frame.format);
+    if (entry.format == DXGI_FORMAT_UNKNOWN || !GetColorSpace(frame.colorSpace, entry.colorSpace)) {
+        state.Report("unsupported swapchain format or color space", frame.format);
+        return nullptr;
+    }
+    const auto getImages = Proc<PFN_vkGetSwapchainImagesKHR>(frame, "vkGetSwapchainImagesKHR");
+    uint32_t count = 0;
+    if (!getImages || getImages(frame.device, frame.swapchain, &count, nullptr) != VK_SUCCESS || !count) return nullptr;
+    entry.images.resize(count);
+    if (getImages(frame.device, frame.swapchain, &count, entry.images.data()) != VK_SUCCESS || !count) return nullptr;
+    entry.images.resize(count);
+    entry.presentSemaphores.resize(count);
+    constexpr size_t extraColorSlots = 2;
+    entry.colorSlotLimit = entry.images.size() + extraColorSlots;
+    entry.colorSlots.reserve(entry.colorSlotLimit);
+    state.swaps.push_back(std::move(entry));
+    return &state.swaps.back();
+}
+
+enum class VkbStage { Full, ProbeOnly, NoVeh, NoNgx };
+
+VkbStage ReadStageGate() {
+    static const VkbStage mode = []() -> VkbStage {
+        wchar_t exe[32768]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+        if (!len || len == ARRAYSIZE(exe)) return VkbStage::Full;
+        const auto cfg = std::filesystem::path(exe).parent_path() / L"cogpu_vkb_stage.txt";
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, cfg.c_str(), L"r") != 0 || !f) return VkbStage::Full;
+        char buf[64]{};
+        if (std::fgets(buf, sizeof(buf), f)) {
+            for (char& c : buf) {
+                if (c == '\r' || c == '\n' || c == ' ' || c == '\t') { c = 0; break; }
+            }
+        }
+        std::fclose(f);
+        if (_stricmp(buf, "probe_only") == 0) return VkbStage::ProbeOnly;
+        if (_stricmp(buf, "no_veh") == 0) return VkbStage::NoVeh;
+        if (_stricmp(buf, "no_ngx") == 0) return VkbStage::NoNgx;
+        return VkbStage::Full;
+    }();
+    return mode;
+}
+
+void ApplyStageEnvironment(VkbStage stageMode) {
+    if (stageMode == VkbStage::NoVeh) SetEnvironmentVariableW(L"NR_NO_CRASH_WATCH", L"1");
+    if (stageMode == VkbStage::NoNgx) SetEnvironmentVariableW(L"COGPU_VKB_STAGE", L"no_ngx");
+}
+
+bool EnsureWorkerDllLoaded(CaptureState& state) {
+    if (state.worker.bStart) return true;
+    state.Note("loading cogpu_vulkan_worker.dll");
+    if (!state.worker.Load()) {
+        state.setupError = true;
+        state.Report("load Vulkan worker", GetLastError());
+        return false;
+    }
+    state.Note("cogpu_vulkan_worker.dll loaded");
+    return true;
+}
+
+bool EnsureBaseWorkerAndDevices(CaptureState& state, bool initBridge) {
+    if (state.setupError) return false;
+    const VkbStage stageMode = ReadStageGate();
+    ApplyStageEnvironment(stageMode);
+
+    if (!EnsureWorkerDllLoaded(state)) return false;
+    if (!state.render && state.instance && state.physical) {
+        state.Note("creating interop devices");
+        const HRESULT hr = CreateInteropDevices(state.instance, state.physical, state.render.GetAddressOf(),
+                                                state.neural.GetAddressOf(), state.log);
+        if (FAILED(hr)) {
+            state.setupError = true;
+            state.Report("verify Vulkan and DXCore adapters", hr);
+            return false;
+        }
+        state.Note("interop devices ready");
+    }
+    if (stageMode == VkbStage::ProbeOnly) {
+        static bool loggedProbeOnly = false;
+        if (!loggedProbeOnly) {
+            loggedProbeOnly = true;
+            state.Note("stage=probe_only active (skipping worker start and capture)");
+        }
+        return false;
+    }
+    if (initBridge && state.render && state.physical && state.vkDevice && state.deviceProc) {
+        std::lock_guard bridgeLock(state.bridgeMutex);
+        if (!state.bridge.IsReady()) {
+            state.bridge.Init(state.physical, state.vkDevice, state.deviceProc, state.render.Get(), state.log);
+        }
+    }
+    return state.worker.bStart && state.render && state.neural;
+}
+
+void SyncActiveMode(CaptureState& state, uint32_t netW, uint32_t netH) {
+    if (!state.worker.selectMode || !state.bStarted) return;
+    const uint32_t wantNetW = netW ? netW : state.activeNetW;
+    const uint32_t wantNetH = netH ? netH : state.activeNetH;
+    if (state.activeModeValid &&
+        state.activeNrOn == state.nrEnabled &&
+        (!wantNetW || !wantNetH || (state.activeNetW == wantNetW && state.activeNetH == wantNetH))) {
+        return;
+    }
+    const HRESULT hr = state.worker.selectMode(state.nrEnabled ? TRUE : FALSE, wantNetW, wantNetH);
+    if (SUCCEEDED(hr)) {
+        state.activeModeValid = true;
+        state.activeNrOn = state.nrEnabled;
+        if (wantNetW && wantNetH) {
+            state.activeNetW = wantNetW;
+            state.activeNetH = wantNetH;
+        }
+    }
+}
+
+void QueryNetDims(CaptureState& state, uint32_t refW, uint32_t refH, uint32_t& outW, uint32_t& outH) {
+    UINT w = 0, h = 0;
+    if (state.worker.getNetDims && SUCCEEDED(state.worker.getNetDims(refW, refH, &w, &h)) && w >= 64 && h >= 64) {
+        outW = w;
+        outH = h;
+        return;
+    }
+    outW = kAuxNetW;
+    outH = kAuxNetH;
+}
+
+VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, bool focused) {
+    const auto window = static_cast<HWND>(frame.window);
+
+    const bool allowed = frame.captureAllowed && state.nrEnabled && frame.present &&
+        frame.present->swapchainCount == 1 && frame.present->pImageIndices && frame.deviceProc && frame.queue;
+    if (!allowed || state.setupError) {
+        if (state.nrEnabled && state.log) {
+            static uint64_t s_blockedLogs = 0;
+            if ((s_blockedLogs++ % 300) == 0) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                              "[CoGPU Vulkan] B-Capture blocked: captureAllowed=%d focused=%d setupErr=%d present=%d swapCount=%u",
+                              frame.captureAllowed ? 1 : 0, focused ? 1 : 0, state.setupError ? 1 : 0,
+                              frame.present ? 1 : 0, frame.present ? frame.present->swapchainCount : 0u);
+                state.log(msg);
+            }
+        }
+        if (state.worker.bVisible) state.worker.bVisible(FALSE);
+        if (!state.nrEnabled) {
+            SyncActiveMode(state, 0, 0);
+        }
+        return VK_NULL_HANDLE;
+    }
+
+    if (!EnsureBaseWorkerAndDevices(state, /*initBridge=*/false)) {
+        return VK_NULL_HANDLE;
+    }
+    if (state.worker.bSetPresentAllowed) {
+        state.worker.bSetPresentAllowed(focused ? TRUE : FALSE);
+    } else if (!focused) {
+        state.worker.bVisible(FALSE);
+        return VK_NULL_HANDLE;
+    }
+
+    auto* swap = FindSwapchain(state, frame.swapchain);
+    if (!swap) swap = CreateSwapchainCapture(state, frame);
+    const uint32_t index = frame.present->pImageIndices[0];
+    if (!swap || index >= swap->images.size() || swap->broken || swap->family != frame.queueFamily) {
+        state.worker.bVisible(FALSE);
+        return VK_NULL_HANDLE;
+    }
+    const uint32_t refW = state.lastRenderW ? state.lastRenderW : frame.extent.width;
+    const uint32_t refH = state.lastRenderH ? state.lastRenderH : frame.extent.height;
+    uint32_t wantNetW = 0, wantNetH = 0;
+    QueryNetDims(state, refW, refH, wantNetW, wantNetH);
+
+    if (state.bStarted && state.boundBSwapchain != frame.swapchain) {
+        const HRESULT stopped = state.worker.bStop();
+        if (FAILED(stopped)) {
+            state.Report("drain old Vulkan B swapchain", stopped);
+            state.worker.bVisible(FALSE);
+            return VK_NULL_HANDLE;
+        }
+        state.bStarted = false;
+    }
+    if (!state.bStarted) {
+        if (swap->colorSlots.empty() && !AcquireColorSlot(*swap, frame, state)) return VK_NULL_HANDLE;
+        const HRESULT hr = state.worker.bStart(state.render.Get(), state.neural.Get(),
+                                               swap->colorSlots.front()->color.Get(), window, swap->colorSpace);
+        if (SUCCEEDED(hr)) {
+            state.workerDevice = frame.device;
+            state.bStarted = true;
+            state.boundBSwapchain = frame.swapchain;
+            state.lastBHadMv = state.lastBHadDepth = false;
+            state.lastBConsumedAuxFrame = -1;
+            state.activeModeValid = false;
+        } else {
+            if (hr == DXGI_ERROR_UNSUPPORTED) {
+                swap->broken = true;
+            }
+            static uint64_t s_bStartFailLogs = 0;
+            if ((s_bStartFailLogs++ % 120) == 0) {
+                state.Report("start or rebind Vulkan B worker", hr);
+            }
+            state.worker.bVisible(FALSE);
+            return VK_NULL_HANDLE;
+        }
+    }
+
+    SyncActiveMode(state, wantNetW, wantNetH);
+    state.worker.bVisible(TRUE);
+    state.worker.bPoll();
+    auto* lease = AcquireColorSlot(*swap, frame, state);
+    if (!lease) return VK_NULL_HANDLE;
+    auto& present = swap->presentSemaphores[index];
+    if (!present) {
+        present = CreatePresentSemaphore(frame, state);
+        if (!present) {
+            swap->broken = true;
+            state.worker.bVisible(FALSE);
+            return VK_NULL_HANDLE;
+        }
+    }
+    auto& slot = *lease;
+    const auto resetPool = Proc<PFN_vkResetCommandPool>(frame, "vkResetCommandPool");
+    const auto resetFences = Proc<PFN_vkResetFences>(frame, "vkResetFences");
+    const auto begin = Proc<PFN_vkBeginCommandBuffer>(frame, "vkBeginCommandBuffer");
+    const auto end = Proc<PFN_vkEndCommandBuffer>(frame, "vkEndCommandBuffer");
+    const auto submit = Proc<PFN_vkQueueSubmit>(frame, "vkQueueSubmit");
+    const PresentCopyCommands commands{Proc<PFN_vkCmdPipelineBarrier>(frame, "vkCmdPipelineBarrier"),
+                                       Proc<PFN_vkCmdCopyImage>(frame, "vkCmdCopyImage")};
+    if (!resetPool || !resetFences || !begin || !end || !submit || !commands.barrier || !commands.copyImage) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VkResult vk = resetPool(frame.device, slot.pool, 0);
+    if (vk == VK_SUCCESS) vk = begin(slot.command, &beginInfo);
+    if (vk == VK_SUCCESS) {
+        RecordPresentCopy(commands, slot.command,
+                          {swap->images[index], slot.sharedImage.Image(), frame.extent, frame.queueFamily,
+                           slot.readyValue != 0});
+        vk = end(slot.command);
+    }
+    if (vk == VK_SUCCESS) vk = resetFences(frame.device, 1, &slot.commandDone);
+    if (vk == VK_SUCCESS) {
+        const PresentCopySync sync{present->handle, slot.readyVk.Semaphore(), slot.retiredVk.Semaphore(),
+                                   slot.readyValue + 1, slot.retiredValue, slot.commandDone};
+        vk = SubmitPresentCopy(submit, frame.queue, slot.command, *frame.present, sync);
+    }
+    if (vk != VK_SUCCESS) {
+        slot.broken = true;
+        state.Report("submit Vulkan swapchain copy", vk);
+        return VK_NULL_HANDLE;
+    }
+
+    ++slot.readyValue;
+    CoGpuVulkanBInput input{};
+    input.color = slot.color.Get();
+    input.ready = slot.readyDx.Get();
+    input.readyValue = slot.readyValue;
+    input.retired = slot.retiredDx.Get();
+    input.retiredValue = slot.retiredValue + 1;
+    input.frame = ++state.frameNumber;
+
+    AuxPackSlot* matchedAux = nullptr;
+    {
+        std::lock_guard bridgeLock(state.bridgeMutex);
+        AuxPackSlot* aux = state.bridge.FindSubmittedBSlot(
+            state.lastBConsumedAuxFrame, state.ffxFrameNumber, state.activeNetW, state.activeNetH);
+        if (aux) {
+            input.mv = aux->hasMv ? aux->mv1080.Get() : nullptr;
+            input.depth = aux->hasDepth ? aux->depth1080.Get() : nullptr;
+            input.auxReady = aux->readyDx.Get();
+            input.auxReadyValue = aux->readyValue;
+            input.auxRetired = aux->retiredDx.Get();
+            input.auxRetiredValue = aux->retiredValue + 1;
+            input.jitterX = aux->jitterX;
+            input.jitterY = aux->jitterY;
+            input.mvScaleX = aux->mvScaleX;
+            input.mvScaleY = aux->mvScaleY;
+            input.flags = aux->flags;
+            matchedAux = aux;
+        }
+    }
+
+    const bool hasMv = input.mv != nullptr, hasDepth = input.depth != nullptr;
+    static int s_bGuideMissRun = 0;
+    if (hasMv && hasDepth) {
+        if (!state.lastBHadMv && s_bGuideMissRun >= 3) input.flags |= COGPU_VK_FLAG_RESET_HISTORY;
+        s_bGuideMissRun = 0;
+    } else {
+        ++s_bGuideMissRun;
+        if (s_bGuideMissRun == 3 && (state.lastBHadMv || state.lastBHadDepth)) {
+            input.flags |= COGPU_VK_FLAG_RESET_HISTORY;
+        }
+    }
+    if (swap->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+        input.flags |= COGPU_VK_FLAG_HDR | COGPU_VK_FLAG_PQ;
+    } else if (swap->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+        input.flags |= COGPU_VK_FLAG_HDR;
+    }
+    input.size = sizeof(input);
+    input.colorSpace = static_cast<int32_t>(swap->colorSpace);
+    input.windowsWhiteNits = QueryWindowSdrWhiteNits(window, swap->colorSpace);
+    const HRESULT hr = state.worker.bSubmit(&input);
+    if (hr == S_OK) {
+        slot.retiredValue = input.retiredValue;
+        static uint64_t unfocusedCaptures = 0;
+        if (!focused && (unfocusedCaptures++ % 300) == 0) state.Note("B-Capture queued color while unfocused");
+        state.lastBHadMv = hasMv;
+        state.lastBHadDepth = hasDepth;
+        if (matchedAux) {
+            std::lock_guard bridgeLock(state.bridgeMutex);
+            matchedAux->retiredValue = input.auxRetiredValue;
+            if (matchedAux->frame > state.lastBConsumedAuxFrame) {
+                state.lastBConsumedAuxFrame = matchedAux->frame;
+            }
+        }
+    } else if (FAILED(hr)) {
+        slot.broken = true;
+        state.Report("send captured frame to R28", hr);
+        state.worker.bVisible(FALSE);
+    }
+    return present->handle;
+}
+
+VkSemaphore Capture(const CoGpuVkPresentInfo* info) {
+    if (!info || info->size < offsetof(CoGpuVkPresentInfo, menuAllowed)) return VK_NULL_HANDLE;
+    const auto& frame = *info;
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+
+    if (frame.instance) state.instance = frame.instance;
+    if (frame.physical) state.physical = frame.physical;
+    if (frame.device) state.vkDevice = frame.device;
+    if (frame.deviceProc) state.deviceProc = frame.deviceProc;
+
+    const auto window = static_cast<HWND>(frame.window);
+    const HWND top = window ? GetAncestor(window, GA_ROOT) : nullptr;
+    const bool focused = top && GetForegroundWindow() == top && !IsIconic(top);
+    BOOL captureBusy = FALSE;
+    if (state.worker.getHotkeys) {
+        state.worker.getHotkeys(&state.hotkeyMenu, &state.hotkeyNr, &captureBusy);
+    }
+    const int nrVk = state.hotkeyNr;
+    const int menuVk = state.hotkeyMenu;
+    const bool nrDown = (nrVk > 0) && ((GetAsyncKeyState(nrVk) & 0x8000) != 0);
+    if (captureBusy || nrVk != state.prevNrVk) {
+        state.pageDownPressed = nrDown;
+    } else if (focused && nrDown && !state.pageDownPressed) {
+        state.nrEnabled = !state.nrEnabled;
+        if (state.log) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "[CoGPU Vulkan] %s: NR %s",
+                          CoGpuKeyName(nrVk).c_str(), state.nrEnabled ? "on" : "off");
+            state.log(msg);
+        }
+    }
+    state.pageDownPressed = nrDown;
+    state.prevNrVk = nrVk;
+
+    const bool menuAllowed = frame.size >= offsetof(CoGpuVkPresentInfo, menuAllowed) + sizeof(frame.menuAllowed) &&
+                             frame.menuAllowed && focused;
+    if (menuAllowed && !state.worker.menuInput && menuVk > 0 && (GetAsyncKeyState(menuVk) & 0x8000))
+        EnsureWorkerDllLoaded(state);
+    if (state.worker.menuInput && state.worker.menuPresent && state.worker.menuRelease) {
+        int nrOn = state.nrEnabled;
+        state.worker.menuInput(top, menuAllowed, &nrOn);
+        state.nrEnabled = nrOn != 0;
+    }
+
+    VkSemaphore relay = CaptureColor(state, frame, focused);
+    // Capture the clean game frame first. The native menu owns the final wait only if it submits.
+    if (menuAllowed && state.worker.menuPresent && state.worker.menuRelease) {
+        if (auto* ready = state.worker.menuPresent(&frame, relay)) return static_cast<VkSemaphore>(ready);
+    }
+    return relay;
+}
+
+void ReleaseMenu(VkDevice device, VkSwapchainKHR swapchain) {
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    if (state.worker.menuRelease) state.worker.menuRelease(device, swapchain);
+}
+
+void OnPresentResult(VkSwapchainKHR swapchain, VkResult result) {
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) return;
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    if (auto* swap = FindSwapchain(state, swapchain)) swap->broken = true;
+    if (state.worker.bVisible) state.worker.bVisible(FALSE);
+}
+
+void Release(VkDevice device, VkSwapchainKHR swapchain) {
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    std::lock_guard bridgeLock(state.bridgeMutex);
+    const bool workerDevice = device == state.workerDevice || device == state.vkDevice;
+    if (workerDevice && (!swapchain || swapchain == state.boundBSwapchain)) {
+        if (state.worker.bVisible) state.worker.bVisible(FALSE);
+        const HRESULT stopped = !swapchain
+            ? (state.worker.shutdownAll ? state.worker.shutdownAll() : S_FALSE)
+            : (state.bStarted && state.worker.bStop ? state.worker.bStop() : S_FALSE);
+        if (FAILED(stopped)) {
+            state.setupError = true;
+            state.Report("drain Vulkan NR worker", stopped);
+        }
+        state.bStarted = false;
+        state.boundBSwapchain = VK_NULL_HANDLE;
+        state.activeModeValid = false;
+    }
+    const auto leaseOnDevice = [&](const SwapchainCapture& entry) {
+        return entry.device == device && (!swapchain || entry.swapchain == swapchain);
+    };
+    if ((!swapchain && workerDevice) || std::any_of(state.swaps.begin(), state.swaps.end(), leaseOnDevice)) {
+        const auto idle = state.deviceProc
+            ? reinterpret_cast<PFN_vkDeviceWaitIdle>(state.deviceProc(device, "vkDeviceWaitIdle")) : nullptr;
+        if (idle) {
+            const VkResult result = idle(device);
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+                state.Report("retire Vulkan present and submit leases", result);
+        }
+    }
+    if (!swapchain && workerDevice) {
+        state.bridge.Shutdown(device);
+        for (const auto& [context, flags] : state.ffxCreateFlags)
+            if (state.worker.forgetExtent) state.worker.forgetExtent(context);
+        state.ffxCreateFlags.clear();
+        state.activeNetW = state.activeNetH = 0;
+        state.lastRenderW = state.lastRenderH = 0;
+        state.workerDevice = state.vkDevice = VK_NULL_HANDLE;
+        state.deviceProc = nullptr;
+    }
+    std::erase_if(state.swaps, leaseOnDevice);
+}
+
+bool PrepareSubmit(VkDevice device, VkQueue queue, uint32_t cmdCount, const VkCommandBuffer* cmds,
+                   VkSemaphore* outSignalSem, uint64_t* outSignalValue, void** outToken) {
+    if (!device || !cmds || !cmdCount || !outSignalSem || !outSignalValue || !outToken) return false;
+    auto& state = State();
+    std::lock_guard bridgeLock(state.bridgeMutex);
+    if (device != state.vkDevice || !state.bridge.IsReady()) return false;
+    std::unique_ptr<VulkanComputeBridge::Batch> batch(new(std::nothrow) VulkanComputeBridge::Batch{});
+    if (!batch || !state.bridge.PrepareSubmit(queue, cmdCount, cmds, outSignalSem, outSignalValue, *batch)) return false;
+    *outToken = batch.release();
+    return true;
+}
+
+void DeliverCapture(int slotIdx) {
+    auto& state = State();
+    std::lock_guard bridgeLock(state.bridgeMutex);
+    if (auto* slot = state.bridge.IsReady() ? state.bridge.Slot(slotIdx) : nullptr) {
+        slot->captureSubmitting = false;
+    }
+}
+
+void FinishSubmit(void* token, VkResult result) {
+    std::unique_ptr<VulkanComputeBridge::Batch> batch(static_cast<VulkanComputeBridge::Batch*>(token));
+    if (!batch) return;
+    auto& state = State();
+    std::array<int, kAuxRingCount> order{};
+    int count = 0;
+    {
+        std::lock_guard lock(state.bridgeMutex);
+        state.bridge.FinishSubmit(*batch, result);
+        for (int i = 0; i < kAuxRingCount; ++i)
+            if (batch->capture[i] && result == VK_SUCCESS) {
+                state.bridge.Slot(i)->captureSubmitting = true;
+                order[count++] = i;
+            }
+    }
+    for (int n = 0; n < count; ++n) DeliverCapture(order[n]);
+}
+
+const CoGpuVkPresentCallbacks callbacks{
+    sizeof(CoGpuVkPresentCallbacks),
+    Capture,
+    OnPresentResult,
+    Release,
+    PrepareSubmit,
+    FinishSubmit,
+    ReleaseMenu,
+};
+} // namespace
+
+const CoGpuVkPresentCallbacks* PresentCallbacks(LogLine log) {
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    state.log = log;
+    return &callbacks;
+}
+
+void OnFfxCreate(void* ctx, VkPhysicalDevice physical, VkDevice device, PFN_vkGetDeviceProcAddr deviceProc,
+                 uint32_t createFlags, LogLine log) {
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    if (log && !state.log) state.log = log;
+    if (physical) state.physical = physical;
+    if (device) state.vkDevice = device;
+    if (deviceProc) state.deviceProc = deviceProc;
+    if (ctx) state.ffxCreateFlags[ctx] = createFlags;
+}
+
+void OnFfxDestroy(void* ctx) {
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    if (ctx) {
+        state.ffxCreateFlags.erase(ctx);
+        if (state.worker.forgetExtent) state.worker.forgetExtent(ctx);
+        if (state.lastFfxContext == ctx) state.lastFfxContext = nullptr;
+    }
+}
+
+DispatchAction BeforeFfxDispatch(void* ctx, ffxDispatchDescUpscale& desc, DispatchRestoreState& outRestore) {
+    outRestore = {};
+
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    ++state.ffxDispatches;
+    if (desc.header.pNext || !desc.commandList || !desc.renderSize.width || !desc.renderSize.height) {
+        return DispatchAction::Native;
+    }
+    if (!state.nrEnabled) {
+        SyncActiveMode(state, 0, 0);
+        return DispatchAction::Native;
+    }
+    if (!state.instance || !state.physical || !state.vkDevice || !state.deviceProc) {
+        return DispatchAction::Native;
+    }
+
+    const std::array<uint32_t, 6> outputShape{
+        desc.upscaleSize.width, desc.upscaleSize.height, desc.output.description.width,
+        desc.output.description.height, desc.color.description.format, desc.output.description.format};
+    const bool settingsChanged = state.lastFfxContext != ctx || state.ffxShape != outputShape;
+
+    const auto flagIt = state.ffxCreateFlags.find(ctx);
+    const uint32_t createFlags = (flagIt != state.ffxCreateFlags.end()) ? flagIt->second : 0u;
+
+    if (!EnsureBaseWorkerAndDevices(state, /*initBridge=*/true)) {
+        return DispatchAction::Native;
+    }
+    CoGpuVulkanExtent extent{};
+    if (!state.worker.applyExtent || FAILED(state.worker.applyExtent(ctx, desc.renderSize.width, desc.renderSize.height,
+            desc.color.description.width, desc.color.description.height, settingsChanged, &extent)) ||
+        extent.allocationPending) {
+        return DispatchAction::Native;
+    }
+    if (settingsChanged || extent.renderChanged || desc.reset) {
+        state.ffxShape = outputShape;
+        state.lastFfxContext = ctx;
+    }
+    state.lastRenderW = extent.renderW;
+    state.lastRenderH = extent.renderH;
+    uint32_t wantNetW = 0, wantNetH = 0;
+    QueryNetDims(state, extent.renderW, extent.renderH, wantNetW, wantNetH);
+
+    SyncActiveMode(state, wantNetW, wantNetH);
+    std::lock_guard bridgeLock(state.bridgeMutex);
+    if (state.bridge.IsReady()) {
+        outRestore.captureSlot = state.bridge.RecordDispatchPack(
+            desc, createFlags, ++state.ffxFrameNumber, wantNetW, wantNetH);
+    }
+    return DispatchAction::Native;
+}
+
+void AfterFfxDispatch(void*, ffxDispatchDescUpscale&, const DispatchRestoreState&, uint32_t) {
+}
+
+void DrawPluginTabHost(const void* optiApi, void* optiPlugin) {
+    auto& state = State();
+    decltype(&CoGpuVulkanDrawPluginTab) drawFn = nullptr;
+    char statusLine[256]{};
+    int nrOn = 1, restartReq = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        EnsureWorkerDllLoaded(state);
+        drawFn = state.worker.drawPluginTab;
+        nrOn = state.nrEnabled ? 1 : 0;
+        const uint64_t presented = state.worker.bPresented ? state.worker.bPresented() : 0;
+        std::snprintf(statusLine, sizeof(statusLine),
+                      "Backend: Vulkan | NR: %s | Overlay=%s | FFX=%llu Present=%llu",
+                      state.nrEnabled ? "ON" : "OFF",
+                      state.bStarted ? "READY" : "IDLE",
+                      static_cast<unsigned long long>(state.ffxDispatches),
+                      static_cast<unsigned long long>(presented));
+    }
+    if (!drawFn) return;
+
+    const int prevNrOn = nrOn;
+    drawFn(optiApi, optiPlugin, statusLine, &nrOn, &restartReq);
+
+    std::lock_guard lock(state.mutex);
+    (void)restartReq;
+    if (nrOn != prevNrOn) state.nrEnabled = (nrOn != 0);
+    if (!state.nrEnabled && state.worker.bVisible) {
+        state.worker.bVisible(FALSE);
+    }
+}
+
+void GetRuntimeStatus(bool& outNrEnabled, bool& outBReady,
+                      uint64_t& outPresented, uint64_t& outFfxDispatches) {
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    outNrEnabled = state.nrEnabled;
+    outBReady = state.bStarted;
+    outPresented = state.worker.bPresented ? state.worker.bPresented() : 0;
+    outFfxDispatches = state.ffxDispatches;
+}
+
+} // namespace CoGpuVk

@@ -14,9 +14,15 @@
 #include <cstring>
 #include <cstdarg>
 #include <cstddef>
+#include <cerrno>
+#include <cstdlib>
+#include <cwchar>
 #include <cmath>
 #include <limits>
+#include <algorithm>
+#include <iterator>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 #include "MinHook.h"
@@ -190,6 +196,10 @@ static unsigned GetUInt(const NVSDK_NGX_Parameter* p, const char* name, unsigned
     return fallback;
 }
 
+static float normalized_mv_scale(float ngx_scale, unsigned int extent) {
+    return extent != 0 ? ngx_scale / static_cast<float>(extent) : ngx_scale;
+}
+
 static bool GetFloat(const NVSDK_NGX_Parameter* p, const char* name, float* out) {
     if (!p || !p->vtbl) return false;
     float f = 0.0f;
@@ -214,12 +224,72 @@ struct TrackedFeature {
     uint32_t outW = 0, outH = 0;
     uint32_t createFlags = 0;
     bool flagsKnown = false;
+    bool extendedLimits = false, outputSubrects = false;
     uint32_t evals = 0;
     bool logged = false;
 };
 
 static std::mutex g_featMtx;
 static std::unordered_map<unsigned int, TrackedFeature> g_features;
+
+static std::wstring OptiScalerIniPath() {
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(g_opti, path, static_cast<DWORD>(std::size(path)));
+    if (!len || len >= std::size(path)) return {};
+    std::wstring ini(path, len);
+    const auto slash = ini.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    ini.resize(slash + 1);
+    return ini + L"OptiScaler.ini";
+}
+
+static void ReadCreateSizes(TrackedFeature& t, const NVSDK_NGX_Parameter* p) {
+    const auto ini = OptiScalerIniPath();
+    wchar_t option[16]{};
+    if (!ini.empty())
+        GetPrivateProfileStringW(L"Menu", L"ExtendedLimits", L"", option, 16, ini.c_str());
+    t.extendedLimits = _wcsicmp(option, L"true") == 0;
+    t.outputSubrects = GetUInt(p, "DLSS.Enable.Output.Subrects") != 0;
+    t.createW = GetUInt(p, "Width");
+    t.createH = GetUInt(p, "Height");
+    t.outW = GetUInt(p, "OutWidth");
+    t.outH = GetUInt(p, "OutHeight");
+    if (!t.outW || !t.outH) return;
+    const auto valid = [](uint32_t v) { return v >= 20 && v <= 16384 ? v : 0u; };
+    t.createW = valid(t.createW);
+    t.createH = valid(t.createH);
+    t.outW = valid(t.outW);
+    t.outH = valid(t.outH);
+    if (!t.extendedLimits) {
+        if (t.createW > t.outW) std::swap(t.createW, t.outW);
+        if (t.createH > t.outH) std::swap(t.createH, t.outH);
+    }
+}
+
+static D3D12_RESOURCE_STATES MotionVectorState() {
+    const auto now = GetTickCount64();
+    static std::mutex lock;
+    static ULONGLONG lastRead = 0;
+    static auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    std::lock_guard<std::mutex> guard(lock);
+    if (lastRead && now - lastRead < 5000) return state;
+    lastRead = now;
+    state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const auto ini = OptiScalerIniPath();
+    wchar_t value[64]{};
+    if (ini.empty() ||
+        GetPrivateProfileStringW(L"Hotfix", L"MotionVectorResourceBarrier", L"", value, 64, ini.c_str()) >= 63)
+        return state;
+    const bool hex = value[0] == L'0' && (value[1] == L'x' || value[1] == L'X');
+    const wchar_t* start = hex ? value + 2 : value + (value[0] == L'+' ? 1 : 0);
+    if (*start == L'-' || *start == L'+' || !*start) return state;
+    wchar_t* end = nullptr;
+    errno = 0;
+    const unsigned long n = std::wcstoul(start, &end, hex ? 16 : 10);
+    if (end != start && !*end && errno == 0 && n <= 0x7fffffffUL)
+        state = static_cast<D3D12_RESOURCE_STATES>(n);
+    return state;
+}
 
 static int InferUnseenFeature(const NVSDK_NGX_Parameter* p) {
     if (GetRes(p, "DLSSG.Backbuffer")) return NVSDK_NGX_Feature_FrameGeneration;
@@ -320,53 +390,6 @@ static int RealNgxDispatchTrampoline(void* /*ctx*/, void* cmdList, const void* p
     return static_cast<int>(rc);
 }
 
-extern "C" int AdapterDispatchA3(void* /*ctx*/, const AdapterFrameDesc* d) {
-    if (!g_realEval || !g_pending || !d) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    auto* cur = g_pending;
-    if (d->commandList != cur->cmd || d->output.resource != cur->output)
-        return NVSDK_NGX_Result_FAIL_InvalidParameter;
-
-    ID3D12GraphicsCommandList* cl = cur->cmd;
-    NVSDK_NGX_Parameter* p = cur->p;
-
-    const struct {
-        const AdapterResource* ar;
-        const char* key;
-        bool asRes;
-        void* orig;
-    } patches[] = {
-        { &d->color,         "Color",           cur->colorAsRes, cur->color },
-        { &d->motionVectors, "MotionVectors",   cur->mvAsRes,    cur->mv },
-        { &d->depth,         "Depth",           cur->depthAsRes, cur->depth },
-        { &d->exposure,      "ExposureTexture", cur->expoAsRes,  cur->exposure },
-        { &d->reactive,      cur->reactiveKey,  cur->reactAsRes, cur->reactive },
-    };
-
-    for (const auto& it : patches) {
-        if (it.ar->resource && it.key) {
-            TransitionRes(cl, it.ar->resource, it.ar->state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            SetRes(p, it.key, it.asRes, it.ar->resource);
-        }
-    }
-    p->Set("Jitter.Offset.X", d->jitterOffset.x);
-    p->Set("Jitter.Offset.Y", d->jitterOffset.y);
-    p->Set("Reset", d->reset ? 1u : 0u);
-
-    const NVSDK_NGX_Result rc = g_realEval(cl, cur->h, p, cur->callback);
-
-    if (cur->hasReset) p->Set("Reset", cur->origReset);
-    else               p->Set("Reset", 0u);
-    p->Set("Jitter.Offset.X", cur->jx);
-    p->Set("Jitter.Offset.Y", cur->jy);
-    for (const auto& it : patches) {
-        if (it.ar->resource && it.key) {
-            SetRes(p, it.key, it.asRes, it.orig);
-            TransitionRes(cl, it.ar->resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, it.ar->state);
-        }
-    }
-    return static_cast<int>(rc);
-}
-
 namespace Step2bDxgi { static void Install(); }
 
 // ---- Detours ----
@@ -381,10 +404,7 @@ static NVSDK_NGX_Result __cdecl hk_create(ID3D12GraphicsCommandList* cmd, NVSDK_
         t = TrackedFeature{};
         t.feature = static_cast<int>(feature);
         if (p) {
-            t.createW = GetUInt(p, "Width");
-            t.createH = GetUInt(p, "Height");
-            t.outW = GetUInt(p, "OutWidth");
-            t.outH = GetUInt(p, "OutHeight");
+            ReadCreateSizes(t, p);
             unsigned flags = 0;
             if (TryGetUInt(p, "DLSS.Feature.Create.Flags", &flags)) {
                 t.createFlags = flags;
@@ -423,10 +443,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller);
             t.feature = (caller == g_opti) ? NVSDK_NGX_Feature_SuperSampling : InferUnseenFeature(p);
-            t.createW = GetUInt(p, "Width");
-            t.createH = GetUInt(p, "Height");
-            t.outW = GetUInt(p, "OutWidth");
-            t.outH = GetUInt(p, "OutHeight");
+            ReadCreateSizes(t, p);
             unsigned flags = 0;
             if (TryGetUInt(p, "DLSS.Feature.Create.Flags", &flags)) {
                 t.createFlags = flags;
@@ -470,19 +487,27 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
 
     const D3D12_RESOURCE_DESC cd = cur.color->GetDesc();
     const D3D12_RESOURCE_DESC od = cur.output->GetDesc();
+    // A3's composed image and cache have a zero-origin whole-output contract.
+    if (tCopy.outputSubrects && (GetUInt(p, "DLSS.Output.Subrect.Base.X") ||
+                                GetUInt(p, "DLSS.Output.Subrect.Base.Y")))
+        return g_realEval(cmd, h, p, callback);
 
     uint32_t rw = GetUInt(p, "DLSS.Render.Subrect.Dimensions.Width");
     uint32_t rh = GetUInt(p, "DLSS.Render.Subrect.Dimensions.Height");
-    if (!rw || !rh) {
-        rw = GetUInt(p, "Width", tCopy.createW ? tCopy.createW : static_cast<uint32_t>(cd.Width));
-        rh = GetUInt(p, "Height", tCopy.createH ? tCopy.createH : cd.Height);
-    }
+    const uint32_t ew = GetUInt(p, "Width"), eh = GetUInt(p, "Height");
+    const uint32_t eow = GetUInt(p, "OutWidth"), eoh = GetUInt(p, "OutHeight");
+    const auto renderSize = [&](uint32_t sub, uint32_t in, uint32_t out, uint32_t create, uint32_t extent) {
+        if (sub) return sub;
+        if (in && (tCopy.extendedLimits || !out || in < out)) return in;
+        return create ? create : extent;
+    };
+    rw = renderSize(rw, ew, eow, tCopy.createW, static_cast<uint32_t>(cd.Width));
+    rh = renderSize(rh, eh, eoh, tCopy.createH, cd.Height);
     uint32_t ow = GetUInt(p, "DLSS.Output.Subrect.Dimensions.Width");
     uint32_t oh = GetUInt(p, "DLSS.Output.Subrect.Dimensions.Height");
-    if (!ow || !oh) {
-        ow = tCopy.outW ? tCopy.outW : static_cast<uint32_t>(od.Width);
-        oh = tCopy.outH ? tCopy.outH : od.Height;
-    }
+    const bool reversedEval = !tCopy.extendedLimits && ((eow && ew > eow) || (eoh && eh > eoh));
+    if (!ow) ow = !reversedEval && eow ? eow : (tCopy.outW ? tCopy.outW : static_cast<uint32_t>(od.Width));
+    if (!oh) oh = !reversedEval && eoh ? eoh : (tCopy.outH ? tCopy.outH : od.Height);
 
     GetFloat(p, "Jitter.Offset.X", &cur.jx);
     GetFloat(p, "Jitter.Offset.Y", &cur.jy);
@@ -536,20 +561,6 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
         return s;
     }();
 
-    float mvScaleX = 0.0f;
-    float adapterMvScale = std::numeric_limits<float>::quiet_NaN();
-    if (GetFloat(p, "MV.Scale.X", &mvScaleX) && rw > 0 && std::isfinite(mvScaleX) && std::fabs(mvScaleX) > 1e-6f) {
-        const float uvScale = (mvScaleX / static_cast<float>(rw)) * sign;
-        if (std::isfinite(uvScale)) {
-            adapterMvScale = uvScale;
-            static float lastUvScale = std::numeric_limits<float>::quiet_NaN();
-            if (uvScale != lastUvScale) {
-                lastUvScale = uvScale;
-                Logf("NGX-MV: uvScale=%.9g (sign=%+.0f mvScaleX=%.9g renderW=%u)", uvScale, sign, mvScaleX, rw);
-            }
-        }
-    }
-
     if (tCopy.evals <= 3) {
         Logf("Eval#%u id=%u render=%ux%u out=%ux%u color=%p mv=%p depth=%p j=(%.4f,%.4f) sub=(%u,%u)/(%u,%u)",
              tCopy.evals, h->Id, rw, rh, ow, oh,
@@ -565,7 +576,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
     ad.commandList = cmd;
     ad.hasUnsupportedExt = false;
     ad.color = { cur.color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true };
-    ad.motionVectors = { cur.mv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true };
+    ad.motionVectors = { cur.mv, MotionVectorState(), true };
     ad.depth = { cur.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true };
     ad.exposure = { cur.exposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true };
     ad.reactive = { cur.reactive, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true };
@@ -576,11 +587,65 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
     ad.jitterOffset = { cur.jx, cur.jy };
     ad.reset = (rstU != 0);
     ad.createFlags = tCopy.createFlags;
+    // The DLSS flags (NVSDK_NGX_DLSS_Feature_Flags) this module reads.
+    constexpr uint32_t kFlagIsHdr = 1u << 0, kFlagMvLowRes = 1u << 1, kFlagDepthInverted = 1u << 3,
+                       kFlagAutoExposure = 1u << 6;
     ad.flagsKnown = tCopy.flagsKnown;
-    ad.isHdr = tCopy.flagsKnown && ((tCopy.createFlags & (1u << 0)) != 0u);
-    ad.autoExposure = tCopy.flagsKnown && ((tCopy.createFlags & (1u << 6)) != 0u);
+    ad.isHdr = tCopy.flagsKnown && ((tCopy.createFlags & kFlagIsHdr) != 0u);
+    ad.autoExposure = tCopy.flagsKnown && ((tCopy.createFlags & kFlagAutoExposure) != 0u);
     ad.isPq = false;
-    ad.depthInverted = tCopy.flagsKnown ? ((tCopy.createFlags & (1u << 1)) != 0u) : true;
+    ad.depthInverted = tCopy.flagsKnown ? ((tCopy.createFlags & kFlagDepthInverted) != 0u) : true;
+    ad.mvLowRes = !tCopy.flagsKnown || (tCopy.createFlags & kFlagMvLowRes) != 0;
+    if (!TryGetUInt(p, "DLSS.Input.MV.Subrect.Base.X", &ad.mvSubrectX))
+        ad.mvSubrectX = GetUInt(p, "DLSS.Input.MV.SubrectBase.X");
+    if (!TryGetUInt(p, "DLSS.Input.MV.Subrect.Base.Y", &ad.mvSubrectY))
+        ad.mvSubrectY = GetUInt(p, "DLSS.Input.MV.SubrectBase.Y");
+    ad.mvSubrectW = ad.mvLowRes ? rw : ow;
+    ad.mvSubrectH = ad.mvLowRes ? rh : oh;
+    ad.depthSubrectX = GetUInt(p, "DLSS.Input.Depth.Subrect.Base.X");
+    ad.depthSubrectY = GetUInt(p, "DLSS.Input.Depth.Subrect.Base.Y");
+    ad.depthSubrectW = rw;
+    ad.depthSubrectH = rh;
+
+    auto clipGuide = [](ID3D12Resource* guide, uint32_t& x, uint32_t& y, uint32_t& w, uint32_t& h) {
+        if (!guide) return;
+        const auto desc = guide->GetDesc();
+        const auto aw = uint32_t(desc.Width);
+        const auto ah = desc.Height;
+        if (x >= aw || y >= ah) {
+            // Match DLSSNR-AMD's whole-resource fallback for an out-of-bounds origin.
+            x = y = 0;
+            w = aw;
+            h = ah;
+            return;
+        }
+        w = w ? std::min(w, aw - x) : aw - x;
+        h = h ? std::min(h, ah - y) : ah - y;
+    };
+    clipGuide(cur.mv, ad.mvSubrectX, ad.mvSubrectY, ad.mvSubrectW, ad.mvSubrectH);
+    clipGuide(cur.depth, ad.depthSubrectX, ad.depthSubrectY, ad.depthSubrectW, ad.depthSubrectH);
+
+    float rawMvScaleX = 0.0f;
+    float rawMvScaleY = 0.0f;
+    const bool hasRawX = GetFloat(p, "MV.Scale.X", &rawMvScaleX) && std::isfinite(rawMvScaleX) && rawMvScaleX != 0.0f;
+    const bool hasRawY = GetFloat(p, "MV.Scale.Y", &rawMvScaleY) && std::isfinite(rawMvScaleY) && rawMvScaleY != 0.0f;
+    ad.mvScaleX = (hasRawX && ad.mvSubrectW > 0) ? normalized_mv_scale(rawMvScaleX, ad.mvSubrectW) : 0.0f;
+    ad.mvScaleY = (hasRawY && ad.mvSubrectH > 0) ? normalized_mv_scale(rawMvScaleY, ad.mvSubrectH) : 0.0f;
+
+    float adapterMvScale = std::numeric_limits<float>::quiet_NaN();
+    if (ad.mvSubrectW > 0 && hasRawX && std::fabs(rawMvScaleX) > 1e-6f) {
+        const float uvScale = ad.mvScaleX * sign;
+        adapterMvScale = uvScale;
+        static float lastUvScale = std::numeric_limits<float>::quiet_NaN();
+        if (uvScale != lastUvScale) {
+            lastUvScale = uvScale;
+            Logf("NGX-MV: uvScale=%.9g (sign=%+.0f mvScaleX=%.9g mvW=%u)", uvScale, sign, rawMvScaleX, ad.mvSubrectW);
+        }
+    }
+    if (tCopy.evals <= 3)
+        Logf("NGX-MV: mvRect=(%u,%u,%u,%u) mvScale=(%.9g,%.9g) depthRect=(%u,%u,%u,%u)",
+             ad.mvSubrectX, ad.mvSubrectY, ad.mvSubrectW, ad.mvSubrectH, ad.mvScaleX, ad.mvScaleY,
+             ad.depthSubrectX, ad.depthSubrectY, ad.depthSubrectW, ad.depthSubrectH);
     ad.preExposure = preExposure;
     ad.exposureScale = expoScale;
     ad.okCode = NVSDK_NGX_Result_Success;

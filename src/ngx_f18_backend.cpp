@@ -20,6 +20,8 @@
 //
 #include <windows.h>
 #include <d3d12.h>
+#include "nr_core_extensions.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -109,6 +111,14 @@ typedef int (*PFN_Create)(ID3D12GraphicsCommandList*, int, void*, void**);
 typedef int (*PFN_Eval)(ID3D12GraphicsCommandList*, const void*, const void*, void*);
 typedef int (*PFN_Release)(void*);
 typedef int (*PFN_Shutdown1)(ID3D12Device*);
+using PFN_CoreStatus = int (*)(CoGpuNrStatus*);
+using PFN_CoreProduced = unsigned (*)();
+static std::atomic<PFN_CoreStatus> g_coreStatus{nullptr};
+using PFN_CoreProcessing = void (*)(const NrProcessing::Frame*);
+static std::atomic<PFN_CoreProcessing> g_coreProcessing{nullptr};
+using PFN_CoreHdr = void (*)(const NrProcessing::HdrPayload*);
+static std::atomic<PFN_CoreHdr> g_coreHdr{nullptr};
+static std::atomic<bool> g_coreHasProduced{false};
 
 static const int NGX_OK = 0x1;
 
@@ -121,6 +131,9 @@ static struct {
     PFN_Eval Eval = nullptr;
     PFN_Release Release = nullptr;
     PFN_Shutdown1 Shutdown1 = nullptr;
+    PFN_CoreProduced Produced = nullptr;
+    bool preHistory = true, newNoise = true;
+    float postHistory = 1.0f;
 
     static constexpr unsigned kMaxSlots = 8u;
     ID3D12Device* dev = nullptr;
@@ -230,6 +243,7 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev) {
     g_nb.Eval = (PFN_Eval)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_EvaluateFeature");
     g_nb.Release = (PFN_Release)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_ReleaseFeature");
     g_nb.Shutdown1 = (PFN_Shutdown1)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_Shutdown1");
+    g_nb.Produced = reinterpret_cast<PFN_CoreProduced>(GetProcAddress(g_nb.mod, "CoGpuNrProducedOutputV1"));
     if (!g_nb.Init || !g_nb.GetCap || !g_nb.Create || !g_nb.Eval) {
         NgxLog("!! missing exports Init=%p GetCap=%p Create=%p Eval=%p",
                (void*)g_nb.Init, (void*)g_nb.GetCap, (void*)g_nb.Create, (void*)g_nb.Eval);
@@ -245,6 +259,13 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev) {
     g_nb.params = (NgxParam*)p;
     NgxLog("GetCapabilityParameters -> 0x%X params=%p", (unsigned)rcParams, p);
     if (!g_nb.params) return false;
+    g_coreHasProduced.store(g_nb.Produced != nullptr, std::memory_order_release);
+    g_coreStatus.store(reinterpret_cast<PFN_CoreStatus>(
+        GetProcAddress(g_nb.mod, "CoGpuNrGetStatusV1")), std::memory_order_release);
+    g_coreProcessing.store(reinterpret_cast<PFN_CoreProcessing>(
+        GetProcAddress(g_nb.mod, "CoGpuNrSetProcessingV1")), std::memory_order_release);
+    g_coreHdr.store(reinterpret_cast<PFN_CoreHdr>(
+        GetProcAddress(g_nb.mod, "CoGpuNrSetHdrV1")), std::memory_order_release);
     g_nb.ok = true;
     return true;
 }
@@ -308,7 +329,9 @@ extern "C" bool NgxBackendEnsure(ID3D12GraphicsCommandList* cl, unsigned w, unsi
 // reprojection uses, so the core's own verdict (motion: OK / SUSPICIOUS / BAD) can tune them.
 extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* color, ID3D12Resource* mv,
                                ID3D12Resource* depth, unsigned w, unsigned h, bool reset,
-                               bool depthInverted, float mvScaleX, float mvScaleY, unsigned slotIndex = 0u) {
+                               bool depthInverted, float mvScaleX, float mvScaleY, unsigned slotIndex,
+                               const NrProcessing::Frame* processing,
+                               const NrProcessing::HdrPayload* hdr = nullptr) {
     if (!g_nb.ok || !cl || !color) return false;
     if (slotIndex >= g_nb.kMaxSlots || !g_nb.handles[slotIndex]) slotIndex = 0u;
     void* activeHandle = g_nb.handles[slotIndex];
@@ -317,7 +340,6 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
         for (unsigned i = 0; i < g_nb.kMaxSlots; ++i) g_nb.slotResetPending[i] = true;
     }
     const bool useReset = g_nb.slotResetPending[slotIndex];
-    g_nb.slotResetPending[slotIndex] = false;
 
     NgxParam* P = g_nb.params;
     NbSetR(P, "DLSSNR.Color", color);
@@ -327,6 +349,11 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
     NbSetU(P, "DLSSNR.Height", h);
     NbSetU(P, "DLSSNR.DepthInverted", depthInverted ? 1u : 0u);
     NbSetU(P, "DLSSNR.Reset", useReset ? 1u : 0u);
+    if (NgxBackendHas010()) {
+        NbSetU(P, "DLSSNR.CoGpu.PreHistory", g_nb.preHistory ? 1u : 0u);
+        NbSetF(P, "DLSSNR.CoGpu.PostHistory", g_nb.postHistory);
+        NbSetU(P, "DLSSNR.CoGpu.NewNoiseEveryFrame", g_nb.newNoise ? 1u : 0u);
+    }
     // colour / output: whole allocation (origin must be zero)
     NbSetU(P, "DLSSNR.ColorSubrectBaseX", 0u);
     NbSetU(P, "DLSSNR.ColorSubrectBaseY", 0u);
@@ -339,8 +366,8 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
     // depth: whole allocation when present (single-pass MV lookup & Interleaved disocclusion)
     NbSetU(P, "DLSSNR.DepthSubrectBaseX", 0u);
     NbSetU(P, "DLSSNR.DepthSubrectBaseY", 0u);
+    NbSetR(P, "DLSSNR.Depth", depth);
     if (depth) {
-        NbSetR(P, "DLSSNR.Depth", depth);
         NbSetU(P, "DLSSNR.DepthSubrectWidth", w);
         NbSetU(P, "DLSSNR.DepthSubrectHeight", h);
     } else {
@@ -350,8 +377,8 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
     // motion vectors: whole allocation when present
     NbSetU(P, "DLSSNR.MVecSubrectBaseX", 0u);
     NbSetU(P, "DLSSNR.MVecSubrectBaseY", 0u);
+    NbSetR(P, "DLSSNR.MVec", mv);
     if (mv) {
-        NbSetR(P, "DLSSNR.MVec", mv);
         NbSetU(P, "DLSSNR.MVecSubrectWidth", w);
         NbSetU(P, "DLSSNR.MVecSubrectHeight", h);
         NbSetF(P, "DLSSNR.MVecScaleX", mvScaleX);
@@ -377,13 +404,42 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
     }
     NbApplyStyleControls(P, slotIndex);
 
+    const auto setProcessing = g_coreProcessing.load(std::memory_order_acquire);
+    const auto setHdr = g_coreHdr.load(std::memory_order_acquire);
+    if (setProcessing && processing) setProcessing(processing);
+    if (setHdr && hdr) setHdr(hdr);
     const int rc = g_nb.Eval(cl, activeHandle, g_nb.params, nullptr);
+    if (setHdr && hdr) setHdr(nullptr);
+    if (setProcessing && processing) setProcessing(nullptr);
     static int bad = 0;
     if (rc != NGX_OK) {
         if ((bad++ % 60) == 0) NgxLog("EvaluateFeature -> 0x%X (failure #%d)", (unsigned)rc, bad);
         return false;
     }
+    if (NgxBackendProducedOutput()) g_nb.slotResetPending[slotIndex] = false;
     return true;
+}
+
+bool NgxBackendHasProcessing() {
+    return g_coreProcessing.load(std::memory_order_acquire) != nullptr;
+}
+
+bool NgxBackendHasHdrProcessing() {
+    return NgxBackendHasProcessing() && g_coreHdr.load(std::memory_order_acquire) != nullptr;
+}
+
+bool NgxBackendHas010() { return g_coreStatus.load(std::memory_order_acquire) != nullptr; }
+bool NgxBackendHasOutputStatus() { return g_coreHasProduced.load(std::memory_order_acquire); }
+bool NgxBackendProducedOutput() { return !g_nb.Produced || g_nb.Produced() != 0; }
+bool NgxBackendGetCoreStatus(CoGpuNrStatus& status) {
+    const auto query = g_coreStatus.load(std::memory_order_acquire);
+    status.size = sizeof(status);
+    return query && query(&status) != 0;
+}
+void NgxBackendSetTemporalControls(bool preHistory, float postHistory, bool newNoise) {
+    g_nb.preHistory = preHistory;
+    g_nb.postHistory = postHistory;
+    g_nb.newNoise = newNoise;
 }
 
 extern "C" void NgxBackendSetControls(float intensity, unsigned style, float localTone,

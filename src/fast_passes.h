@@ -33,6 +33,8 @@ struct Settings {
     int      method       = kInterleaved;
     float    passes       = 3.0f;   // 1..8 for Extrapolation/Feedback/Hybrid
     int      ilPasses     = 3;      // 2..8 for Interleaved
+    bool     ilDepthDisocclusion = true;
+    int      ilPreset = 1;
     bool     haloLimit    = false;
     float    fine         = 1.0f;   // 0..2
     float    editStrength = 2.0f;   // 0..4
@@ -98,11 +100,10 @@ cbuffer FastCB : register(b0) {
 };
 SamplerState gSmp : register(s0);
 
-float3 FastClean3(float3 c) {
-    if ((asuint(c.r) & 0x7F800000u) == 0x7F800000u) c.r = 0.0;
-    if ((asuint(c.g) & 0x7F800000u) == 0x7F800000u) c.g = 0.0;
-    if ((asuint(c.b) & 0x7F800000u) == 0x7F800000u) c.b = 0.0;
-    return c;
+float3 FastClean3(float3 texel) {
+    return ((asuint(texel) & 0x7F800000u) != 0x7F800000u
+                  ? texel
+                  : (texel > 0.0 ? 65504.0 : 0.0));
 }
 float3 st_dec(float3 c) {
     c = saturate(FastClean3(c));
@@ -856,7 +857,7 @@ void main(uint3 g : SV_DispatchThreadID) {
 }
 )HLSL";
 
-static const char* kFastIlHlsl = R"HLSL(
+static const char* kFastIlBindingsHlsl = R"HLSL(
 Texture2D<float4>        gProxy    : register(t0);
 Texture2D<float4>        gBasePrev : register(t1);
 Texture2DArray<float4>   gSInc     : register(t2);
@@ -878,24 +879,122 @@ Texture2D<float2>        gDP3      : register(t17);
 Texture2D<float2>        gDP4      : register(t18);
 Texture2D<float2>        gDP5      : register(t19);
 Texture2D<float2>        gDP6      : register(t20);
+Texture2D<float4>        gStable   : register(t21);
 
 RWTexture2D<float4>      gOut      : register(u0); // Pre: FastIn; Post: FastOut
 RWTexture2DArray<float4> gDInc     : register(u1);
 RWTexture2D<float4>      gBaseCur  : register(u2);
 RWTexture2D<float4>      gTrustOut : register(u3);
 RWTexture2D<float>       gDepthOut : register(u4);
+RWTexture2D<float4>      gStableOut: register(u5);
 
-float3 IlClean3(float3 c) {
-    if ((asuint(c.r) & 0x7F800000u) == 0x7F800000u) c.r = 0.0;
-    if ((asuint(c.g) & 0x7F800000u) == 0x7F800000u) c.g = 0.0;
-    if ((asuint(c.b) & 0x7F800000u) == 0x7F800000u) c.b = 0.0;
-    return c;
+float3 IlClean3(float3 texel) {
+    return ((asuint(texel) & 0x7F800000u) != 0x7F800000u
+                  ? texel
+                  : (texel > 0.0 ? 65504.0 : 0.0));
 }
 float2 IlClean2(float2 v) {
     if ((asuint(v.x) & 0x7F800000u) == 0x7F800000u) v.x = 0.0;
     if ((asuint(v.y) & 0x7F800000u) == 0x7F800000u) v.y = 0.0;
     return v;
 }
+float4 IlStableAt(float2 p, int2 grid, int2 offset) {
+    float2 f = p - 0.5;
+    int2 i = int2(floor(f)), hi = grid - 1;
+    float2 w = frac(f);
+    float4 a = gStable.Load(int3(offset + clamp(i, 0, hi), 0));
+    float4 b = gStable.Load(int3(offset + clamp(i + int2(1, 0), 0, hi), 0));
+    float4 c = gStable.Load(int3(offset + clamp(i + int2(0, 1), 0, hi), 0));
+    float4 d = gStable.Load(int3(offset + clamp(i + int2(1, 1), 0, hi), 0));
+    return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
+}
+
+)HLSL";
+
+static const char* kFastIlStableHlsl = R"HLSL(
+float3 IlLimitCorrection(float3 value) {
+    float3 a = abs(value);
+    return value * min(1.0, 0.02 / max(max(a.x, max(a.y, a.z)), 1e-6));
+}
+
+// Port of il.comp's step 6. Each invocation reduces one 8x8 block.
+void IlStableReduce(uint2 cell, uint2 sz, uint2 mbase, uint2 mgrid,
+                    float2 mscale, uint slot, uint n, uint flags) {
+    uint2 origin = cell * 8u;
+    float3 jump = 0.0;
+    float count = 0.0, stayed = 0.0;
+    for (uint y = 0u; y < 8u; y += 4u) {
+        for (uint x = 0u; x < 8u; ++x) {
+            uint2 p = origin + uint2(x, y);
+            if (any(p >= sz)) continue;
+            float4 previous = gSInc.Load(int4(int2(p), int(slot), 0));
+            float3 answer = saturate(IlClean3(gAnswer.Load(int3(int2(p), 0)).rgb));
+            float3 input = saturate(IlClean3(gBasePrev.Load(int3(int2(p), 0)).rgb));
+            jump += previous.rgb - (answer - input);
+            stayed += previous.a > 0.5 ? 1.0 : 0.0;
+            count += 1.0;
+        }
+    }
+    jump *= smoothstep(0.25, 0.75, count / 16.0) / max(count, 1.0);
+    int2 grid = int2((sz + 7u) / 8u);
+    uint2 center = min(origin + 4u, sz - 1u);
+    uint2 motionAt = mbase + min(uint2((float2(center) + 0.5) * float2(mgrid) / float2(sz)), mgrid - 1u);
+    float2 rawMotion = IlClean2(gMotion.Load(int3(int2(motionAt), 0)).xy) * mscale;
+    float2 motion = (1.0 - stayed / max(count, 1.0)) * rawMotion;
+    float2 prevCell = (float2(center) + 0.5 + motion) / 8.0;
+    float3 correction = 0.0;
+    float wideJump = 0.0, previousAge = 1.0;
+    if ((flags & 16u) != 0u && all(prevCell >= 0.0) && all(prevCell <= float2(grid))) {
+        correction = IlStableAt(prevCell, grid, int2(0, 0)).rgb;
+        previousAge = IlStableAt(prevCell, grid, int2(grid.x, 0)).r;
+        float4 wideMean = 0.0;
+        float samples = 0.0;
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                int2 p = int2(floor(prevCell)) + 4 * int2(dx, dy);
+                if (any(p < 0) || any(p >= grid)) continue;
+                float4 sampleValue = gStable.Load(int3(p, 0));
+                wideMean += float4(sampleValue.rgb, sampleValue.a <= 0.25 ? sampleValue.a : 0.0);
+                samples += 1.0;
+            }
+        }
+        wideMean /= max(samples, 1.0);
+        correction -= wideMean.rgb;
+        wideJump = wideMean.a;
+    }
+    float uncovered = 0.0;
+    if ((flags & 512u) != 0u) {
+        for (uint k = 0u; k < 16u; ++k) {
+            uint2 p = min(origin + uint2(1u + 2u * (k & 3u), 1u + 2u * (k >> 2u)), sz - 1u);
+            float2 q = float2(p) + 0.5 + rawMotion;
+            if (any(q < 0.0) || any(q >= float2(sz))) continue;
+            float nearNow = gDepthCur.Load(int3(int2(p), 0)).r;
+            float nearOld = gDepthPrev.Load(int3(int2(q), 0)).r;
+            uncovered += smoothstep(0.05, 0.2, (nearOld - nearNow) / max(nearNow, 1e-7)) / 16.0;
+        }
+        uncovered = smoothstep(0.3, 0.7, uncovered);
+    }
+    float age = min(previousAge * (1.0 - uncovered) + 1.0 / 24.0, 1.0);
+    float mature = smoothstep(0.5, 1.0, age);
+    float motionWeight = 1.0 - smoothstep(0.03, 0.08, length(motion) / float(sz.y));
+    correction = IlLimitCorrection(0.75 * motionWeight * mature * (correction + jump));
+    correction = IlLimitCorrection(correction + motionWeight * (float(n - 2u) / float(n)) * wideJump * mature);
+    float luma = clamp(dot(jump, float3(0.2126, 0.7152, 0.0722)), -0.2, 0.2);
+    float nextJump = age < (float(n) + 0.5) / 24.0 ? 0.0 : luma + (age < 0.5 ? 0.5 : 0.0);
+    gStableOut[cell] = float4(correction, nextJump);
+    gStableOut[cell + uint2(grid.x, 0u)] = float4(age, 0.0, 0.0, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint2 sz = gU[0].xy;
+    if (any(id.xy >= (sz + 7u) / 8u)) return;
+    IlStableReduce(id.xy, sz, gU[0].zw, max(gU[1].xy, uint2(1u, 1u)),
+                   gF[0].xy, gU[1].w, gU[2].x, gU[2].y);
+}
+)HLSL";
+
+static const char* kFastIlHlsl = R"HLSL(
 float3 post_slot_linear(uint k, float3 base, float3 rgb, uint flags, uint styles, float4 inten) {
     if ((flags & 2048u) == 0u) return rgb;
     uint kk = min(k, 3u);
@@ -982,7 +1081,7 @@ float4 lvb_ex(uint l, uint i, float2 p, uint2 sz, bool bil, float4 wb) {
     float4 cc = lv_read(l, c[2] + off), d = lv_read(l, c[3] + off);
     if (!bil) return lerp(lerp(a, b, t.x), lerp(cc, d, t.x), t.y);
     float sw = wb.x + wb.y + wb.z + wb.w;
-    return (sw > 1e-4) ? ((a * wb.x + b * wb.y + cc * wb.z + d * wb.w) / sw * min(sw * 4.0, 1.0)) : float4(0, 0, 0, 0);
+    return (sw > 1e-4) ? ((a * wb.x + b * wb.y + cc * wb.z + d * wb.w) / max(sw, 1e-4) * min(sw * 4.0, 1.0)) : float4(0, 0, 0, 0);
 }
 float3 pull_inc(uint i, float2 p, uint2 sz, bool bil, float4 wl[6]) {
     float4 top0 = lvb_ex(6u, i, p, sz, false, float4(0, 0, 0, 0));
@@ -1062,10 +1161,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         float3 z = saturate(IlClean3(gProxy.Load(int3(ip, 0)).rgb));
         for (uint i = 0u; i < n; ++i) {
-            float3 curD = gSInc.Load(int4(ip, int(i), 0)).rgb;
+            float4 curD = gSInc.Load(int4(ip, int(i), 0));
             float3 fill = pull_inc(i, float2(id.xy) + 0.5, sz, bil, wl);
-            float3 v = lerp(fill, curD, trust);
-            gDInc[uint3(id.xy, i)] = float4(v, 0.0);
+            float3 v = lerp(fill, curD.rgb, trust);
+            gDInc[uint3(id.xy, i)] = float4(v, curD.a);
             if (i < slot && ((warmMask & (1u << i)) != 0u)) {
                 z = post_slot_linear(i, z, z + v, flags, styles, inten);
             }
@@ -1164,7 +1263,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             bool validSlot = (warmMask & (1u << i)) != 0u;
             float3 v = (!validSlot || !inside) ? float3(0, 0, 0) : ((flags & 1u) != 0u ? bil_inc(i, q, sz) : gSInc.Load(int4(ip, int(i), 0)).rgb);
             if (validSlot && stay > 0.0) v = lerp(v, gSInc.Load(int4(ip, int(i), 0)).rgb, stay);
-            gDInc[uint3(id.xy, i)] = float4(v, 0.0);
+            gDInc[uint3(id.xy, i)] = float4(v, i == slot ? stay : 0.0);
             if (i < slot && validSlot) {
                 z = post_slot_linear(i, z, z + trust * v, flags, styles, inten);
             }
@@ -1193,6 +1292,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         o = post_slot_linear(i, o, o + v, flags, styles, inten);
     }
     if ((flags & 2048u) != 0u && inten.x > 1.0) o = post_overdrive_final(b, o, inten.x);
+    if ((flags & 16u) != 0u)
+        o += IlStableAt((float2(id.xy) + 0.5) / 8.0, int2((sz + 7u) / 8u), int2(0, 0)).rgb;
     gOut[id.xy] = float4(saturate(o), 1.0);
 }
 )HLSL";
@@ -1227,6 +1328,9 @@ public:
         histCur_ = 0;
         ilValid_ = false;
         ilDepthValid_ = false;
+        ilStableValid_ = false;
+        ilStableCur_ = 0;
+        lastIlPreset_ = 1;
         ilCur_ = 0;
         ilBcur_ = 0;
         ilDcur_ = 0;
@@ -1252,6 +1356,7 @@ public:
         psoBox_.Reset();
         psoApply_.Reset();
         psoIl_.Reset();
+        psoIlStable_.Reset();
         psoIlPp_.Reset();
         psoTo8_.Reset();
 
@@ -1262,7 +1367,7 @@ public:
         for (int i = 0; i < 2; ++i) {
             D_[i].Reset(); T_[i].Reset(); G_[i].Reset();
             F0_[i].Reset(); F1_[i].Reset();
-            ilBase_[i].Reset(); ilInc_[i].Reset(); ilDepth_[i].Reset();
+            ilBase_[i].Reset(); ilInc_[i].Reset(); ilDepth_[i].Reset(); ilStable_[i].Reset();
         }
         ilTrust_.Reset();
         for (int l = 0; l < 6; ++l) { ilPyr_[l].Reset(); ilDPyr_[l].Reset(); }
@@ -1272,6 +1377,7 @@ public:
         histValid_ = false;
         ilValid_ = false;
         ilDepthValid_ = false;
+        ilStableValid_ = false;
         ilWarmMask_ = 0;
         ilFrame_ = 0;
         didPreThisFrame_ = false;
@@ -1315,6 +1421,17 @@ public:
             if (!EnsureInterleavedPipelinesAndResources(logErr)) {
                 return false;
             }
+            if (s.ilPreset == 2) {
+                if (!psoIlStable_) {
+                    const std::string stable = std::string(kFastIlGradeHlsl) + kFastIlBindingsHlsl + kFastIlStableHlsl;
+                    if (!CompileCS(stable, "fast_il_stable.hlsl", psoIlStable_, logErr)) return false;
+                }
+                for (auto& tex : ilStable_) {
+                    if (!tex && !CreateTex2D(dev_.Get(), 2u * ((w_ + 7u) / 8u), (h_ + 7u) / 8u,
+                            DXGI_FORMAT_R16G16B16A16_FLOAT, 1, false, true, tex, "ilStable", logErr))
+                        return false;
+                }
+            }
         }
         ready_ = true;
         return true;
@@ -1343,14 +1460,17 @@ public:
         outEffMethod = eff;
 
         const bool ilSlotsChanged = (eff == kInterleaved && (uint32_t)std::clamp(s.ilPasses, 2, 8) != ilSlotsBuilt_);
-        if (reset || eff != lastPreMethod_ || ilSlotsChanged) {
+        const bool ilPresetChanged = eff == kInterleaved && s.ilPreset != lastIlPreset_;
+        if (reset || eff != lastPreMethod_ || ilSlotsChanged || ilPresetChanged) {
             histValid_ = false;
             ilValid_ = false;
             ilDepthValid_ = false;
+            ilStableValid_ = false;
             ilWarmMask_ = 0;
             ilFrame_ = 0;
         }
         lastPreMethod_ = eff;
+        lastIlPreset_ = s.ilPreset;
         lastHasMv_ = hasMv;
         frameParity_ ^= 1u;
         pageCursor_ = frameParity_ * kPagesPerFrm;
@@ -1441,6 +1561,7 @@ public:
         const bool graded = (s.style != 0u || std::fabs(s.intensity - 1.0f) > 1e-4f);
         if (graded != ilGradedLast_) {
             ilValid_ = false;
+            ilStableValid_ = false;
             ilWarmMask_ = 0;
             ilFrame_ = 0;
             ilGradedLast_ = graded;
@@ -1449,7 +1570,7 @@ public:
 
         lastPreSlot_ = ilFrame_ % N;
         const bool isMoving = hasMv && ilValid_ && (ilWarmMask_ == ((1u << N) - 1u));
-        const bool canDepthDisocc = hasDepth && ilDepthValid_;
+        const bool canDepthDisocc = s.ilDepthDisocclusion && hasDepth && ilDepthValid_;
         const uint32_t baseNext = ilBcur_ ^ 1u;
         const uint32_t incNext  = ilCur_  ^ 1u;
         const uint32_t depCur   = ilDcur_ ^ 1u;
@@ -1593,8 +1714,8 @@ public:
             Barrier(cl, ilDepth_[ilDcur_].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             Barrier(cl, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
             ilDcur_ = depCur;
-            ilDepthValid_ = true;
         }
+        ilDepthValid_ = hasDepth;
         Barrier(cl, fastIn_.Get(),           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         fastInState_ = D3D12_RESOURCE_STATE_COMMON;
         Barrier(cl, ilBase_[baseNext].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
@@ -1615,7 +1736,9 @@ public:
     bool RecordPost(ID3D12GraphicsCommandList* cl,
                     ID3D12Resource* srcColor, D3D12_RESOURCE_STATES srcState,
                     ID3D12Resource* netOut,   D3D12_RESOURCE_STATES netOutState,
-                    const Settings& s, bool alsoMake8Bit) {
+                    const Settings& s, bool alsoMake8Bit,
+                    ID3D12Resource* motion, D3D12_RESOURCE_STATES motionState,
+                    float motionScaleX, float motionScaleY) {
         if (!ready_ || !didPreThisFrame_ || !cl || !srcColor || !netOut) return false;
         const int eff = lastPreMethod_;
         if (eff < 0) return false;
@@ -1803,11 +1926,54 @@ public:
         memcpy(&cb[18], &k0, 4);  memcpy(&cb[19], &k1, 4);
         memcpy(&cb[20], &lastPreInten_[0], 16);
 
-        ID3D12Resource* srvs[12] = {
-            ilBase_[ilBcur_].Get(), fastIn_.Get(), ilInc_[ilCur_].Get(), srcColor, netOut, ilTrust_.Get()
+        ID3D12Resource* srvs[kSrvCount] = {
+            ilBase_[ilBcur_].Get(), fastIn_.Get(), ilInc_[ilCur_].Get(), nullptr, netOut, ilTrust_.Get()
         };
+        const bool stabilize = s.ilPreset == 2 && ilValid_ && motion;
+        if (stabilize) {
+            const uint32_t nextStable = ilStableCur_ ^ 1u;
+            ID3D12Resource* prev = ilStable_[ilStableCur_].Get();
+            ID3D12Resource* curr = ilStable_[nextStable].Get();
+            constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+            Barrier(cl, motion, motionState, read);
+            if (ilStableValid_) Barrier(cl, prev, common, read);
+            Barrier(cl, curr, common, write);
+            const bool depthDisocclusion = (lastPreFlags_ & 512u) != 0;
+            if (depthDisocclusion) {
+                srvs[13] = ilDepth_[ilDcur_].Get();
+                srvs[14] = ilDepth_[ilDcur_ ^ 1u].Get();
+                Barrier(cl, srvs[13], common, read);
+                Barrier(cl, srvs[14], common, read);
+            }
+            srvs[3] = motion;
+            srvs[21] = ilStableValid_ ? prev : nullptr;
+            ID3D12Resource* stableUavs[kUavCount] = {};
+            stableUavs[5] = curr;
+            cb[9] = lastPreFlags_ | (ilStableValid_ ? 16u : 0u);
+            memcpy(&cb[16], &motionScaleX, sizeof(motionScaleX));
+            memcpy(&cb[17], &motionScaleY, sizeof(motionScaleY));
+            Dispatch(cl, psoIlStable_.Get(), srvs, kSrvCount, stableUavs, 6, cb,
+                     (w_ + 63u) / 64u, (h_ + 63u) / 64u);
+            Barrier(cl, curr, write, read);
+            if (ilStableValid_) Barrier(cl, prev, read, common);
+            if (depthDisocclusion) {
+                Barrier(cl, srvs[13], read, common);
+                Barrier(cl, srvs[14], read, common);
+                srvs[13] = srvs[14] = nullptr;
+            }
+            Barrier(cl, motion, read, motionState);
+            srvs[3] = nullptr;
+            srvs[21] = curr;
+            cb[9] = lastPreFlags_ | 16u;
+            ilStableCur_ = nextStable;
+        }
+        ilStableValid_ = stabilize;
         ID3D12Resource* uavs[10] = { fastOut_.Get(), ilInc_[ilNext].Get() };
-        Dispatch(cl, psoIl_.Get(), srvs, 6, uavs, 2, cb, gx, gy);
+        Dispatch(cl, psoIl_.Get(), srvs, stabilize ? kSrvCount : 6u, uavs, 2, cb, gx, gy);
+        if (stabilize)
+            Barrier(cl, srvs[21], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 
         Barrier(cl, fastOut_.Get(),         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         Barrier(cl, ilInc_[ilNext].Get(),   D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
@@ -1963,7 +2129,7 @@ private:
     }
 
     bool EnsureInterleavedPipelinesAndResources(std::string& err) {
-        const std::string ilSrc = std::string(kFastIlGradeHlsl) + kFastIlHlsl;
+        const std::string ilSrc = std::string(kFastIlGradeHlsl) + kFastIlBindingsHlsl + kFastIlHlsl;
         if (!CompileCS(ilSrc,         "fast_il.hlsl",   psoIl_,   err)) return false;
         if (!CompileCS(kFastIlPpHlsl, "fast_ilpp.hlsl", psoIlPp_, err)) return false;
 
@@ -2107,6 +2273,9 @@ private:
 
     bool     ilValid_      = false;
     bool     ilDepthValid_ = false;
+    bool     ilStableValid_ = false;
+    uint32_t ilStableCur_ = 0;
+    int      lastIlPreset_ = 1;
     bool     ilGradedLast_ = false;
     uint32_t ilCur_        = 0;
     uint32_t ilBcur_       = 0;
@@ -2123,12 +2292,12 @@ private:
     ComPtr<ID3D12RootSignature>  rs_;
     ComPtr<ID3D12DescriptorHeap> heap_;
 
-    ComPtr<ID3D12PipelineState>  psoFbIn_, psoPrep_, psoBox_, psoApply_, psoIl_, psoIlPp_, psoTo8_;
+    ComPtr<ID3D12PipelineState>  psoFbIn_, psoPrep_, psoBox_, psoApply_, psoIl_, psoIlStable_, psoIlPp_, psoTo8_;
 
     ComPtr<ID3D12Resource> fastIn_, fastOut_, fastOut8_, fbAdd_, fineH_;
     HANDLE fastInShared_ = nullptr;
     ComPtr<ID3D12Resource> D_[2], T_[2], G_[2], F0_[2], F1_[2];
-    ComPtr<ID3D12Resource> ilBase_[2], ilInc_[2], ilDepth_[2], ilTrust_, ilPyr_[6], ilDPyr_[6];
+    ComPtr<ID3D12Resource> ilBase_[2], ilInc_[2], ilDepth_[2], ilStable_[2], ilTrust_, ilPyr_[6], ilDPyr_[6];
 };
 
 } // namespace FastPasses

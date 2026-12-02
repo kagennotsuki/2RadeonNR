@@ -1,0 +1,62 @@
+# Build the Vulkan-only CoGPU worker with the baseline D3D12 compute and UI code.
+param(
+    [string]$Out = (Join-Path $PSScriptRoot '..\out\vulkan-worker'),
+    [string]$VulkanInclude = $(if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Include' })
+)
+$ErrorActionPreference = 'Stop'
+$repo = Resolve-Path (Join-Path $PSScriptRoot '..')
+$src  = Join-Path $repo 'src'
+$imgui = Join-Path $repo 'third_party\imgui-1.90.9'
+$pluginSdk = Join-Path $repo 'third_party\optiscaler-plugin-sdk'
+if (-not $VulkanInclude -or -not (Test-Path -LiteralPath (Join-Path $VulkanInclude 'vulkan\vulkan.h'))) {
+    throw 'Pass -VulkanInclude pointing to Vulkan-Headers/include, or set VULKAN_SDK.'
+}
+$VulkanInclude = (Resolve-Path -LiteralPath $VulkanInclude).Path
+
+$vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+if (-not (Test-Path -LiteralPath $vcvars)) {
+    $vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+}
+if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found; run from VS x64 Developer Prompt or adjust path." }
+if (-not (Test-Path -LiteralPath $Out)) { New-Item -ItemType Directory -Path $Out -Force | Out-Null }
+$Out = (Resolve-Path $Out).Path
+
+$incs = @(
+    $imgui,
+    (Join-Path $imgui 'backends'),
+    $src,
+    $pluginSdk,
+    $VulkanInclude
+) | ForEach-Object { "/I`"$_`"" }
+
+$cppSrcs = @(
+    (Join-Path $src 'ffx_core_reuse.cpp'),
+    (Join-Path $src 'ffx_adapter_on_core.cpp'),
+    (Join-Path $src 'ngx_f18_backend.cpp'),
+    (Join-Path $imgui 'imgui.cpp'),
+    (Join-Path $imgui 'imgui_draw.cpp'),
+    (Join-Path $imgui 'imgui_tables.cpp'),
+    (Join-Path $imgui 'imgui_widgets.cpp'),
+    (Join-Path $imgui 'backends\imgui_impl_dx12.cpp'),
+    (Join-Path $imgui 'backends\imgui_impl_vulkan.cpp')
+) | ForEach-Object { "`"$_`"" }
+
+$cl = @(
+    'cl /nologo /LD /O2 /Ob2 /MT /GR /EHsc /std:c++20 /utf-8',
+    '/DWIN32 /D_WINDOWS /DNDEBUG /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN',
+    '/DCOGPU_VULKAN_WORKER /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release" /DIMGUI_IMPL_VULKAN_NO_PROTOTYPES',
+    ($incs -join ' '),
+    ($cppSrcs -join ' '),
+    "/Fo`"$Out\\`" /Fd`"$Out\vc.pdb`"",
+    '/link',
+    "/IMPLIB:`"$Out\cogpu_vulkan_worker.lib`"",
+    "/OUT:`"$Out\cogpu_vulkan_worker.dll`"",
+    '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib dxcore.lib dcomp.lib d3d11.lib d3dcompiler.lib',
+    'kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib'
+) -join ' '
+
+$cmd = "`"$vcvars`" >nul 2>&1 && cd /d `"$src`" && $cl"
+& cmd.exe /c $cmd
+if ($LASTEXITCODE -ne 0) { throw "compile failed exit=$LASTEXITCODE" }
+$dll = Join-Path $Out 'cogpu_vulkan_worker.dll'
+Write-Host "[build-vulkan-worker] OK $((Get-Item $dll).Length) bytes -> $dll"

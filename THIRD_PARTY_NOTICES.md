@@ -6,13 +6,16 @@ This repository incorporates or builds upon several open-source components and c
 
 ## 1. Upstream Inspirations & Core Runtime Reference
 
-### DLSSNR-AMD (v0.0.9)
+### DLSSNR-AMD (v0.0.9 and v0.1.0-hotfix)
 - **Author / Repository**: `mochizuki0323` — <https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases>
 - **License**: **MIT License** (`Copyright (c) 2026 mochizuki0323`)
 - **Usage in This Project**:
-  - Provides the AMD secondary-GPU neural rendering runtime (`dlssnr_core.dll`, built from `v0.0.9` with single-GPU present hooks and passthrough paths stubbed out via `src/stage1_dlssnr_core/build_dlssnr_core_009.py` & `nr_clean_ngx_stubs.cpp`).
+  - Provides the AMD secondary-GPU neural rendering runtime. The headless builds use `src/stage1_dlssnr_core/build_dlssnr_core_009.py` or `src/stage1_dlssnr_core/build_dlssnr_core_010.py` with `nr_clean_ngx_stubs.cpp`.
+  - The HLSL Interleaved Preset 2 correction in `src/fast_passes.h` adapts the MIT-licensed algorithm in `windows/shaders/renodx-fast/il.comp` from commit `c538883e79d0b13601f7ddd0d5e6e231bb619aa9`. The upstream license text is available in `third_party/dlssnr-amd-vulkan/LICENSE`.
+  - `src/vulkan/vulkan_menu_native.inl` adapts the Vulkan NR Control rendering from the same commit. The two GLSL files in `src/vulkan/menu_shaders/` retain the upstream composition shaders. See `third_party/dlssnr-amd-vulkan/LICENSE`.
+  - `src/nr_processing_params.h` reuses the menu rows from the upstream `nr_wilsjo2_keys.hpp` and `nr_renodx_keys.hpp`. The headless worker calls the upstream wilsjo2 and RenoDX processing stages from the same commit. See `third_party/dlssnr-amd-vulkan/LICENSE`.
   - Default configuration `configs/dlssnr-amd.ini` originates from `DLSSNR-AMD`.
-  - Model weight packs (`dlssnr-amd/*.bin`, `aco/`, `shaders/`) are **not bundled** in this Git repository due to GitHub file size limits (>100 MB); obtain them directly from the official `mochizuki0323/DLSSNR-AMD` v0.0.9 release.
+  - Model weights, ACO files and shaders are available from the matching upstream release. `src/stage1_dlssnr_core/prepare_assets_010.ps1` stages the 0.1.0-hotfix assets and verifies the generated weights against upstream hashes.
 
 ### Neural-coprocessor (MGPU Bridge)
 - **Author / Repository**: `maohgad-web` — <https://github.com/maohgad-web/Neural-coprocessor>
@@ -29,10 +32,17 @@ This repository incorporates or builds upon several open-source components and c
 
 ## 2. Bundled Source Dependencies (`third_party/`)
 
+### OptiScaler Vulkan provider interface
+
+- The Vulkan provider uses the existing OptiScaler Plugin SDK under its MIT license. See `third_party/optiscaler-plugin-sdk/LICENSE`.
+- The provider uses Vulkan headers from KhronosGroup. The build accepts the headers directory as an input.
+- Vulkan semaphore retirement was reviewed against mochizuki0323/DLSSNR-AMD commit `9503f6b180df45305b38fbd21cd9f705164f2ab1`. See `third_party/dlssnr-amd-vulkan/LICENSE`.
+
+
 ### Dear ImGui (v1.90.9)
 - **Repository**: <https://github.com/ocornut/imgui>
 - **License**: **MIT License** (see `third_party/imgui-1.90.9/LICENSE.txt`)
-- **Usage**: In-game DX12 parameter overlay (`Del` menu).
+- **Usage**: In-game DX12 and Vulkan parameter overlays, including the upstream Vulkan backend for 1.90.9.
 
 ### MinHook
 - **Repository**: <https://github.com/TsudaKageyu/minhook>

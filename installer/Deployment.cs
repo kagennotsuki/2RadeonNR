@@ -128,7 +128,6 @@ namespace RadeonInstaller
         public string Existing;
         public byte[] Content;
         public bool Remove;
-        public bool KeepOnUninstall;
     }
 
     sealed class Preview
@@ -194,6 +193,7 @@ namespace RadeonInstaller
                 "xess_proxy.log.txt", "xess_proxy.backend.txt", "nvngx_dlssd.dll", @"openrr-amd\nvngx_dlssd.dll" });
             known.UnionWith(OldCogpuBins);
             known.UnionWith(OldCogpuTexts);
+            known.UnionWith(Settings.AllWeightFiles().Select(w => @"dlssnr-amd\" + w));
             nrFiles = new HashSet<string>(package.Files.Where(f =>
                 f.Group == "nr" || f.Group == "dx12" || f.Group == "dxopenrr" ||
                 f.Group == "reframework" || f.Group == "reopenrr" || f.Group == "reframework_fw" || f.Group == "vulkan")
@@ -205,6 +205,7 @@ namespace RadeonInstaller
                 "nvngx_dlssd.dll", @"openrr-amd\nvngx_dlssd.dll" });
             nrFiles.UnionWith(OldCogpuBins);
             nrFiles.UnionWith(OldCogpuTexts);
+            nrFiles.UnionWith(Settings.AllWeightFiles().Select(w => @"dlssnr-amd\" + w));
         }
 
         public string Version { get { return package.Version; } }
@@ -318,7 +319,9 @@ namespace RadeonInstaller
                 Paths.Same(relative, "xess_proxy.saved.ini") || Paths.Same(relative, "xess_proxy.gpu.txt") ||
                 Paths.Same(relative, "xess_proxy.log.txt") || Paths.Same(relative, "xess_proxy.backend.txt") ||
                 (relative.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase) &&
-                 relative.EndsWith("pipeline.cache", StringComparison.OrdinalIgnoreCase)) ||
+                 (relative.EndsWith("pipeline.cache", StringComparison.OrdinalIgnoreCase) ||
+                  (relative.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) &&
+                   Path.GetFileName(relative).StartsWith("CC_", StringComparison.OrdinalIgnoreCase)))) ||
                 OldCogpuTexts.Any(t => Paths.Same(relative, t));
         }
 
@@ -469,6 +472,12 @@ namespace RadeonInstaller
                     throw new IOException("安装跨卡 NR 必须先提供所选档位所需的权重文件。缺少：" + string.Join("、", wr.MissingItems));
                 foreach (var kv in wr.DirectImports)
                     weightImports.Add(Tuple.Create(@"dlssnr-amd\" + kv.Key, kv.Value));
+                foreach (string wRel in Settings.AllWeightFiles())
+                {
+                    string relTarget = @"dlssnr-amd\" + wRel;
+                    if (!wr.DirectImports.ContainsKey(wRel) && File.Exists(Paths.Under(game.Root, relTarget)))
+                        targets.Add(relTarget);
+                }
                 plan.GeneratedWeights.AddRange(wr.GeneratedItems);
                 plan.SourceDll = wr.SourceDll;
                 plan.DllVersion = wr.DllVersion;
@@ -533,8 +542,7 @@ namespace RadeonInstaller
                 AddChange(game, record, plan, new Change {
                     Target = import.Item1,
                     ExternalSource = import.Item2,
-                    Hash = Paths.Hash(import.Item2),
-                    KeepOnUninstall = true
+                    Hash = Paths.Hash(import.Item2)
                 });
             }
             if (useRedOtterDxOpenRr)
@@ -687,10 +695,15 @@ namespace RadeonInstaller
                 if (change.ExternalSource != null && (!File.Exists(change.ExternalSource) || !Paths.Same(Paths.Hash(change.ExternalSource), change.Hash)))
                     throw new IOException("所选权重文件校验失败：" + change.ExternalSource);
             }
-            if (plan.GeneratedWeights.Count > 0)
-                BuildAndInstallWeights(game, plan, report);
+            var generatedHashes = plan.GeneratedWeights.Count > 0
+                ? BuildAndInstallWeights(game, plan, report)
+                : null;
             Adopt(game, plan);
             Record record = Open(game);
+            if (generatedHashes != null)
+            {
+                foreach (var kv in generatedHashes) record.Files[kv.Key] = kv.Value;
+            }
             record.Mode = "partial";
             Save(game, record);
             int completed = 0;
@@ -699,13 +712,10 @@ namespace RadeonInstaller
                 // Recheck after preflight because the directory may be open in another tool.
                 string target = Paths.Under(game.Root, change.Target);
                 if (!Paths.Same(Existing(target), change.Existing)) throw new IOException("文件已变化：" + change.Target);
-                if (!change.KeepOnUninstall)
-                {
-                    record.PendingPath = change.Target;
-                    record.PendingHash = change.Hash;
-                    record.PreviousHash = change.Existing;
-                    Save(game, record);
-                }
+                record.PendingPath = change.Target;
+                record.PendingHash = change.Hash;
+                record.PreviousHash = change.Existing;
+                Save(game, record);
                 if (change.Remove)
                 {
                     string bakPath = BackupFile(game, change.Target);
@@ -736,14 +746,16 @@ namespace RadeonInstaller
                                 throw new IOException("暂存校验失败：" + change.Target);
                         });
                     }
-                    if (!change.KeepOnUninstall) record.Files[change.Target] = change.Hash;
-                    else report("已导入权重：" + change.Target);
+                    record.Files[change.Target] = change.Hash;
+                    if (change.ExternalSource != null && change.Target.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase))
+                        report("已导入权重：" + change.Target);
                 }
-                if (!change.KeepOnUninstall) ClearPending(record);
+                ClearPending(record);
                 Save(game, record);
                 if (++completed % 200 == 0)
                     report("已处理 " + completed + " / " + plan.Changes.Count + " 项。");
             }
+            if (!options.CrossGpuNr) CleanupGameWeightArtifacts(game, false);
             record.Mode = options.ModeId;
             record.OptiSource = game.Api == "Vulkan" && options.CrossGpuNr ? "redotter" : (options.IsOpenNr ? "opennr" : "redotter");
             Save(game, record);
@@ -787,8 +799,9 @@ namespace RadeonInstaller
             }
         }
 
-        void BuildAndInstallWeights(Game game, Preview plan, Action<string> report)
+        Dictionary<string, string> BuildAndInstallWeights(Game game, Preview plan, Action<string> report)
         {
+            var deployed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string cacheDir = ResolveWritableWeightCacheDir();
             string workDir = Path.Combine(Path.GetTempPath(), "2radeonnr-mt-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(workDir);
@@ -918,15 +931,18 @@ namespace RadeonInstaller
                 {
                     string src = findBin(rel);
                     if (src == null) throw new IOException("权重生成缺失：" + rel);
-                    string dest = Paths.Under(game.Root, @"dlssnr-amd\" + rel);
+                    string relTarget = @"dlssnr-amd\" + rel;
+                    string dest = Paths.Under(game.Root, relTarget);
+                    string srcHash = Paths.Hash(src);
                     if (!Paths.Same(src, dest))
                     {
-                        string srcHash = Paths.Hash(src);
                         if (!Paths.Same(Existing(dest), srcHash))
                             Paths.AtomicWrite(dest, tmp => File.Copy(src, tmp, true));
-                        report("已生成并部署权重：dlssnr-amd\\" + rel);
+                        report("已生成并部署权重：" + relTarget);
                     }
+                    deployed[relTarget] = srcHash;
                 }
+                return deployed;
             }
             finally
             {
@@ -1099,8 +1115,51 @@ namespace RadeonInstaller
                     report("待处理 " + file + " · " + ex.Message);
                 }
             }
+            if (remaining == 0) CleanupGameWeightArtifacts(game, true);
             report(remaining == 0 ? "卸载完成。" : "仍有 " + remaining + " 项待处理。");
             return remaining;
+        }
+
+        static void CleanupGameWeightArtifacts(Game game, bool fullUninstall)
+        {
+            string nrDir = Paths.Under(game.Root, "dlssnr-amd");
+            if (Directory.Exists(nrDir))
+            {
+                foreach (string bin in Directory.EnumerateFiles(nrDir, "CC_*.bin", SearchOption.TopDirectoryOnly))
+                {
+                    try { File.Delete(bin); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                }
+                foreach (string dirName in new[] { "aco-cache", @"aco\cache" })
+                {
+                    string cacheSub = Paths.Under(nrDir, dirName);
+                    if (Directory.Exists(cacheSub))
+                    {
+                        try { Directory.Delete(cacheSub, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    }
+                }
+                foreach (string pipeDir in Directory.EnumerateDirectories(nrDir, "pipeline-binaries", SearchOption.AllDirectories))
+                {
+                    try { Directory.Delete(pipeDir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                }
+                PruneEmptyDirectories(nrDir);
+            }
+            if (fullUninstall)
+            {
+                foreach (string rootDir in new[] { "OptiScaler", "openrr-amd", "opennr-rr", "experimental_lighting", "reframework" })
+                    PruneEmptyDirectories(Paths.Under(game.Root, rootDir));
+            }
+        }
+
+        static void PruneEmptyDirectories(string dir)
+        {
+            if (!Directory.Exists(dir)) return;
+            foreach (string child in Directory.GetDirectories(dir)) PruneEmptyDirectories(child);
+            try
+            {
+                if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir, false);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         void EnsureClosed(Game game)

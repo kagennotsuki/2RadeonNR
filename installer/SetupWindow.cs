@@ -713,7 +713,7 @@ namespace RadeonInstaller
             return Busy(async () =>
             {
                 string locations = string.Join("\r\n", executables);
-                if (!Confirm("直接卸载", "将移除已管理的组件文件，并保留模型权重。卸载不会创建备份。\r\n\r\n" + locations, "卸载")) return;
+                if (!Confirm("直接卸载", "将彻底移除已管理的组件与游戏目录内的模型权重（安装包缓存区保留的权重不受影响），并恢复此前备份的原版文件。\r\n\r\n" + locations, "卸载")) return;
                 await Task.Run(() =>
                 {
                     foreach (string exe in executables)

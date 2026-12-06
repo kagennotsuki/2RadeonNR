@@ -37,7 +37,7 @@ Windows x64 · 2026-12-07
 
 接管与卸载
 「接管旧安装」会辨认 OptiScaler、OpenNR、旧版 CoGPU（cogpu_*）与 2RadeonNR 文件。
-「卸载此游戏」和「卸载全部」会移除全部安装器管理的组件（包括由安装器放入游戏目录的 nvngx_dlssd.dll 并恢复此前备份的原版），同时保留用户自备或导入的 .bin 模型权重。文件占用时请先退出游戏再重试。
+「卸载此游戏」和「卸载全部」会彻底移除全部安装器管理的组件、游戏目录内由安装器部署/生成的 .bin 模型权重与运行缓存（同时自动清理空目录），并恢复此前备份的原版 nvngx_dlssd.dll；安装器自身目录下的 dlssnr-amd\ 权重缓存不受影响。文件占用时请先退出游戏再重试。
 
 排查
 查看游戏目录 OptiScaler.log、dlssnr-amd.log、xess_proxy.log、%LOCALAPPDATA%\2RadeonNR\Installer\installer.log，以及 来源目录说明.md。

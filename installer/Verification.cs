@@ -130,15 +130,16 @@ namespace RadeonInstaller
                     }
 
                     string weight = Path.Combine(game.Root, "dlssnr-amd", "CC_SMALL_FP8_OPTIMIZED.bin");
-                    File.WriteAllText(weight, "dummy user weight");
+                    Assert(File.Exists(weight), "切换前存在权重");
                     string other = Path.Combine(game.Root, "other-mod.txt");
                     File.WriteAllText(other, "dummy independent mod");
                     File.AppendAllText(Path.Combine(game.Root, Installer.OptiIni), "\r\n[Custom]\r\nPreserveMe = yes\r\n");
                     installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
                     Assert(!File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
-                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "切回仅 OptiScaler");
+                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")) &&
+                           !File.Exists(weight), "切回仅 OptiScaler 一并清理游戏目录权重");
                     Assert(new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni))).Get("Custom", "PreserveMe") == "yes", "切换后保留其他配置");
-                    Assert(File.Exists(proxy) && File.Exists(weight) && File.Exists(other), "切换后保留权重及无关文件");
+                    Assert(File.Exists(proxy) && File.Exists(other), "切换后保留无关文件");
                     log.Add(game.Api + " 独立路线切换、权重硬校验、文件哈希与默认值通过。");
                 }
 
@@ -151,7 +152,7 @@ namespace RadeonInstaller
                 {
                     Game game = Game.FromExe(executable);
                     Assert(installer.Uninstall(game, report) == 0, "批量卸载");
-                    Assert(File.Exists(Path.Combine(game.Root, "dlssnr-amd", "CC_SMALL_FP8_OPTIMIZED.bin")), "卸载保留共享权重");
+                    Assert(!Directory.Exists(Path.Combine(game.Root, "dlssnr-amd")), "卸载彻底清理游戏目录权重与空目录");
                     Assert(File.Exists(Path.Combine(game.Root, "other-mod.txt")), "卸载保留无关文件");
                     Assert(!Directory.EnumerateFiles(game.Root, "*", SearchOption.AllDirectories)
                         .Any(file => file.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) ||
@@ -206,7 +207,8 @@ namespace RadeonInstaller
                        !File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) &&
                        !File.Exists(Path.Combine(re9.Root, "OptiScaler", "amd_fidelityfx_denoiser_dx12.dll")), "RE9 切回 RedOtter 仅 OptiScaler 还原原版 nvngx_dlssd.dll 并清理 OpenNR 库");
                 Assert(installer.Uninstall(re9, report) == 0, "卸载 RE9");
-                Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd), "RE9 卸载保持原版 nvngx_dlssd.dll");
+                Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
+                       !Directory.Exists(Path.Combine(re9.Root, "dlssnr-amd")), "RE9 卸载保持原版 nvngx_dlssd.dll 并清理权重目录");
                 File.Delete(Path.Combine(re9.Root, "nvngx_dlssd.dll"));
 
                 var dxOpenNr = new InstallOptions { OptiSource = "opennr", OpenRr = false, CrossGpuNr = false };

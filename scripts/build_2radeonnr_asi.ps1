@@ -41,19 +41,19 @@ $cppSrcs = @(
     (Join-Path $imgui 'backends\imgui_impl_dx12.cpp')
 ) | ForEach-Object { "`"$_`"" }
 
-$defFile = Join-Path $src 'cogpu_nr_asi.def'
+$defFile = Join-Path $src '2radeonnr_asi.def'
 $cl = @(
     'cl /nologo /LD /O2 /Ob2 /MT /GR /EHsc /std:c++20 /utf-8',
     '/DWIN32 /D_WINDOWS /DNDEBUG /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN',
-    '/DCOGPU_ASI_BUILD /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release"',
+    '/DTWO_RADEON_NR_ASI_BUILD /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release"',
     ($incs -join ' '),
     ($cSrcs -join ' '),
     ($cppSrcs -join ' '),
     "/Fo`"$Out\\`" /Fd`"$Out\vc.pdb`"",
     '/link',
     "/DEF:`"$defFile`"",
-    "/IMPLIB:`"$Out\cogpu_nr.lib`"",
-    "/OUT:`"$Out\cogpu_nr.asi`"",
+    "/IMPLIB:`"$Out\2radeonnr.lib`"",
+    "/OUT:`"$Out\2radeonnr.asi`"",
     '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib',
     'kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib'
 ) -join ' '
@@ -61,5 +61,7 @@ $cl = @(
 $cmd = "`"$vcvars`" >nul 2>&1 && cd /d `"$src`" && $cl"
 & cmd.exe /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "compile failed exit=$LASTEXITCODE" }
-$asi = Join-Path $Out 'cogpu_nr.asi'
-Write-Host "[build-asi] OK $((Get-Item $asi).Length) bytes -> $asi"
+$asi = Join-Path $Out '2radeonnr.asi'
+$dll = Join-Path $Out '2radeonnr.dll'
+Copy-Item -LiteralPath $asi -Destination $dll -Force
+Write-Host "[build-asi] OK $((Get-Item $asi).Length) bytes -> $asi (+ $dll)"

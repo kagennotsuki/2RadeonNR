@@ -1,5 +1,6 @@
 #include "vulkan_present_host.h"
 #include "vulkan_present_copy.h"
+#include "vulkan_fault_trace.h"
 #include "vulkan_b_worker.h"
 #include "vulkan_compute.h"
 #include "vulkan_interop.h"
@@ -8,6 +9,7 @@
 #include "../nr_hotkeys.h"
 
 #include <windows.h>
+#include <psapi.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -18,7 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 
 using Microsoft::WRL::ComPtr;
 
@@ -30,61 +32,61 @@ Fn Proc(VkDevice device, PFN_vkGetDeviceProcAddr deviceProc, const char* name) {
 }
 
 template<class Fn>
-Fn Proc(const CoGpuVkPresentInfo& frame, const char* name) {
+Fn Proc(const TwoRadeonNrVkPresentInfo& frame, const char* name) {
     return Proc<Fn>(frame.device, frame.deviceProc, name);
 }
 
 struct WorkerApi {
-    decltype(&CoGpuVulkanBStartWithDevices) bStart{};
-    decltype(&CoGpuVulkanBSubmit) bSubmit{};
-    decltype(&CoGpuVulkanBPoll) bPoll{};
-    decltype(&CoGpuVulkanBSetVisible) bVisible{};
-    decltype(&CoGpuVulkanBSetPresentAllowed) bSetPresentAllowed{};
-    decltype(&CoGpuVulkanBPresented) bPresented{};
-    decltype(&CoGpuVulkanBStop) bStop{};
+    decltype(&TwoRadeonNrVulkanBStartWithDevices) bStart{};
+    decltype(&TwoRadeonNrVulkanBSubmit) bSubmit{};
+    decltype(&TwoRadeonNrVulkanBPoll) bPoll{};
+    decltype(&TwoRadeonNrVulkanBSetVisible) bVisible{};
+    decltype(&TwoRadeonNrVulkanBSetPresentAllowed) bSetPresentAllowed{};
+    decltype(&TwoRadeonNrVulkanBPresented) bPresented{};
+    decltype(&TwoRadeonNrVulkanBStop) bStop{};
 
-    decltype(&CoGpuVulkanSelectMode) selectMode{};
-    decltype(&CoGpuVulkanShutdownAll) shutdownAll{};
-    decltype(&CoGpuVulkanGetNetDims) getNetDims{};
-    decltype(&CoGpuVulkanApplyRenderExtent) applyExtent{};
-    decltype(&CoGpuVulkanForgetRenderExtent) forgetExtent{};
+    decltype(&TwoRadeonNrVulkanSelectMode) selectMode{};
+    decltype(&TwoRadeonNrVulkanShutdownAll) shutdownAll{};
+    decltype(&TwoRadeonNrVulkanGetNetDims) getNetDims{};
+    decltype(&TwoRadeonNrVulkanApplyRenderExtent) applyExtent{};
+    decltype(&TwoRadeonNrVulkanForgetRenderExtent) forgetExtent{};
 
-    decltype(&CoGpuVulkanGetParams) getParams{};
-    decltype(&CoGpuVulkanSetParams) setParams{};
-    decltype(&CoGpuVulkanDrawPluginTab) drawPluginTab{};
-    decltype(&CoGpuVulkanMenuInput) menuInput{};
-    decltype(&CoGpuVulkanGetHotkeys) getHotkeys{};
-    decltype(&CoGpuVulkanMenuPresent) menuPresent{};
-    decltype(&CoGpuVulkanMenuRelease) menuRelease{};
+    decltype(&TwoRadeonNrVulkanGetParams) getParams{};
+    decltype(&TwoRadeonNrVulkanSetParams) setParams{};
+    decltype(&TwoRadeonNrVulkanDrawPluginTab) drawPluginTab{};
+    decltype(&TwoRadeonNrVulkanMenuInput) menuInput{};
+    decltype(&TwoRadeonNrVulkanGetHotkeys) getHotkeys{};
+    decltype(&TwoRadeonNrVulkanMenuPresent) menuPresent{};
+    decltype(&TwoRadeonNrVulkanMenuRelease) menuRelease{};
 
     bool Load() {
         wchar_t exe[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
         if (!length || length == ARRAYSIZE(exe)) return false;
-        const auto dll = std::filesystem::path(exe).parent_path() / L"cogpu_vulkan_worker.dll";
+        const auto dll = std::filesystem::path(exe).parent_path() / L"2radeonnr_vulkan_worker.dll";
         HMODULE library = LoadLibraryExW(dll.c_str(), nullptr,
                                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!library) return false;
-        bStart = reinterpret_cast<decltype(bStart)>(GetProcAddress(library, "CoGpuVulkanBStartWithDevices"));
-        bSubmit = reinterpret_cast<decltype(bSubmit)>(GetProcAddress(library, "CoGpuVulkanBSubmit"));
-        bPoll = reinterpret_cast<decltype(bPoll)>(GetProcAddress(library, "CoGpuVulkanBPoll"));
-        bVisible = reinterpret_cast<decltype(bVisible)>(GetProcAddress(library, "CoGpuVulkanBSetVisible"));
+        bStart = reinterpret_cast<decltype(bStart)>(GetProcAddress(library, "TwoRadeonNrVulkanBStartWithDevices"));
+        bSubmit = reinterpret_cast<decltype(bSubmit)>(GetProcAddress(library, "TwoRadeonNrVulkanBSubmit"));
+        bPoll = reinterpret_cast<decltype(bPoll)>(GetProcAddress(library, "TwoRadeonNrVulkanBPoll"));
+        bVisible = reinterpret_cast<decltype(bVisible)>(GetProcAddress(library, "TwoRadeonNrVulkanBSetVisible"));
         bSetPresentAllowed = reinterpret_cast<decltype(bSetPresentAllowed)>(
-            GetProcAddress(library, "CoGpuVulkanBSetPresentAllowed"));
-        bPresented = reinterpret_cast<decltype(bPresented)>(GetProcAddress(library, "CoGpuVulkanBPresented"));
-        bStop = reinterpret_cast<decltype(bStop)>(GetProcAddress(library, "CoGpuVulkanBStop"));
-        selectMode = reinterpret_cast<decltype(selectMode)>(GetProcAddress(library, "CoGpuVulkanSelectMode"));
-        shutdownAll = reinterpret_cast<decltype(shutdownAll)>(GetProcAddress(library, "CoGpuVulkanShutdownAll"));
-        getNetDims = reinterpret_cast<decltype(getNetDims)>(GetProcAddress(library, "CoGpuVulkanGetNetDims"));
-        applyExtent = reinterpret_cast<decltype(applyExtent)>(GetProcAddress(library, "CoGpuVulkanApplyRenderExtent"));
-        forgetExtent = reinterpret_cast<decltype(forgetExtent)>(GetProcAddress(library, "CoGpuVulkanForgetRenderExtent"));
-        getParams = reinterpret_cast<decltype(getParams)>(GetProcAddress(library, "CoGpuVulkanGetParams"));
-        setParams = reinterpret_cast<decltype(setParams)>(GetProcAddress(library, "CoGpuVulkanSetParams"));
-        drawPluginTab = reinterpret_cast<decltype(drawPluginTab)>(GetProcAddress(library, "CoGpuVulkanDrawPluginTab"));
-        menuInput = reinterpret_cast<decltype(menuInput)>(GetProcAddress(library, "CoGpuVulkanMenuInput"));
-        getHotkeys = reinterpret_cast<decltype(getHotkeys)>(GetProcAddress(library, "CoGpuVulkanGetHotkeys"));
-        menuPresent = reinterpret_cast<decltype(menuPresent)>(GetProcAddress(library, "CoGpuVulkanMenuPresent"));
-        menuRelease = reinterpret_cast<decltype(menuRelease)>(GetProcAddress(library, "CoGpuVulkanMenuRelease"));
+            GetProcAddress(library, "TwoRadeonNrVulkanBSetPresentAllowed"));
+        bPresented = reinterpret_cast<decltype(bPresented)>(GetProcAddress(library, "TwoRadeonNrVulkanBPresented"));
+        bStop = reinterpret_cast<decltype(bStop)>(GetProcAddress(library, "TwoRadeonNrVulkanBStop"));
+        selectMode = reinterpret_cast<decltype(selectMode)>(GetProcAddress(library, "TwoRadeonNrVulkanSelectMode"));
+        shutdownAll = reinterpret_cast<decltype(shutdownAll)>(GetProcAddress(library, "TwoRadeonNrVulkanShutdownAll"));
+        getNetDims = reinterpret_cast<decltype(getNetDims)>(GetProcAddress(library, "TwoRadeonNrVulkanGetNetDims"));
+        applyExtent = reinterpret_cast<decltype(applyExtent)>(GetProcAddress(library, "TwoRadeonNrVulkanApplyRenderExtent"));
+        forgetExtent = reinterpret_cast<decltype(forgetExtent)>(GetProcAddress(library, "TwoRadeonNrVulkanForgetRenderExtent"));
+        getParams = reinterpret_cast<decltype(getParams)>(GetProcAddress(library, "TwoRadeonNrVulkanGetParams"));
+        setParams = reinterpret_cast<decltype(setParams)>(GetProcAddress(library, "TwoRadeonNrVulkanSetParams"));
+        drawPluginTab = reinterpret_cast<decltype(drawPluginTab)>(GetProcAddress(library, "TwoRadeonNrVulkanDrawPluginTab"));
+        menuInput = reinterpret_cast<decltype(menuInput)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuInput"));
+        getHotkeys = reinterpret_cast<decltype(getHotkeys)>(GetProcAddress(library, "TwoRadeonNrVulkanGetHotkeys"));
+        menuPresent = reinterpret_cast<decltype(menuPresent)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuPresent"));
+        menuRelease = reinterpret_cast<decltype(menuRelease)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuRelease"));
         if (bStart && bSubmit && bPoll && bVisible && bStop &&
             selectMode && shutdownAll && getNetDims && applyExtent && forgetExtent) {
             return true;
@@ -172,18 +174,29 @@ struct CaptureState {
     void* lastFfxContext{};
     std::array<uint32_t, 6> ffxShape{};
     bool pageDownPressed{};
-    int hotkeyMenu{CoGpuDefaultMenuHotkey(true)};
-    int hotkeyNr{CoGpuDefaultNrHotkey(true)};
-    int prevNrVk{CoGpuDefaultNrHotkey(true)};
+    int hotkeyMenu{TwoRadeonNrDefaultMenuHotkey(true)};
+    int hotkeyNr{TwoRadeonNrDefaultNrHotkey(true)};
+    int prevNrVk{TwoRadeonNrDefaultNrHotkey(true)};
     bool setupError{};
+    ULONGLONG nextCommitSample{};
+    bool commitPressure{};
+    VkDevice lostDevice{};
 
     CaptureState() {
         wchar_t exe[MAX_PATH]{};
         const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
         if (len > 0 && len < MAX_PATH) {
-            const auto ini = (std::filesystem::path(exe).parent_path() / L"xess_proxy.saved.ini").string();
-            CoGpuLoadHotkeysFromIni(ini, hotkeyMenu, hotkeyNr);
+            const auto gameDir = std::filesystem::path(exe).parent_path();
+            const auto ini = (gameDir / L"xess_proxy.saved.ini").string();
+            TwoRadeonNrLoadHotkeysFromIni(ini, hotkeyMenu, hotkeyNr);
             prevNrVk = hotkeyNr;
+
+            const auto startPath = gameDir / L"xess_proxy.nrstart.txt";
+            FILE* startFile = nullptr;
+            if (_wfopen_s(&startFile, startPath.c_str(), L"rb") == 0) {
+                nrEnabled = std::fgetc(startFile) == '1';
+                std::fclose(startFile);
+            }
         }
     }
 
@@ -192,7 +205,7 @@ struct CaptureState {
         SYSTEMTIME st{};
         GetLocalTime(&st);
         char message[256]{};
-        std::snprintf(message, sizeof(message), "[CoGPU Vulkan %02u:%02u:%02u.%03u] %s result=0x%08lx",
+        std::snprintf(message, sizeof(message), "[2RadeonNR Vulkan %02u:%02u:%02u.%03u] %s result=0x%08lx",
                       st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, operation, result);
         log(message);
     }
@@ -202,9 +215,30 @@ struct CaptureState {
         SYSTEMTIME st{};
         GetLocalTime(&st);
         char message[256]{};
-        std::snprintf(message, sizeof(message), "[CoGPU Vulkan %02u:%02u:%02u.%03u] %s",
+        std::snprintf(message, sizeof(message), "[2RadeonNR Vulkan %02u:%02u:%02u.%03u] %s",
                       st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, detail);
         log(message);
+    }
+
+    bool PauseForCommitPressure() {
+        const auto now = GetTickCount64();
+        if (now < nextCommitSample) return commitPressure;
+        nextCommitSample = now + 250;
+        PERFORMANCE_INFORMATION info{};
+        if (!K32GetPerformanceInfo(&info, sizeof(info))) return commitPressure;
+        constexpr uint64_t mib = 1024 * 1024;
+        const uint64_t freeCommit = info.CommitLimit > info.CommitTotal
+            ? uint64_t(info.CommitLimit - info.CommitTotal) * info.PageSize / mib : 0;
+        const bool pause = freeCommit < (commitPressure ? 2048u : 1024u);
+        if (pause != commitPressure) {
+            commitPressure = pause;
+            if (pause && worker.bVisible) worker.bVisible(FALSE);
+            char message[128];
+            std::snprintf(message, sizeof(message), "NR %s: system commit headroom=%llu MiB",
+                          pause ? "paused" : "resumed", static_cast<unsigned long long>(freeCommit));
+            Note(message);
+        }
+        return commitPressure;
     }
 };
 
@@ -306,7 +340,7 @@ float QueryWindowSdrWhiteNits(HWND window, DXGI_COLOR_SPACE_TYPE colorSpace) {
     return cachedWhite;
 }
 
-std::unique_ptr<ColorLease> CreateLease(const CoGpuVkPresentInfo& frame, ID3D12Device* render,
+std::unique_ptr<ColorLease> CreateLease(const TwoRadeonNrVkPresentInfo& frame, ID3D12Device* render,
                                         DXGI_FORMAT format, CaptureState& state) {
     const auto createPool = Proc<PFN_vkCreateCommandPool>(frame, "vkCreateCommandPool");
     const auto allocate = Proc<PFN_vkAllocateCommandBuffers>(frame, "vkAllocateCommandBuffers");
@@ -377,7 +411,7 @@ std::unique_ptr<ColorLease> CreateLease(const CoGpuVkPresentInfo& frame, ID3D12D
     return lease;
 }
 
-std::unique_ptr<PresentSemaphore> CreatePresentSemaphore(const CoGpuVkPresentInfo& frame, CaptureState& state) {
+std::unique_ptr<PresentSemaphore> CreatePresentSemaphore(const TwoRadeonNrVkPresentInfo& frame, CaptureState& state) {
     const auto create = Proc<PFN_vkCreateSemaphore>(frame, "vkCreateSemaphore");
     const auto destroy = Proc<PFN_vkDestroySemaphore>(frame, "vkDestroySemaphore");
     if (!create || !destroy) return {};
@@ -392,7 +426,7 @@ std::unique_ptr<PresentSemaphore> CreatePresentSemaphore(const CoGpuVkPresentInf
     return {};
 }
 
-ColorLease* AcquireColorSlot(SwapchainCapture& swap, const CoGpuVkPresentInfo& frame, CaptureState& state) {
+ColorLease* AcquireColorSlot(SwapchainCapture& swap, const TwoRadeonNrVkPresentInfo& frame, CaptureState& state) {
     const auto status = Proc<PFN_vkGetFenceStatus>(frame, "vkGetFenceStatus");
     if (!status) return nullptr;
     for (auto& slot : swap.colorSlots) {
@@ -421,7 +455,7 @@ SwapchainCapture* FindSwapchain(CaptureState& state, VkSwapchainKHR swapchain) {
     return nullptr;
 }
 
-SwapchainCapture* CreateSwapchainCapture(CaptureState& state, const CoGpuVkPresentInfo& frame) {
+SwapchainCapture* CreateSwapchainCapture(CaptureState& state, const TwoRadeonNrVkPresentInfo& frame) {
     SwapchainCapture entry;
     entry.device = frame.device;
     entry.swapchain = frame.swapchain;
@@ -452,7 +486,7 @@ VkbStage ReadStageGate() {
         wchar_t exe[32768]{};
         const DWORD len = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
         if (!len || len == ARRAYSIZE(exe)) return VkbStage::Full;
-        const auto cfg = std::filesystem::path(exe).parent_path() / L"cogpu_vkb_stage.txt";
+        const auto cfg = std::filesystem::path(exe).parent_path() / L"2radeonnr_vkb_stage.txt";
         FILE* f = nullptr;
         if (_wfopen_s(&f, cfg.c_str(), L"r") != 0 || !f) return VkbStage::Full;
         char buf[64]{};
@@ -472,18 +506,18 @@ VkbStage ReadStageGate() {
 
 void ApplyStageEnvironment(VkbStage stageMode) {
     if (stageMode == VkbStage::NoVeh) SetEnvironmentVariableW(L"NR_NO_CRASH_WATCH", L"1");
-    if (stageMode == VkbStage::NoNgx) SetEnvironmentVariableW(L"COGPU_VKB_STAGE", L"no_ngx");
+    if (stageMode == VkbStage::NoNgx) SetEnvironmentVariableW(L"TWO_RADEON_NR_VKB_STAGE", L"no_ngx");
 }
 
 bool EnsureWorkerDllLoaded(CaptureState& state) {
     if (state.worker.bStart) return true;
-    state.Note("loading cogpu_vulkan_worker.dll");
+    state.Note("loading 2radeonnr_vulkan_worker.dll");
     if (!state.worker.Load()) {
         state.setupError = true;
         state.Report("load Vulkan worker", GetLastError());
         return false;
     }
-    state.Note("cogpu_vulkan_worker.dll loaded");
+    state.Note("2radeonnr_vulkan_worker.dll loaded");
     return true;
 }
 
@@ -552,7 +586,7 @@ void QueryNetDims(CaptureState& state, uint32_t refW, uint32_t refH, uint32_t& o
     outH = kAuxNetH;
 }
 
-VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, bool focused) {
+VkSemaphore CaptureColor(CaptureState& state, const TwoRadeonNrVkPresentInfo& frame, bool focused) {
     const auto window = static_cast<HWND>(frame.window);
 
     const bool allowed = frame.captureAllowed && state.nrEnabled && frame.present &&
@@ -563,7 +597,7 @@ VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, b
             if ((s_blockedLogs++ % 300) == 0) {
                 char msg[256];
                 std::snprintf(msg, sizeof(msg),
-                              "[CoGPU Vulkan] B-Capture blocked: captureAllowed=%d focused=%d setupErr=%d present=%d swapCount=%u",
+                              "[2RadeonNR Vulkan] B-Capture blocked: captureAllowed=%d focused=%d setupErr=%d present=%d swapCount=%u",
                               frame.captureAllowed ? 1 : 0, focused ? 1 : 0, state.setupError ? 1 : 0,
                               frame.present ? 1 : 0, frame.present ? frame.present->swapchainCount : 0u);
                 state.log(msg);
@@ -575,6 +609,7 @@ VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, b
         }
         return VK_NULL_HANDLE;
     }
+    if (frame.device == state.lostDevice || state.PauseForCommitPressure()) return VK_NULL_HANDLE;
 
     if (!EnsureBaseWorkerAndDevices(state, /*initBridge=*/false)) {
         return VK_NULL_HANDLE;
@@ -672,6 +707,10 @@ VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, b
     if (vk == VK_SUCCESS) {
         const PresentCopySync sync{present->handle, slot.readyVk.Semaphore(), slot.retiredVk.Semaphore(),
                                    slot.readyValue + 1, slot.retiredValue, slot.commandDone};
+        TraceVulkanFault(VulkanFaultEvent::PresentCopyImages,
+                         {TraceId(frame.queue), TraceId(slot.command), TraceId(swap->images[index]),
+                          TraceId(slot.sharedImage.Image()), TraceId(frame.swapchain),
+                          static_cast<uint64_t>(state.frameNumber) + 1, frame.extent.width, frame.extent.height});
         vk = SubmitPresentCopy(submit, frame.queue, slot.command, *frame.present, sync);
     }
     if (vk != VK_SUCCESS) {
@@ -681,7 +720,7 @@ VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, b
     }
 
     ++slot.readyValue;
-    CoGpuVulkanBInput input{};
+    TwoRadeonNrVulkanBInput input{};
     input.color = slot.color.Get();
     input.ready = slot.readyDx.Get();
     input.readyValue = slot.readyValue;
@@ -713,18 +752,18 @@ VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, b
     const bool hasMv = input.mv != nullptr, hasDepth = input.depth != nullptr;
     static int s_bGuideMissRun = 0;
     if (hasMv && hasDepth) {
-        if (!state.lastBHadMv && s_bGuideMissRun >= 3) input.flags |= COGPU_VK_FLAG_RESET_HISTORY;
+        if (!state.lastBHadMv && s_bGuideMissRun >= 3) input.flags |= TWO_RADEON_NR_VK_FLAG_RESET_HISTORY;
         s_bGuideMissRun = 0;
     } else {
         ++s_bGuideMissRun;
         if (s_bGuideMissRun == 3 && (state.lastBHadMv || state.lastBHadDepth)) {
-            input.flags |= COGPU_VK_FLAG_RESET_HISTORY;
+            input.flags |= TWO_RADEON_NR_VK_FLAG_RESET_HISTORY;
         }
     }
     if (swap->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-        input.flags |= COGPU_VK_FLAG_HDR | COGPU_VK_FLAG_PQ;
+        input.flags |= TWO_RADEON_NR_VK_FLAG_HDR | TWO_RADEON_NR_VK_FLAG_PQ;
     } else if (swap->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
-        input.flags |= COGPU_VK_FLAG_HDR;
+        input.flags |= TWO_RADEON_NR_VK_FLAG_HDR;
     }
     input.size = sizeof(input);
     input.colorSpace = static_cast<int32_t>(swap->colorSpace);
@@ -751,8 +790,8 @@ VkSemaphore CaptureColor(CaptureState& state, const CoGpuVkPresentInfo& frame, b
     return present->handle;
 }
 
-VkSemaphore Capture(const CoGpuVkPresentInfo* info) {
-    if (!info || info->size < offsetof(CoGpuVkPresentInfo, menuAllowed)) return VK_NULL_HANDLE;
+VkSemaphore Capture(const TwoRadeonNrVkPresentInfo* info) {
+    if (!info || info->size < offsetof(TwoRadeonNrVkPresentInfo, menuAllowed)) return VK_NULL_HANDLE;
     const auto& frame = *info;
     auto& state = State();
     std::lock_guard lock(state.mutex);
@@ -778,15 +817,15 @@ VkSemaphore Capture(const CoGpuVkPresentInfo* info) {
         state.nrEnabled = !state.nrEnabled;
         if (state.log) {
             char msg[128];
-            std::snprintf(msg, sizeof(msg), "[CoGPU Vulkan] %s: NR %s",
-                          CoGpuKeyName(nrVk).c_str(), state.nrEnabled ? "on" : "off");
+            std::snprintf(msg, sizeof(msg), "[2RadeonNR Vulkan] %s: NR %s",
+                          TwoRadeonNrKeyName(nrVk).c_str(), state.nrEnabled ? "on" : "off");
             state.log(msg);
         }
     }
     state.pageDownPressed = nrDown;
     state.prevNrVk = nrVk;
 
-    const bool menuAllowed = frame.size >= offsetof(CoGpuVkPresentInfo, menuAllowed) + sizeof(frame.menuAllowed) &&
+    const bool menuAllowed = frame.size >= offsetof(TwoRadeonNrVkPresentInfo, menuAllowed) + sizeof(frame.menuAllowed) &&
                              frame.menuAllowed && focused;
     if (menuAllowed && !state.worker.menuInput && menuVk > 0 && (GetAsyncKeyState(menuVk) & 0x8000))
         EnsureWorkerDllLoaded(state);
@@ -812,13 +851,30 @@ void ReleaseMenu(VkDevice device, VkSwapchainKHR swapchain) {
 
 void OnPresentResult(VkSwapchainKHR swapchain, VkResult result) {
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) return;
+    TraceVulkanFault(VulkanFaultEvent::PresentError,
+                     {TraceId(swapchain), static_cast<uint64_t>(static_cast<int64_t>(result))});
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (auto* swap = FindSwapchain(state, swapchain)) swap->broken = true;
+    auto* swap = FindSwapchain(state, swapchain);
+    if (result == VK_ERROR_DEVICE_LOST && state.vkDevice && state.lostDevice != state.vkDevice) {
+        state.lostDevice = state.vkDevice;
+        const LUID render = state.render ? state.render->GetAdapterLuid() : LUID{};
+        const LUID neural = state.neural ? state.neural->GetAdapterLuid() : LUID{};
+        char message[192];
+        std::snprintf(message, sizeof(message),
+                      "native Vulkan present: VK_ERROR_DEVICE_LOST tick=%llu capture_frame=%d "
+                      "render=%08lx:%08lx worker=%08lx:%08lx",
+                      GetTickCount64(), state.frameNumber,
+                      (unsigned long)render.HighPart, (unsigned long)render.LowPart,
+                      (unsigned long)neural.HighPart, (unsigned long)neural.LowPart);
+        state.Note(message);
+    }
+    if (swap) swap->broken = true;
     if (state.worker.bVisible) state.worker.bVisible(FALSE);
 }
 
 void Release(VkDevice device, VkSwapchainKHR swapchain) {
+    TraceVulkanFault(VulkanFaultEvent::SwapchainRelease, {TraceId(device), TraceId(swapchain)});
     auto& state = State();
     std::lock_guard lock(state.mutex);
     std::lock_guard bridgeLock(state.bridgeMutex);
@@ -858,17 +914,33 @@ void Release(VkDevice device, VkSwapchainKHR swapchain) {
         state.workerDevice = state.vkDevice = VK_NULL_HANDLE;
         state.deviceProc = nullptr;
     }
+    if (!swapchain && state.lostDevice == device) state.lostDevice = VK_NULL_HANDLE;
     std::erase_if(state.swaps, leaseOnDevice);
 }
 
 bool PrepareSubmit(VkDevice device, VkQueue queue, uint32_t cmdCount, const VkCommandBuffer* cmds,
                    VkSemaphore* outSignalSem, uint64_t* outSignalValue, void** outToken) {
     if (!device || !cmds || !cmdCount || !outSignalSem || !outSignalValue || !outToken) return false;
+    const bool tracing = VulkanFaultTraceEnabled();
+    if (tracing) {
+        for (uint32_t i = 0; i < cmdCount; ++i) {
+            TraceVulkanFault(VulkanFaultEvent::HostSubmitCommand,
+                             {TraceId(device), TraceId(queue), TraceId(cmds[i]), i, cmdCount});
+        }
+    }
     auto& state = State();
     std::lock_guard bridgeLock(state.bridgeMutex);
     if (device != state.vkDevice || !state.bridge.IsReady()) return false;
     std::unique_ptr<VulkanComputeBridge::Batch> batch(new(std::nothrow) VulkanComputeBridge::Batch{});
     if (!batch || !state.bridge.PrepareSubmit(queue, cmdCount, cmds, outSignalSem, outSignalValue, *batch)) return false;
+    if (tracing) {
+        uint64_t slots = 0;
+        for (int i = 0; i < kAuxRingCount; ++i)
+            if (batch->capture[i]) slots |= uint64_t{1} << i;
+        TraceVulkanFault(VulkanFaultEvent::AuxSubmitBegin,
+                         {TraceId(batch.get()), TraceId(device), TraceId(queue),
+                          TraceId(*outSignalSem), *outSignalValue, slots});
+    }
     *outToken = batch.release();
     return true;
 }
@@ -884,6 +956,8 @@ void DeliverCapture(int slotIdx) {
 void FinishSubmit(void* token, VkResult result) {
     std::unique_ptr<VulkanComputeBridge::Batch> batch(static_cast<VulkanComputeBridge::Batch*>(token));
     if (!batch) return;
+    TraceVulkanFault(VulkanFaultEvent::AuxSubmitEnd,
+                     {TraceId(token), static_cast<uint64_t>(static_cast<int64_t>(result))});
     auto& state = State();
     std::array<int, kAuxRingCount> order{};
     int count = 0;
@@ -899,8 +973,8 @@ void FinishSubmit(void* token, VkResult result) {
     for (int n = 0; n < count; ++n) DeliverCapture(order[n]);
 }
 
-const CoGpuVkPresentCallbacks callbacks{
-    sizeof(CoGpuVkPresentCallbacks),
+const TwoRadeonNrVkPresentCallbacks callbacks{
+    sizeof(TwoRadeonNrVkPresentCallbacks),
     Capture,
     OnPresentResult,
     Release,
@@ -910,7 +984,7 @@ const CoGpuVkPresentCallbacks callbacks{
 };
 } // namespace
 
-const CoGpuVkPresentCallbacks* PresentCallbacks(LogLine log) {
+const TwoRadeonNrVkPresentCallbacks* PresentCallbacks(LogLine log) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
     state.log = log;
@@ -954,6 +1028,7 @@ DispatchAction BeforeFfxDispatch(void* ctx, ffxDispatchDescUpscale& desc, Dispat
     if (!state.instance || !state.physical || !state.vkDevice || !state.deviceProc) {
         return DispatchAction::Native;
     }
+    if (state.vkDevice == state.lostDevice || state.PauseForCommitPressure()) return DispatchAction::Native;
 
     const std::array<uint32_t, 6> outputShape{
         desc.upscaleSize.width, desc.upscaleSize.height, desc.output.description.width,
@@ -966,7 +1041,7 @@ DispatchAction BeforeFfxDispatch(void* ctx, ffxDispatchDescUpscale& desc, Dispat
     if (!EnsureBaseWorkerAndDevices(state, /*initBridge=*/true)) {
         return DispatchAction::Native;
     }
-    CoGpuVulkanExtent extent{};
+    TwoRadeonNrVulkanExtent extent{};
     if (!state.worker.applyExtent || FAILED(state.worker.applyExtent(ctx, desc.renderSize.width, desc.renderSize.height,
             desc.color.description.width, desc.color.description.height, settingsChanged, &extent)) ||
         extent.allocationPending) {
@@ -995,7 +1070,7 @@ void AfterFfxDispatch(void*, ffxDispatchDescUpscale&, const DispatchRestoreState
 
 void DrawPluginTabHost(const void* optiApi, void* optiPlugin) {
     auto& state = State();
-    decltype(&CoGpuVulkanDrawPluginTab) drawFn = nullptr;
+    decltype(&TwoRadeonNrVulkanDrawPluginTab) drawFn = nullptr;
     char statusLine[256]{};
     int nrOn = 1, restartReq = 0;
     {
@@ -1034,4 +1109,4 @@ void GetRuntimeStatus(bool& outNrEnabled, bool& outBReady,
     outFfxDispatches = state.ffxDispatches;
 }
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

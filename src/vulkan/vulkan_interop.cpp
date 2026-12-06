@@ -11,7 +11,7 @@
 #include <initializer_list>
 #include <vector>
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -32,7 +32,7 @@ ComPtr<IDXGIAdapter1> FindAdapter(const uint8_t (&luid)[VK_LUID_SIZE], HRESULT& 
 void ReportFormats(PFN_vkGetPhysicalDeviceImageFormatProperties2 query, VkPhysicalDevice physical,
                    LogLine log) {
     if (!query) {
-        log("[CoGPU Vulkan] physical device format query unavailable");
+        log("[2RadeonNR Vulkan] physical device format query unavailable");
         return;
     }
 
@@ -60,7 +60,7 @@ void ReportFormats(PFN_vkGetPhysicalDeviceImageFormatProperties2 query, VkPhysic
         const VkResult result = query(physical, &image, &properties);
         char message[256];
         std::snprintf(message, sizeof(message),
-                      "[CoGPU Vulkan] D3D12 resource format=%u query=%d features=0x%x compatible=0x%x "
+                      "[2RadeonNR Vulkan] D3D12 resource format=%u query=%d features=0x%x compatible=0x%x "
                       "max=%ux%u",
                       unsigned(format), int(result), sharing.externalMemoryProperties.externalMemoryFeatures,
                       sharing.externalMemoryProperties.compatibleHandleTypes,
@@ -142,7 +142,7 @@ HRESULT CreateInteropDevices(VkInstance instance, VkPhysicalDevice physical,
     }
 
     if (!renderVisible || !preferred) {
-        if (log) log("[CoGPU Vulkan] no verified distinct AMD worker in the game's Vulkan device list");
+        if (log) log("[2RadeonNR Vulkan] no verified distinct AMD worker in the game's Vulkan device list");
         return DXGI_ERROR_NOT_FOUND;
     }
 
@@ -169,7 +169,7 @@ HRESULT CreateInteropDevices(VkInstance instance, VkPhysicalDevice physical,
     if (log) {
         char message[256]{};
         std::snprintf(message, sizeof(message),
-                      "[CoGPU Vulkan] verified render=%04x:%04x LUID=%08lx:%08lx "
+                      "[2RadeonNR Vulkan] verified render=%04x:%04x LUID=%08lx:%08lx "
                       "worker=%04x:%04x LUID=%08lx:%08lx",
                       renderHardware.vendorID, renderHardware.deviceID,
                       static_cast<unsigned long>(renderId.HighPart), static_cast<unsigned long>(renderId.LowPart),
@@ -186,14 +186,14 @@ void ReportDevice(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDevicePro
                   LogLine log) {
     HMODULE vulkan = GetModuleHandleW(L"vulkan-1.dll");
     if (!vulkan || !physical || !device || !deviceProc) {
-        log("[CoGPU Vulkan] Vulkan device information unavailable");
+        log("[2RadeonNR Vulkan] Vulkan device information unavailable");
         return;
     }
 
     const auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
         GetProcAddress(vulkan, "vkGetPhysicalDeviceProperties2"));
     if (!getProperties) {
-        log("[CoGPU Vulkan] vkGetPhysicalDeviceProperties2 unavailable");
+        log("[2RadeonNR Vulkan] vkGetPhysicalDeviceProperties2 unavailable");
         return;
     }
 
@@ -210,7 +210,7 @@ void ReportDevice(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDevicePro
     const HRESULT descResult = adapter ? adapter->GetDesc1(&desc) : adapterResult;
     char message[384];
     std::snprintf(message, sizeof(message),
-                  "[CoGPU Vulkan] device=%s vendor=0x%x pciDevice=0x%x api=%u.%u LUID=%08lx:%08lx "
+                  "[2RadeonNR Vulkan] device=%s vendor=0x%x pciDevice=0x%x api=%u.%u LUID=%08lx:%08lx "
                   "luidValid=%u dxgiMatch=0x%08lx",
                   properties.properties.deviceName, properties.properties.vendorID,
                   properties.properties.deviceID, VK_API_VERSION_MAJOR(properties.properties.apiVersion),
@@ -237,11 +237,11 @@ void ReportDevice(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDevicePro
     semaphore.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
     if (querySemaphore) querySemaphore(physical, &external, &semaphore);
     std::snprintf(message, sizeof(message),
-                  "[CoGPU Vulkan] fence query=%s features=0x%x importProc=%u memoryProc=%u",
+                  "[2RadeonNR Vulkan] fence query=%s features=0x%x importProc=%u memoryProc=%u",
                   querySemaphore ? "available" : "missing", semaphore.externalSemaphoreFeatures,
                   unsigned(deviceProc(device, "vkImportSemaphoreWin32HandleKHR") != nullptr),
                   unsigned(deviceProc(device, "vkGetMemoryWin32HandlePropertiesKHR") != nullptr));
     log(message);
 }
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

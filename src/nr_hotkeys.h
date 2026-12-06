@@ -7,14 +7,14 @@
 #include <cstring>
 #include <string>
 
-inline constexpr int CoGpuDefaultMenuHotkey(bool isVulkan) {
+inline constexpr int TwoRadeonNrDefaultMenuHotkey(bool isVulkan) {
     return isVulkan ? VK_END : VK_DELETE;
 }
-inline constexpr int CoGpuDefaultNrHotkey(bool isVulkan) {
+inline constexpr int TwoRadeonNrDefaultNrHotkey(bool isVulkan) {
     return isVulkan ? VK_NEXT : VK_F10;
 }
 
-inline int CoGpuNormalizeHotkey(int vk) {
+inline int TwoRadeonNrNormalizeHotkey(int vk) {
     if (vk == 0) return 0;
     if (vk >= 0x08 && vk <= 0xFE &&
         vk != VK_SHIFT && vk != VK_CONTROL && vk != VK_MENU &&
@@ -26,7 +26,7 @@ inline int CoGpuNormalizeHotkey(int vk) {
 }
 
 // Ported from OptiScaler Keybind::KeyNameFromVirtualKeyCode (menu_common.cpp)
-inline std::string CoGpuKeyName(int virtualKey) {
+inline std::string TwoRadeonNrKeyName(int virtualKey) {
     if (virtualKey <= 0) return "未绑定";
     if (virtualKey == VK_PAUSE) return "Pause";
     if (virtualKey == VK_SNAPSHOT) return "Print Screen";
@@ -71,7 +71,7 @@ inline std::string CoGpuKeyName(int virtualKey) {
     return hex;
 }
 
-inline void CoGpuLoadHotkeysFromIni(const std::string& path, int& menuVk, int& nrVk) {
+inline void TwoRadeonNrLoadHotkeysFromIni(const std::string& path, int& menuVk, int& nrVk) {
     FILE* f = nullptr;
     if (fopen_s(&f, path.c_str(), "r") != 0 || !f) return;
     char line[256];
@@ -82,13 +82,13 @@ inline void CoGpuLoadHotkeysFromIni(const std::string& path, int& menuVk, int& n
         char* k = line;
         while (*k == ' ' || *k == '\t') ++k;
         const int iv = std::atoi(eq + 1);
-        if (!std::strcmp(k, "hotkey_menu")) menuVk = CoGpuNormalizeHotkey(iv);
-        else if (!std::strcmp(k, "hotkey_nr")) nrVk = CoGpuNormalizeHotkey(iv);
+        if (!std::strcmp(k, "hotkey_menu")) menuVk = TwoRadeonNrNormalizeHotkey(iv);
+        else if (!std::strcmp(k, "hotkey_nr")) nrVk = TwoRadeonNrNormalizeHotkey(iv);
     }
     fclose(f);
 }
 
-struct CoGpuHotkeyState {
+struct TwoRadeonNrHotkeyState {
     std::atomic<int> menuVk;
     std::atomic<int> nrVk;
     std::atomic<bool> captureActive{false};
@@ -97,9 +97,9 @@ struct CoGpuHotkeyState {
     int capturingSlot = -1;
     bool prevDown[256]{};
 
-    explicit CoGpuHotkeyState(bool isVulkan)
-        : menuVk(CoGpuDefaultMenuHotkey(isVulkan)),
-          nrVk(CoGpuDefaultNrHotkey(isVulkan)) {}
+    explicit TwoRadeonNrHotkeyState(bool isVulkan)
+        : menuVk(TwoRadeonNrDefaultMenuHotkey(isVulkan)),
+          nrVk(TwoRadeonNrDefaultNrHotkey(isVulkan)) {}
 
     bool IsCaptureBusy() const {
         return captureActive.load(std::memory_order_acquire) ||

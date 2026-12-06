@@ -24,3 +24,6 @@ model/
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# RDNA3 local extracted ACO shader/bias directory (full binaries ship in release packages)
+assets/rdna3-ultra-new/dlssnr-amd/

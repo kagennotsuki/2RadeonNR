@@ -75,4 +75,8 @@ if ($ini -notmatch '(?m)^\[CC_SMALL_FP8_OPTIMIZED\]\s*$') {
 }
 $ini = [regex]::Replace($ini, '(?m)^(?:Small)?OptimizedLayers[ \t]*=.*(?:\r?\n|$)', '')
 [IO.File]::WriteAllText((Join-Path $outPath 'dlssnr-amd.ini'), $ini, [Text.UTF8Encoding]::new($false))
+$rdna3Overlay = Join-Path $PSScriptRoot '../../assets/rdna3-ultra-new/dlssnr-amd'
+if (Test-Path -LiteralPath $rdna3Overlay -PathType Container) {
+    Copy-Item -Path (Join-Path $rdna3Overlay '*') -Destination $destData -Recurse -Force
+}
 "Prepared and verified 0.1.0-hotfix resources: $outPath"

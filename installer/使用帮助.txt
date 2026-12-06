@@ -1,0 +1,43 @@
+2RadeonNR 安装器（完全免费，如付费购买请立即退款！）
+作者：kagennotsuki · 仓库：https://github.com/kagennotsuki/2RadeonNR
+Windows x64 · 2026-12-07
+
+安装与组件自由组合
+1. 把下载的压缩包（共三块，按需解压合并到同一个普通文件夹：Part 1 跨卡 NR 与安装器、Part 2 DX12/Vulkan RedOtter、Part 3 RE 引擎 OpenNR）解压后双击 2RadeonNR-Installer.exe。
+2. 关闭游戏，选择扫描结果或点击「手动选游戏」，定位游戏主程序（Cyberpunk2077.exe、Endfield.exe 或 re9.exe）。
+3. 安装方式已拆分为三个独立层，可按需自由勾选组合：
+   - OptiScaler（基础）+ OptiScaler 版本选择（RE 引擎选 OpenNR，其他游戏选 RedOtter）：
+     · RedOtter（非 RE 引擎推荐）：使用 RedOtter（原 TheAutomatic）主线 OptiScaler 10.0.0-dev；搭配 OpenRR 时使用内置 openrr-amd.asi（不覆盖根目录 nvngx_dlssd.dll）。
+     · OpenNR（RE 引擎推荐）：使用 OpenNR 0.7.1-opennr 分支；搭配 OpenRR 时使用 OpenNrRrRuntime.dll + opennr-rr\ + 根目录 nvngx_dlssd.dll（替换前自动备份原版并在卸载/切换时还原）；RE 引擎自动附带 praydog REFramework（dinput8.dll）。
+     · 仅选基础且不勾选以下两项时，按所选版本仅安装 OptiScaler。
+   - 安装 OpenRR（仅 DX12 / RE 引擎适用，Vulkan 自动禁用）：
+     · 随上面所选的 RedOtter 或 OpenNR 路线分别部署对应的 OpenRR 运行时；
+     · OpenRR 运行库校验：安装 OpenRR 前强制检查 nvngx_dlssd.dll（要求 310.9.1 或更高版本；离线包不内置 NVIDIA DLL）。若游戏目录已包含 310.9.1+ 版本将自动复用；否则必须通过「选 DLSSD…」提供 nvngx_dlssd.dll，安装器会在安装时放入对应位置。
+   - 安装 跨卡 NR（2RadeonNR）：
+     · 普通 DX12 部署 2radeonnr.asi + dlssnr_core.dll + dlssnr-amd\ 资源；
+     · RE 引擎部署 REFramework + reframework\plugins\2radeonnr.dll + dlssnr_core.dll；
+     · Vulkan 部署 2RadeonNR Vulkan 宿主 + 2radeonnr_vk.asi + 2radeonnr_vulkan_worker.dll + dlssnr_core.dll。
+
+跨卡 NR 权重硬性要求与 nvngx_dlssnr.dll 版本规则
+勾选「安装 跨卡 NR」后，安装器将严格校验权重来源，未提供匹配权重时禁止安装跨卡 NR：
+- 支持两种提供方式：
+  1. 点击「选 DLL…」直接选择 NVIDIA 官方权重文件 nvngx_dlssnr.dll：
+     · 310.8.0 版本（约 158 MB）：仅包含并**仅允许使用 Silver 模型**（Silver 优化 / Silver 标准）；若选择 Small 模型将被强制拦截。
+     · 310.9.16 版本（约 254 MB）：同时包含并**允许使用 Silver 与 Small 全部模型**。
+     · 安装器会调用包内 payload\redotter\modeltools\（dlssnr_extract_model.exe、.delta 差分与 dlssnr-int4-weights.exe）离线提取并量化生成游戏所需的 .bin 文件，并自动留存在安装器自身目录的 dlssnr-amd\ 下（若安装器所在目录只读则回退至 %LOCALAPPDATA%\2RadeonNR\Installer\model-cache\）；后续为其他游戏安装同模型时无需再次选择或重复提取。
+  2. 点击「选目录…」直接选择已提取过 .bin 权重的 dlssnr-amd\（或上级）文件夹，安装时自动校验并导入所需权重。
+- 如暂不提供权重、只想先使用 OptiScaler 或 OpenRR，取消勾选「安装 跨卡 NR」即可。
+- 选用 RX 7000 系「实验版超级性能 (7000系)」时，除上述权重外还需准备 dlssnr-amd\aco\rdna3\width128.bin 与 block62/63.layer0.layer.attn_pos_bias.bin。
+
+文件来源与目录区分
+离线包内 payload\ 与 Licenses\ 已按来源清晰隔离，详见根目录 来源目录说明.md：
+- payload\redotter\：RedOtter（原 TheAutomatic，2.3.0-alpha1）提供的主线 OptiScaler 10.0.0-dev、DX12 内置 OpenRR（openrr-amd）、Vulkan FFX/XeSS 依赖库及 modeltools\ 权重转换工具。
+- payload\opennr\：OpenNR（zmodelerlover/OpenNR-Installer 1.0.1 与 MatheusFerreiraS/OpenNR-OptiScaler 0.7.1-opennr）提供的 RE 引擎版 OptiScaler、OpenRR 0.1.8 运行时与 praydog REFramework（dinput8.dll）。
+- payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix）的跨卡 NR 插件、Vulkan Host/Worker 与共享核心 dlssnr_core.dll。
+
+接管与卸载
+「接管旧安装」会辨认 OptiScaler、OpenNR、旧版 CoGPU（cogpu_*）与 2RadeonNR 文件。
+「卸载此游戏」和「卸载全部」会移除全部安装器管理的组件（包括由安装器放入游戏目录的 nvngx_dlssd.dll 并恢复此前备份的原版），同时保留用户自备或导入的 .bin 模型权重。文件占用时请先退出游戏再重试。
+
+排查
+查看游戏目录 OptiScaler.log、dlssnr-amd.log、xess_proxy.log、%LOCALAPPDATA%\2RadeonNR\Installer\installer.log，以及 来源目录说明.md。

@@ -1,8 +1,9 @@
 #include "vulkan_shared_resources.h"
+#include "vulkan_fault_trace.h"
 
 #include <limits>
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -34,8 +35,16 @@ uint32_t ChooseMemoryType(const VkPhysicalDeviceMemoryProperties& properties, ui
 } // namespace
 
 SharedImage::~SharedImage() {
-    if (image_) destroyImage_(device_, image_, nullptr);
-    if (memory_) freeMemory_(device_, memory_, nullptr);
+    FreeImage();
+}
+
+void SharedImage::FreeImage() {
+    if (image_) {
+        TraceVulkanFault(VulkanFaultEvent::SharedImageClose,
+                         {TraceId(device_), TraceId(image_), TraceId(memory_), TraceId(resource_.Get())});
+        if (destroyImage_) destroyImage_(device_, image_, nullptr);
+    }
+    if (memory_ && freeMemory_) freeMemory_(device_, memory_, nullptr);
 }
 
 InteropResult SharedImage::Open(const InteropDevice& access, ID3D12Resource* resource,
@@ -140,6 +149,9 @@ InteropResult SharedImage::Open(const InteropDevice& access, ID3D12Resource* res
     destroyImage_ = destroyImage;
     freeMemory_ = freeMemory;
     resource_ = resource;
+    TraceVulkanFault(VulkanFaultEvent::SharedImageOpen,
+                     {TraceId(device_), TraceId(image_), TraceId(memory_), TraceId(resource),
+                      desc.Width, desc.Height, static_cast<uint64_t>(format), usage});
     return {};
 }
 
@@ -195,4 +207,4 @@ InteropResult SharedFence::Open(const InteropDevice& access, ID3D12Fence* fence)
     return {};
 }
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

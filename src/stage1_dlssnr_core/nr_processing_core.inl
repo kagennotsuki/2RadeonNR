@@ -1,17 +1,17 @@
 // Included inside nr::dlssnr by the headless build. The call is synchronous on the NGX worker.
-static thread_local const NrProcessing::Frame* cogpu_processing = nullptr;
-static thread_local const NrProcessing::HdrPayload* cogpu_hdr = nullptr;
-extern "C" __declspec(dllexport) void CoGpuNrSetProcessingV1(const NrProcessing::Frame* frame) noexcept {
-    cogpu_processing = frame && frame->size == sizeof(*frame) &&
+static thread_local const NrProcessing::Frame* two_radeon_nr_processing = nullptr;
+static thread_local const NrProcessing::HdrPayload* two_radeon_nr_hdr = nullptr;
+extern "C" __declspec(dllexport) void TwoRadeonNrSetProcessingV1(const NrProcessing::Frame* frame) noexcept {
+    two_radeon_nr_processing = frame && frame->size == sizeof(*frame) &&
         (frame->mode == NrProcessing::Wilsjo2 || frame->mode == NrProcessing::RenoDx) ? frame : nullptr;
 }
-extern "C" __declspec(dllexport) void CoGpuNrSetHdrV1(const NrProcessing::HdrPayload* hdr) noexcept {
-    cogpu_hdr = hdr && hdr->size == sizeof(*hdr) && hdr->version == NrProcessing::kHdrVersion ? hdr : nullptr;
+extern "C" __declspec(dllexport) void TwoRadeonNrSetHdrV1(const NrProcessing::HdrPayload* hdr) noexcept {
+    two_radeon_nr_hdr = hdr && hdr->size == sizeof(*hdr) && hdr->version == NrProcessing::kHdrVersion ? hdr : nullptr;
 }
 
 // Verbatim Present encoding & white-point rules from DLSSNR-AMD 0.1.0-hotfix (MIT, Copyright (c) 2026 mochizuki0323)
 // windows/src/pe/nr_asi_main.cpp:1957-2029, 7752-7763
-static float cogpu_renodx_mod_white() {
+static float two_radeon_nr_renodx_mod_white() {
     static ULONGLONG polled = 0;
     static float white = 0.f;
     static bool mod = false;
@@ -57,12 +57,12 @@ static float cogpu_renodx_mod_white() {
     return white;
 }
 
-static float cogpu_present_white_of(const nr::renodx::Settings& rs, float windows) {
-    const float mod = rs.present_white_source == 0 ? cogpu_renodx_mod_white() : 0.f;
+static float two_radeon_nr_present_white_of(const nr::renodx::Settings& rs, float windows) {
+    const float mod = rs.present_white_source == 0 ? two_radeon_nr_renodx_mod_white() : 0.f;
     return rs.present_white_nits > 0.f ? rs.present_white_nits : mod > 0.f ? mod : windows > 0.f ? windows : rs.diffuse_white_nits;
 }
 
-static uint32_t cogpu_present_encoding(const nr::renodx::Settings& s, int space, bool space_set, DXGI_FORMAT format) {
+static uint32_t two_radeon_nr_present_encoding(const nr::renodx::Settings& s, int space, bool space_set, DXGI_FORMAT format) {
     const bool float_format = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (!space_set) space = float_format ? int(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) : int(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     const uint32_t automatic = space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? 1u
@@ -80,7 +80,7 @@ static uint32_t cogpu_present_encoding(const nr::renodx::Settings& s, int space,
     return e == 1 ? 1u : 0u;
 }
 
-static uint32_t cogpu_w2_present_encoding(int space, bool space_set, DXGI_FORMAT format, bool extended_sdr = false) {
+static uint32_t two_radeon_nr_w2_present_encoding(int space, bool space_set, DXGI_FORMAT format, bool extended_sdr = false) {
     const int s = space_set ? space
                             : int(format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                           : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -95,7 +95,7 @@ static uint32_t cogpu_w2_present_encoding(int space, bool space_set, DXGI_FORMAT
 
 // The two upstream stages share the Fast method identifiers and parameter layout.
 template <class Settings>
-static void cogpu_processing_fast(Settings& s, const NrProcessing::Fast& fast) {
+static void two_radeon_nr_processing_fast(Settings& s, const NrProcessing::Fast& fast) {
     if (fast.method < 0 || fast.method > 4) return;
     s.passes_mode = 1;
     s.fast_method = uint32_t(fast.method);
@@ -111,15 +111,15 @@ static void cogpu_processing_fast(Settings& s, const NrProcessing::Fast& fast) {
     }
 }
 
-struct CoGpuProcessingSettings {
+struct TwoRadeonNrProcessingSettings {
     nr::wilsjo2::Settings wilsjo2;
     nr::pe::RenoDXConfig renodx;
 };
 
-static const CoGpuProcessingSettings& cogpu_processing_settings() {
+static const TwoRadeonNrProcessingSettings& two_radeon_nr_processing_settings() {
     static thread_local NrProcessing::Frame last{};
-    static thread_local CoGpuProcessingSettings settings{};
-    const auto& frame = *cogpu_processing;
+    static thread_local TwoRadeonNrProcessingSettings settings{};
+    const auto& frame = *two_radeon_nr_processing;
     if (last.mode == frame.mode && last.values == frame.values) return settings;
     last = frame;
     settings = {};

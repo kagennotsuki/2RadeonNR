@@ -74,7 +74,7 @@ struct VkMenuDispatch {
 #undef DECLARE_VK_MENU_PROC
 
     static PFN_vkVoidFunction Resolve(const char* name, void* user) {
-        const auto& frame = *static_cast<const CoGpuVkPresentInfo*>(user);
+        const auto& frame = *static_cast<const TwoRadeonNrVkPresentInfo*>(user);
         if (auto proc = frame.deviceProc(frame.device, name)) return proc;
         const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
         const auto instanceProc = loader ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
@@ -82,9 +82,9 @@ struct VkMenuDispatch {
         return instanceProc ? instanceProc(frame.instance, name) : nullptr;
     }
 
-    void load(const CoGpuVkPresentInfo& frame) {
+    void load(const TwoRadeonNrVkPresentInfo& frame) {
 #define LOAD_VK_MENU_PROC(name) \
-        name = reinterpret_cast<PFN_##name>(Resolve(#name, const_cast<CoGpuVkPresentInfo*>(&frame))); \
+        name = reinterpret_cast<PFN_##name>(Resolve(#name, const_cast<TwoRadeonNrVkPresentInfo*>(&frame))); \
         if (!name) throw std::runtime_error("missing " #name);
         VK_MENU_FUNCTIONS(LOAD_VK_MENU_PROC)
 #undef LOAD_VK_MENU_PROC
@@ -131,7 +131,7 @@ struct VkNativeMenu {
     std::vector<Submit> submits;
     VkFormat format{};
     bool failed{};
-    void init(const CoGpuVkPresentInfo& frame) {
+    void init(const TwoRadeonNrVkPresentInfo& frame) {
         device = frame.device;
         physical = frame.physical;
         queue = frame.queue;
@@ -313,7 +313,7 @@ struct VkNativeMenu {
         if (!AddMenuChineseFont(io)) io.Fonts->AddFontDefault();
         ImGui::StyleColorsDark();
         ImGui::GetStyle().ScaleAllSizes(1.6f);
-        if (!ImGui_ImplVulkan_LoadFunctions(VkMenuDispatch::Resolve, const_cast<CoGpuVkPresentInfo*>(&frame)))
+        if (!ImGui_ImplVulkan_LoadFunctions(VkMenuDispatch::Resolve, const_cast<TwoRadeonNrVkPresentInfo*>(&frame)))
             throw std::runtime_error("ImGui Vulkan functions unavailable");
         ImGui_ImplVulkan_InitInfo init{};
         init.Instance = frame.instance;
@@ -392,6 +392,17 @@ struct VkNativeMenu {
     VkSemaphore present(HWND window, const VkPresentInfoKHR& info, VkSemaphore prior) {
         const uint32_t index = info.pImageIndices[0];
         if (index >= submits.size()) return VK_NULL_HANDLE;
+        const uint32_t waitCount = prior ? 1u : info.waitSemaphoreCount;
+        const VkSemaphore* waits = prior ? &prior : info.pWaitSemaphores;
+        // TheAutomatic v0.1.0m9 checks every menu signal against the effective Present waits.
+        if (waitCount && !waits) return VK_NULL_HANDLE;
+        if (waits) {
+            for (uint32_t wi = 0; wi < waitCount; ++wi) {
+                const VkSemaphore ws = waits[wi];
+                for (const auto& s : submits)
+                    if (s.done && s.done == ws) return VK_NULL_HANDLE;
+            }
+        }
         auto& submission = submits[index];
         const VkResult status = vk.vkGetFenceStatus(device, submission.fence);
         if (status == VK_NOT_READY) return VK_NULL_HANDLE;
@@ -408,11 +419,10 @@ struct VkNativeMenu {
         vk_check(vk.vkBeginCommandBuffer(submission.cmd, &begin), "menu begin");
         record(submission.cmd, index);
         vk_check(vk.vkEndCommandBuffer(submission.cmd), "menu end");
-        const uint32_t waitCount = prior ? 1u : info.waitSemaphoreCount;
         const std::vector<VkPipelineStageFlags> stages(waitCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.waitSemaphoreCount = waitCount;
-        submit.pWaitSemaphores = prior ? &prior : info.pWaitSemaphores;
+        submit.pWaitSemaphores = waits;
         submit.pWaitDstStageMask = stages.data();
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &submission.cmd;
@@ -429,9 +439,9 @@ VkNativeMenu* g_vkNativeMenu = nullptr;
 
 } // namespace
 
-extern "C" void* CoGpuVulkanMenuPresent(const void* presentInfo, void* priorWait) {
+extern "C" void* TwoRadeonNrVulkanMenuPresent(const void* presentInfo, void* priorWait) {
     if (!g_menuOpen.load(std::memory_order_acquire)) return nullptr;
-    const auto& frame = *static_cast<const CoGpuVkPresentInfo*>(presentInfo);
+    const auto& frame = *static_cast<const TwoRadeonNrVkPresentInfo*>(presentInfo);
     if (!frame.device || !frame.instance || !frame.physical || !frame.deviceProc || !frame.queue ||
         !frame.present || frame.present->swapchainCount != 1 || !frame.present->pImageIndices ||
         !frame.extent.width || !frame.extent.height) return nullptr;
@@ -466,7 +476,7 @@ extern "C" void* CoGpuVulkanMenuPresent(const void* presentInfo, void* priorWait
     return nullptr;
 }
 
-extern "C" void CoGpuVulkanMenuRelease(void* nativeDevice, void* nativeSwapchain) {
+extern "C" void TwoRadeonNrVulkanMenuRelease(void* nativeDevice, void* nativeSwapchain) {
     const auto device = static_cast<VkDevice>(nativeDevice);
     const auto swapchain = static_cast<VkSwapchainKHR>(nativeSwapchain);
     std::lock_guard lock(g_vkMenuRenderMutex);

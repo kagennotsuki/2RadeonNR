@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 
 inline constexpr uint32_t kAuxNetW = 1920;
 inline constexpr uint32_t kAuxNetH = 1080;
@@ -38,30 +38,22 @@ struct AuxPackSlot {
     UINT64 readyValue = 0;
     UINT64 retiredValue = 0;
 
+    // External input views are created per-slot and destroyed only after slot GPU work retires.
+    VkImageView mvInView = VK_NULL_HANDLE;
+    VkImageView depInView = VK_NULL_HANDLE;
+
     // B-mode aux pack resources (MV + Depth downsampled to NR network resolution)
     uint32_t bAuxW = 0, bAuxH = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> mv1080;
     Microsoft::WRL::ComPtr<ID3D12Resource> depth1080;
     SharedImage mvVk;
     SharedImage depthVk;
+    VkImageView mvOutView = VK_NULL_HANDLE;
+    VkImageView depthOutView = VK_NULL_HANDLE;
 
     // Shared DX12 <-> Vulkan timeline sync fences
     Microsoft::WRL::ComPtr<ID3D12Fence> readyDx;
     Microsoft::WRL::ComPtr<ID3D12Fence> retiredDx;
-};
-
-struct CachedViewKey {
-    uint64_t image = 0;
-    uint32_t format = 0;
-    uint32_t aspect = 0;
-    bool operator==(const CachedViewKey& o) const = default;
-};
-
-struct CachedViewHash {
-    size_t operator()(const CachedViewKey& k) const noexcept {
-        return std::hash<uint64_t>{}(k.image) ^ (std::hash<uint32_t>{}(k.format) * 1315423911u) ^
-               (std::hash<uint32_t>{}(k.aspect) * 2654435761u);
-    }
 };
 
 class VulkanComputeBridge {
@@ -96,8 +88,8 @@ private:
     bool CreatePipelines(LogLine logFn);
     bool EnsureBFences(int idx, LogLine logFn);
     bool EnsureBResources(int idx, uint32_t netW, uint32_t netH, LogLine logFn);
-    VkImageView GetOrCreateView(VkImage img, VkFormat fmt, VkImageAspectFlags aspect);
-    void EvictViewsForImage(VkImage img);
+    VkImageView CreateImageView(VkImage img, VkFormat fmt, VkImageAspectFlags aspect);
+    void DestroyImageView(VkImageView& view);
 
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -146,8 +138,6 @@ private:
         UINT64 value{};
     };
     std::unordered_map<VkQueue, Timeline> timelines_;
-
-    std::unordered_map<CachedViewKey, VkImageView, CachedViewHash> viewCache_;
 };
 
 VkFormat FfxSurfaceFormatToVk(uint32_t ffxFmt);
@@ -155,4 +145,4 @@ DXGI_FORMAT FfxSurfaceFormatToDxgi(uint32_t ffxFmt);
 DXGI_FORMAT UnwrapUavDxgi(DXGI_FORMAT fmt);
 VkImageLayout FfxStateToVkLayout(uint32_t ffxState, bool isDepth);
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

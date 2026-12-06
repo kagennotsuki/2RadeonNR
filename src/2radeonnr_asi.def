@@ -1,0 +1,6 @@
+LIBRARY 2radeonnr.asi
+EXPORTS
+    InitializeASI
+    reframework_plugin_required_version
+    reframework_plugin_initialize
+

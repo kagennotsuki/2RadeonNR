@@ -60,9 +60,9 @@ void VkBuildMenuFrame(HWND window, unsigned width, unsigned height, bool& open) 
                                       std::min(g_vkMenuSize.y, io.DisplaySize.y * 0.92f)));
     }
     char winTitle[160];
-    FormatCoGpuMenuTitle(winTitle, sizeof(winTitle));
+    FormatTwoRadeonNrMenuTitle(winTitle, sizeof(winTitle));
     if (ImGui::Begin(winTitle, &open, ImGuiWindowFlags_NoCollapse)) {
-        DrawCoGpuOptiMenu(&kLegacyMenuApi, nullptr, &requestedNr, nullptr);
+        DrawTwoRadeonNrOptiMenu(&kLegacyMenuApi, nullptr, &requestedNr, nullptr);
         ImGui::Separator();
         ImGui::SliderFloat("界面缩放", &g_vkMenuScale, 0.6f, 2.5f, "%.2f");
         ImGui::SetItemTooltip("缩放整个菜单的文字与控件大小（不影响游戏画面）。默认 1.00");
@@ -82,12 +82,12 @@ void VkBuildMenuFrame(HWND window, unsigned width, unsigned height, bool& open) 
 
 } // namespace
 
-extern "C" void CoGpuVulkanMenuInput(HWND window, BOOL allowed, int* ioNrOn) {
+extern "C" void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrOn) {
     if (!ioNrOn) return;
     EnsureStartupSavedParamsLoaded();
     EnsureCursorHook();
     static bool menuPressed = false;
-    static int prevMenuVk = CoGpuDefaultMenuHotkey(true);
+    static int prevMenuVk = TwoRadeonNrDefaultMenuHotkey(true);
     const int menuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
     const bool down = (menuVk > 0) && ((GetAsyncKeyState(menuVk) & 0x8000) != 0);
     if (g_hotkeys.IsCaptureBusy() || menuVk != prevMenuVk) {

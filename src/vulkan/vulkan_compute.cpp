@@ -8,7 +8,7 @@
 #include <cstring>
 #include <filesystem>
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 namespace {
 
 bool IsUnityVulkanProcess() {
@@ -197,7 +197,7 @@ bool VulkanComputeBridge::Init(VkPhysicalDevice physical, VkDevice device, PFN_v
     }
 
     ready_ = true;
-    if (log_) log_("[CoGPU Vulkan] compute bridge ready (B aux)");
+    if (log_) log_("[2RadeonNR Vulkan] compute bridge ready (B aux)");
     return true;
 }
 
@@ -235,7 +235,7 @@ bool VulkanComputeBridge::CreatePipelines(LogLine logFn) {
     };
     if (!mkPipe(kSpvPackMv, sizeof(kSpvPackMv), plPackAux_, pipePackMv_) ||
         !mkPipe(kSpvPackDepth, sizeof(kSpvPackDepth), plPackAux_, pipePackDepth_)) {
-        if (logFn) logFn("[CoGPU Vulkan] create aux pack compute pipelines failed");
+        if (logFn) logFn("[2RadeonNR Vulkan] create aux pack compute pipelines failed");
         return false;
     }
 
@@ -267,7 +267,7 @@ bool VulkanComputeBridge::EnsureBFences(int idx, LogLine logFn) {
     if (slot.retiredDx) return true;
     Microsoft::WRL::ComPtr<ID3D12Fence> retired;
     if (FAILED(renderDx_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&retired)))) {
-        if (logFn) logFn("[CoGPU Vulkan] create consumer fence failed");
+        if (logFn) logFn("[2RadeonNR Vulkan] create consumer fence failed");
         return false;
     }
     slot.retiredDx = retired;
@@ -289,9 +289,10 @@ bool VulkanComputeBridge::EnsureBResources(int idx, uint32_t netW, uint32_t netH
     if (!getMemProps) return false;
     if (!netW || !netH) { netW = kAuxNetW; netH = kAuxNetH; }
     auto& slot = slots_[idx];
-    if (slot.mv1080 && slot.depth1080 && slot.bAuxW == netW && slot.bAuxH == netH) return true;
-    EvictViewsForImage(slot.mvVk.Image());
-    EvictViewsForImage(slot.depthVk.Image());
+    if (slot.mv1080 && slot.depth1080 && slot.mvOutView && slot.depthOutView &&
+        slot.bAuxW == netW && slot.bAuxH == netH) return true;
+    DestroyImageView(slot.mvOutView);
+    DestroyImageView(slot.depthOutView);
     slot.mvVk = SharedImage{};
     slot.depthVk = SharedImage{};
     slot.mv1080.Reset();
@@ -324,37 +325,36 @@ bool VulkanComputeBridge::EnsureBResources(int idx, uint32_t netW, uint32_t netH
     };
     if (mkTex(DXGI_FORMAT_R16G16_FLOAT, VK_FORMAT_R16G16_SFLOAT, netW, netH, slot.mv1080, slot.mvVk) &&
         mkTex(DXGI_FORMAT_R32_FLOAT, VK_FORMAT_R32_SFLOAT, netW, netH, slot.depth1080, slot.depthVk)) {
-        slot.bAuxW = netW;
-        slot.bAuxH = netH;
-        return true;
+        slot.mvOutView = CreateImageView(slot.mvVk.Image(), VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+        slot.depthOutView = CreateImageView(slot.depthVk.Image(), VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (slot.mvOutView && slot.depthOutView) {
+            slot.bAuxW = netW;
+            slot.bAuxH = netH;
+            return true;
+        }
+        DestroyImageView(slot.mvOutView);
+        DestroyImageView(slot.depthOutView);
     }
     return false;
 }
 
-VkImageView VulkanComputeBridge::GetOrCreateView(VkImage img, VkFormat fmt, VkImageAspectFlags aspect) {
-    const CachedViewKey key{reinterpret_cast<uint64_t>(img), static_cast<uint32_t>(fmt), static_cast<uint32_t>(aspect)};
-    if (const auto it = viewCache_.find(key); it != viewCache_.end()) return it->second;
+VkImageView VulkanComputeBridge::CreateImageView(VkImage img, VkFormat fmt, VkImageAspectFlags aspect) {
+    if (!img || fmt == VK_FORMAT_UNDEFINED || !vkCreateImageView_) return VK_NULL_HANDLE;
     VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     iv.image = img;
     iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv.format = fmt;
     iv.subresourceRange = {aspect, 0, 1, 0, 1};
     VkImageView view = VK_NULL_HANDLE;
-    if (vkCreateImageView_(device_, &iv, nullptr, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
-    viewCache_.emplace(key, view);
-    return view;
+    return (vkCreateImageView_(device_, &iv, nullptr, &view) == VK_SUCCESS) ? view : VK_NULL_HANDLE;
 }
 
-void VulkanComputeBridge::EvictViewsForImage(VkImage img) {
-    if (!img) return;
-    const uint64_t handle = reinterpret_cast<uint64_t>(img);
-    for (auto it = viewCache_.begin(); it != viewCache_.end(); ) {
-        if (it->first.image == handle) {
-            if (vkDestroyImageView_ && it->second) vkDestroyImageView_(device_, it->second, nullptr);
-            it = viewCache_.erase(it);
-        } else {
-            ++it;
+void VulkanComputeBridge::DestroyImageView(VkImageView& view) {
+    if (view != VK_NULL_HANDLE) {
+        if (vkDestroyImageView_ && device_ != VK_NULL_HANDLE) {
+            vkDestroyImageView_(device_, view, nullptr);
         }
+        view = VK_NULL_HANDLE;
     }
 }
 
@@ -372,6 +372,8 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
         if (s.readyForSubmit && !s.captureSubmitting && s.pendingCmd == cmd) {
             s.readyForSubmit = false;
             s.pendingCmd = VK_NULL_HANDLE;
+            DestroyImageView(s.mvInView);
+            DestroyImageView(s.depInView);
         }
     }
 
@@ -406,6 +408,9 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
     }
     if (idx < 0) return -1;
     auto& slot = slots_[idx];
+    // Destroy previous frame's external input views only after this slot's GPU work has retired.
+    DestroyImageView(slot.mvInView);
+    DestroyImageView(slot.depInView);
     if (!EnsureBResources(idx, netW, netH, log_)) return -1;
 
     const bool haveMv = (desc.motionVectors.resource != nullptr &&
@@ -435,12 +440,14 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
     const uint32_t gx = (netW + 7) / 8;
     const uint32_t gy = (netH + 7) / 8;
 
+    slot.hasMv = false;
     if (haveMv) {
         const VkImage mvImg = reinterpret_cast<VkImage>(desc.motionVectors.resource);
         const VkFormat mvFmt = FfxSurfaceFormatToVk(desc.motionVectors.description.format);
         const VkImageLayout mvOrig = FfxStateToVkLayout(desc.motionVectors.state, false);
-        const VkImageView mvInView = GetOrCreateView(mvImg, mvFmt, VK_IMAGE_ASPECT_COLOR_BIT);
-        const VkImageView mvOutView = GetOrCreateView(slot.mvVk.Image(), VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+        slot.mvInView = CreateImageView(mvImg, mvFmt, VK_IMAGE_ASPECT_COLOR_BIT);
+        const VkImageView mvInView = slot.mvInView;
+        const VkImageView mvOutView = slot.mvOutView;
         if (mvInView && mvOutView) {
             if (mvOrig != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 barrierImg(mvImg, mvOrig, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
@@ -487,6 +494,7 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
         slot.hasMv = false;
     }
 
+    slot.hasDepth = false;
     if (haveDep) {
         const VkImage depImg = reinterpret_cast<VkImage>(desc.depth.resource);
         const VkFormat depFmt = FfxSurfaceFormatToVk(desc.depth.description.format);
@@ -495,8 +503,9 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
         const VkImageLayout depOrig = FfxStateToVkLayout(desc.depth.state, isDepthAspect);
         const VkImageLayout depRead = isDepthAspect ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        const VkImageView depInView = GetOrCreateView(depImg, depFmt, depAspect);
-        const VkImageView depOutView = GetOrCreateView(slot.depthVk.Image(), VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+        slot.depInView = CreateImageView(depImg, depFmt, depAspect);
+        const VkImageView depInView = slot.depInView;
+        const VkImageView depOutView = slot.depthOutView;
         if (depInView && depOutView) {
             if (depOrig != depRead) {
                 barrierImg(depImg, depOrig, depRead, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -560,7 +569,7 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
     if (log_ && (frameNumber <= 3 || frameNumber % 300 == 0)) {
         char msg[384];
         std::snprintf(msg, sizeof(msg),
-                      "[CoGPU Vulkan] B-Aux frame=%d colTex=%ux%u mvTex=%ux%u depTex=%ux%u render=%ux%u up=%ux%u mvRect=%ux%u "
+                      "[2RadeonNR Vulkan] B-Aux frame=%d colTex=%ux%u mvTex=%ux%u depTex=%ux%u render=%ux%u up=%ux%u mvRect=%ux%u "
                       "rawMvScale=(%.4f, %.4f) netMvScale=(%.4f, %.4f) flags=0x%X flipY=%u",
                       frameNumber,
                       desc.color.description.width, desc.color.description.height,
@@ -661,13 +670,13 @@ AuxPackSlot* VulkanComputeBridge::FindSubmittedBSlot(int lastConsumedFrame, int 
 
 void VulkanComputeBridge::Shutdown(VkDevice device) {
     if (!device_ || (device && device != device_)) return;
-    if (vkDestroyImageView_) {
-        for (auto& [k, v] : viewCache_) vkDestroyImageView_(device_, v, nullptr);
-    }
-    viewCache_.clear();
 
     timelines_.clear();
     for (auto& s : slots_) {
+        DestroyImageView(s.mvInView);
+        DestroyImageView(s.depInView);
+        DestroyImageView(s.mvOutView);
+        DestroyImageView(s.depthOutView);
         s = {};
     }
     if (vkDestroyPipeline_) {
@@ -688,4 +697,4 @@ void VulkanComputeBridge::Shutdown(VkDevice device) {
     latestSubmittedSlot_ = -1;
 }
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

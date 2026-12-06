@@ -6,7 +6,7 @@
 #include <wrl/client.h>
 #include <utility>
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 
 struct InteropDevice {
     VkDevice device{};
@@ -37,8 +37,7 @@ public:
           resource_(std::move(other.resource_)) {}
     SharedImage& operator=(SharedImage&& other) noexcept {
         if (this != &other) {
-            if (image_ && destroyImage_) destroyImage_(device_, image_, nullptr);
-            if (memory_ && freeMemory_) freeMemory_(device_, memory_, nullptr);
+            FreeImage();
             device_ = std::exchange(other.device_, VkDevice{});
             image_ = std::exchange(other.image_, VkImage{});
             memory_ = std::exchange(other.memory_, VkDeviceMemory{});
@@ -54,6 +53,7 @@ public:
     VkImage Image() const { return image_; }
 
 private:
+    void FreeImage();
     VkDevice device_{};
     VkImage image_{};
     VkDeviceMemory memory_{};
@@ -96,4 +96,4 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
 };
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

@@ -1,0 +1,784 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace RadeonInstaller
+{
+    static class Program
+    {
+        [STAThread]
+        static int Main(string[] args)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length == 2 && args[0] == "--verify")
+                return Verification.Run(AppDomain.CurrentDomain.BaseDirectory, args[1]);
+            using (var app = new Mutex(false, @"Local\2RadeonNR.Installer"))
+            {
+                bool locked;
+                try { locked = app.WaitOne(0); }
+                catch (AbandonedMutexException) { locked = true; }
+                if (!locked)
+                {
+                    MessageBox.Show("安装器已经打开。", "2RadeonNR");
+                    return 1;
+                }
+                try
+                {
+                    string root = AppDomain.CurrentDomain.BaseDirectory;
+                    string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                               "2RadeonNR", "Installer");
+                    var installer = new Installer(root, Path.Combine(data, "records"));
+                    Application.Run(new SetupWindow(installer, root, data));
+                }
+                catch (Exception ex) { MessageBox.Show(ex.Message, "2RadeonNR", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
+                finally { app.ReleaseMutex(); }
+            }
+            return 0;
+        }
+    }
+
+    sealed class SetupWindow : Form
+    {
+        readonly Installer installer;
+        readonly string root;
+        readonly string data;
+        readonly ListBox games = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "游戏" };
+        readonly TextBox location = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, AccessibleName = "游戏程序路径" };
+        readonly Label status = LabelText("正在扫描游戏…");
+        readonly Label weights = LabelText("");
+        readonly Label credits = LabelText(
+            "组件来源、作者与仓库：\r\n" +
+            "• 2RadeonNR 与本安装器：kagennotsuki（https://github.com/kagennotsuki/2RadeonNR · PolyForm Noncommercial 1.0.0）\r\n" +
+            "• 跨卡 NR 核心上游：mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix（https://gitlab.com/mochizuki0323/DLSSNR-AMD）\r\n" +
+            "• 普通 DX12（OptiScaler + OpenRR）与权重转换工具：RedOtter（原 TheAutomatic，https://github.com/TheAutomatic/dlss-5-amd-project）\r\n" +
+            "• RE 引擎（OptiScaler 0.7.1-opennr + OpenRR 0.1.8）：OpenNR（zmodelerlover / MatheusFerreiraS）\r\n" +
+            "• REFramework：praydog ｜ 目录区分与许可见包内 来源目录说明.md 与 Licenses\\"
+        );
+        readonly ComboBox optiSource = Combo("OptiScaler 版本");
+        readonly ComboBox model;
+        readonly ComboBox level = Combo("默认档位");
+        readonly CheckBox optOpti = new CheckBox { Text = "OptiScaler（基础）", Checked = true, Enabled = false, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
+        readonly CheckBox optOpenRr = new CheckBox { Text = "安装 OpenRR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
+        readonly CheckBox optNr = new CheckBox { Text = "安装 跨卡 NR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
+        readonly TextBox dlssdPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "OpenRR DLSSD 文件" };
+        readonly Button browseDlssd = new Button { Text = "选 DLSSD…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(6, 1, 0, 1) };
+        readonly TextBox weightPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "权重来源" };
+        readonly Button browseDll = new Button { Text = "选 DLL…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(6, 1, 0, 1) };
+        readonly Button browseWeights = new Button { Text = "选目录…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(4, 1, 0, 1) };
+        readonly CheckBox enableNr = new CheckBox { Text = "进游戏时开启 NR", AutoSize = true, Anchor = AnchorStyles.Left };
+        readonly Button scan = ButtonText("重新扫描");
+        readonly Button browse = ButtonText("手动选游戏");
+        readonly Button help = ButtonText("使用帮助");
+        readonly Button adopt = ButtonText("接管旧安装");
+        readonly Button install = ButtonText("预览并安装");
+        readonly Button remove = ButtonText("卸载此游戏");
+        readonly Button removeAll = ButtonText("卸载全部");
+        readonly TextBox output = new TextBox {
+            Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical,
+            ReadOnly = true, WordWrap = true, AccessibleName = "操作记录"
+        };
+        readonly List<Game> custom = new List<Game>();
+        string[] managed = new string[0];
+        Hardware hardware;
+        bool busy;
+        bool refreshing;
+        bool smallBlockedByWeight;
+
+        sealed class Option
+        {
+            public string Text;
+            public int Value;
+            public override string ToString() { return Text; }
+        }
+
+        static readonly string[] ModelLabels = { "Small（优化）", "Silver（优化）", "Small（标准）", "Silver（标准）" };
+        Game Selected { get { return games.SelectedItem as Game; } }
+        bool CountAllowsNr { get { return hardware == null || !hardware.Detected || hardware.Adapters >= 2 && hardware.Radeon >= 1; } }
+
+        public SetupWindow(Installer installer, string root, string data, bool verification = false)
+        {
+            this.installer = installer;
+            this.root = root;
+            this.data = data;
+            model = Combo("默认模型", (idx, text) =>
+                smallBlockedByWeight && (idx == 0 || idx == 2)
+                    ? Tuple.Create<string, Color?>(text + " [310.8.0 仅支持 Silver]", Color.Gray)
+                    : Tuple.Create<string, Color?>(text, null));
+            Text = "2RadeonNR 安装器";
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            ClientSize = new Size(980, 740);
+            MinimumSize = new Size(740, 520);
+
+            var layout = Table(1);
+            layout.Dock = DockStyle.Fill;
+            layout.Padding = new Padding(14);
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 22));
+            Controls.Add(layout);
+
+            var banner = new FlowLayoutPanel {
+                Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true, BackColor = Color.FromArgb(253, 246, 227),
+                Padding = new Padding(8, 5, 8, 5), Margin = new Padding(0, 0, 0, 6)
+            };
+            var freeNotice = new Label {
+                Text = "本软件完全免费，如付费购买请立即退款！",
+                AutoSize = true, ForeColor = Color.FromArgb(145, 90, 15),
+                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold), Margin = new Padding(0, 1, 8, 1)
+            };
+            var authorText = new Label {
+                Text = "· 2RadeonNR 与安装器作者：kagennotsuki · 仓库：",
+                AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Margin = new Padding(0, 1, 2, 1)
+            };
+            var repoLink = new LinkLabel {
+                Text = "https://github.com/kagennotsuki/2RadeonNR",
+                AutoSize = true, LinkColor = Color.FromArgb(30, 95, 175), Margin = new Padding(0, 1, 0, 1)
+            };
+            repoLink.LinkClicked += (sender, args) =>
+            {
+                try { Process.Start(new ProcessStartInfo("https://github.com/kagennotsuki/2RadeonNR") { UseShellExecute = true }); }
+                catch (Exception ex) { Log(ex.Message); }
+            };
+            banner.Controls.AddRange(new Control[] { freeNotice, authorText, repoLink });
+            layout.Controls.Add(banner, 0, 0);
+
+            var toolbar = Flow(scan, browse, help, removeAll);
+            layout.Controls.Add(toolbar, 0, 1);
+
+            var middle = Table(2);
+            middle.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
+            middle.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 68));
+            middle.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            middle.Dock = DockStyle.Fill;
+            layout.Controls.Add(middle, 0, 2);
+
+            var library = Table(1);
+            library.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            library.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            library.Dock = DockStyle.Fill;
+            library.Controls.Add(LabelText("游戏"), 0, 0);
+            library.Controls.Add(games, 0, 1);
+            middle.Controls.Add(library, 0, 0);
+
+            var right = Table(1);
+            right.Dock = DockStyle.Fill;
+            right.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            middle.Controls.Add(right, 1, 0);
+            var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(12, 0, 8, 0) };
+            right.Controls.Add(scroll, 0, 0);
+            var details = Table(1);
+            details.AutoSize = true;
+            details.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            details.Dock = DockStyle.Top;
+            scroll.Controls.Add(details);
+            AddRow(details, status);
+            AddRow(details, location);
+
+            var choices = Table(2);
+            choices.AutoSize = true;
+            choices.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            choices.Dock = DockStyle.Fill;
+            choices.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var routePanel = Flow(optOpti, optOpenRr, optNr);
+            routePanel.Margin = new Padding(0);
+            var dlssdPanel = Table(2);
+            dlssdPanel.AutoSize = true;
+            dlssdPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            dlssdPanel.Dock = DockStyle.Fill;
+            dlssdPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            dlssdPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            dlssdPanel.Controls.Add(dlssdPath, 0, 0);
+            dlssdPanel.Controls.Add(browseDlssd, 1, 0);
+
+            var weightPanel = Table(3);
+            weightPanel.AutoSize = true;
+            weightPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            weightPanel.Dock = DockStyle.Fill;
+            weightPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            weightPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            weightPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            weightPanel.Controls.Add(weightPath, 0, 0);
+            weightPanel.Controls.Add(browseDll, 1, 0);
+            weightPanel.Controls.Add(browseWeights, 2, 0);
+
+            choices.Controls.Add(LabelText("安装方式"), 0, 0);
+            choices.Controls.Add(routePanel, 1, 0);
+            choices.Controls.Add(LabelText("OptiScaler"), 0, 1);
+            choices.Controls.Add(optiSource, 1, 1);
+            choices.Controls.Add(LabelText("OpenRR DLSSD"), 0, 2);
+            choices.Controls.Add(dlssdPanel, 1, 2);
+            choices.Controls.Add(LabelText("跨卡 NR 权重"), 0, 3);
+            choices.Controls.Add(weightPanel, 1, 3);
+            choices.Controls.Add(LabelText("默认模型"), 0, 4);
+            choices.Controls.Add(model, 1, 4);
+            choices.Controls.Add(LabelText("默认档位"), 0, 5);
+            choices.Controls.Add(level, 1, 5);
+            choices.Controls.Add(enableNr, 1, 6);
+            AddRow(details, choices);
+            AddRow(details, weights);
+            AddRow(details, credits);
+            var actions = Flow(install, adopt, remove);
+            actions.Padding = new Padding(12, 0, 0, 0);
+            right.Controls.Add(actions, 0, 1);
+
+            layout.Controls.Add(LabelText("操作记录"), 0, 3);
+            layout.Controls.Add(output, 0, 4);
+
+            scroll.ClientSizeChanged += (sender, args) =>
+            {
+                int width = Math.Max(180, scroll.ClientSize.Width - scroll.Padding.Horizontal - 18);
+                status.MaximumSize = weights.MaximumSize = credits.MaximumSize = new Size(width, 0);
+            };
+
+            optiSource.Items.AddRange(new object[] {
+                "RedOtter（其他游戏选此项 · 10.0.0-dev）",
+                "OpenNR（RE 引擎选此项 · 0.7.1-opennr）"
+            });
+            optiSource.SelectedIndex = 0;
+            model.Items.AddRange(ModelLabels);
+            SetSettings(new Settings());
+
+            games.SelectedIndexChanged += (sender, args) => SelectGame();
+            optOpenRr.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
+            optNr.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
+            optiSource.SelectedIndexChanged += (sender, args) => { if (!refreshing) UpdateState(); };
+            dlssdPath.TextChanged += (sender, args) => UpdateState();
+            browseDlssd.Click += (sender, args) => BrowseDlssd();
+            weightPath.TextChanged += (sender, args) => UpdateState();
+            browseDll.Click += (sender, args) => BrowseWeightDll();
+            browseWeights.Click += (sender, args) => BrowseWeights();
+            model.SelectedIndexChanged += (sender, args) => { if (!refreshing) { PopulateLevels(3); UpdateState(); } };
+            level.SelectedIndexChanged += (sender, args) => UpdateState();
+            scan.Click += async (sender, args) => await Scan();
+            browse.Click += (sender, args) => Browse();
+            help.Click += (sender, args) => OpenHelp();
+            install.Click += async (sender, args) => await Install();
+            adopt.Click += async (sender, args) => await Adopt();
+            remove.Click += async (sender, args) => await Uninstall(false);
+            removeAll.Click += async (sender, args) => await Uninstall(true);
+            FormClosing += (sender, args) => { if (busy) args.Cancel = true; };
+            Shown += async (sender, args) =>
+            {
+                if (verification) return;
+                Rectangle area = Screen.FromControl(this).WorkingArea;
+                MinimumSize = new Size(Math.Min(MinimumSize.Width, area.Width), Math.Min(MinimumSize.Height, area.Height));
+                Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
+                Log("离线包 " + installer.Version);
+                await Scan();
+            };
+            UpdateState();
+        }
+
+        static TableLayoutPanel Table(int count)
+        {
+            var table = new TableLayoutPanel { ColumnCount = count, Margin = new Padding(0), GrowStyle = TableLayoutPanelGrowStyle.AddRows };
+            if (count == 1) table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            return table;
+        }
+
+        static void AddRow(TableLayoutPanel table, Control control)
+        {
+            var row = table.RowCount++;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            table.Controls.Add(control, 0, row);
+        }
+
+        static FlowLayoutPanel Flow(params Control[] children)
+        {
+            var flow = new FlowLayoutPanel {
+                Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true, Margin = new Padding(0, 5, 0, 5)
+            };
+            flow.Controls.AddRange(children);
+            return flow;
+        }
+
+        static Label LabelText(string text) { return new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 6, 3, 6) }; }
+        static Button ButtonText(string text) { return new Button { Text = text, AutoSize = true, Padding = new Padding(7, 2, 7, 2) }; }
+        static ComboBox Combo(string name, Func<int, string, Tuple<string, Color?>> formatter = null)
+        {
+            var combo = new ComboBox {
+                DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill,
+                AccessibleName = name, DrawMode = DrawMode.OwnerDrawFixed
+            };
+            combo.DrawItem += (sender, args) =>
+            {
+                args.DrawBackground();
+                if (args.Index >= 0)
+                {
+                    string raw = combo.GetItemText(combo.Items[args.Index]);
+                    Tuple<string, Color?> fmt = formatter == null ? null : formatter(args.Index, raw);
+                    string text = fmt != null ? fmt.Item1 : raw;
+                    Color color = fmt != null && fmt.Item2.HasValue && (args.State & DrawItemState.Selected) == 0
+                        ? fmt.Item2.Value : args.ForeColor;
+                    var bounds = Rectangle.Inflate(args.Bounds, -2, 0);
+                    TextRenderer.DrawText(args.Graphics, text, combo.Font, bounds,
+                        color, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                        TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                }
+                args.DrawFocusRectangle();
+            };
+            return combo;
+        }
+
+        void SetSettings(Settings config)
+        {
+            refreshing = true;
+            model.SelectedIndex = Math.Max(0, Array.IndexOf(Settings.Models, config.Model));
+            enableNr.Checked = config.Enabled;
+            PopulateLevels(config.Level);
+            refreshing = false;
+        }
+
+        void PopulateLevels(int active)
+        {
+            level.Items.Clear();
+            if (model.SelectedIndex >= 2)
+            {
+                level.Items.Add(new Option { Text = "固定", Value = 0 });
+                level.SelectedIndex = 0;
+                return;
+            }
+            string[] labels = { "Quality", "Balanced", "Performance", "Ultra", "实验版超级性能 (7000系)" };
+            for (int i = 0; i < labels.Length; ++i)
+                if (i != 1 || model.SelectedIndex == 1) level.Items.Add(new Option { Text = labels[i], Value = i });
+            int index = level.Items.Cast<Option>().ToList().FindIndex(option => option.Value == active);
+            level.SelectedIndex = Math.Max(0, index);
+        }
+
+        Settings CurrentSettings()
+        {
+            return new Settings {
+                Enabled = enableNr.Checked,
+                Model = Settings.Models[Math.Max(0, model.SelectedIndex)],
+                Level = level.SelectedItem is Option ? ((Option)level.SelectedItem).Value : 3
+            };
+        }
+
+        InstallOptions CurrentOptions()
+        {
+            Game game = Selected;
+            bool isVulkan = game != null && string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+            bool nr = optNr.Checked;
+            return new InstallOptions {
+                OptiSource = isVulkan && nr ? "redotter" : (optiSource.SelectedIndex == 1 ? "opennr" : "redotter"),
+                OpenRr = !isVulkan && optOpenRr.Checked,
+                CrossGpuNr = nr,
+                WeightSource = weightPath.Text,
+                DlssdSource = dlssdPath.Text
+            };
+        }
+
+        void UpdateState()
+        {
+            Game game = Selected;
+            bool supported = game != null && game.Supported;
+            bool isVulkan = supported && string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+            if (isVulkan && optOpenRr.Checked)
+            {
+                refreshing = true;
+                optOpenRr.Checked = false;
+                refreshing = false;
+            }
+            bool installOpenRr = supported && !isVulkan && optOpenRr.Checked;
+            bool installNr = supported && optNr.Checked;
+            if (isVulkan && installNr && optiSource.SelectedIndex != 0)
+            {
+                refreshing = true;
+                optiSource.SelectedIndex = 0;
+                refreshing = false;
+            }
+
+            scan.Enabled = browse.Enabled = !busy;
+            games.Enabled = !busy;
+            optOpenRr.Enabled = !busy && supported && !isVulkan;
+            optOpenRr.Text = isVulkan ? "安装 OpenRR（Vulkan 不适用）" : "安装 OpenRR";
+            optNr.Enabled = !busy && supported;
+            optiSource.Enabled = !busy && supported && !(isVulkan && installNr);
+            dlssdPath.Enabled = browseDlssd.Enabled = !busy && installOpenRr;
+            weightPath.Enabled = browseDll.Enabled = browseWeights.Enabled = model.Enabled = enableNr.Enabled = !busy && installNr;
+            level.Enabled = model.Enabled && model.SelectedIndex < 2;
+            adopt.Enabled = !busy && supported;
+            remove.Enabled = !busy && supported && managed.Contains(game.Executable, StringComparer.OrdinalIgnoreCase);
+            removeAll.Enabled = !busy && managed.Length > 0;
+
+            bool dlssdReady = true;
+            bool weightsReady = false;
+            bool nextSmallBlocked = false;
+            var notes = new List<string>();
+            if (supported)
+            {
+                if (isVulkan && installNr)
+                    notes.Add("OptiScaler：Vulkan 跨卡 NR 固定使用 2RadeonNR Vulkan 宿主 + RedOtter FFX 库（RE 引擎选 OpenNR，其余选 RedOtter）。");
+                else if (game.IsReframework && optiSource.SelectedIndex != 1)
+                    notes.Add("提示：当前为 RE 引擎游戏，建议将「OptiScaler」选为 OpenNR；其他游戏才选 RedOtter。");
+                else if (!game.IsReframework && optiSource.SelectedIndex == 1)
+                    notes.Add("提示：当前为非 RE 引擎游戏，建议将「OptiScaler」选为 RedOtter（仅 RE 引擎推荐 OpenNR）。");
+                else
+                    notes.Add(optiSource.SelectedIndex == 1
+                        ? "OptiScaler：OpenNR（0.7.1-opennr · RE 引擎推荐；其他游戏建议选 RedOtter）。"
+                        : "OptiScaler：RedOtter（10.0.0-dev · 非 RE 引擎推荐；RE 引擎建议选 OpenNR）。");
+                if (installOpenRr)
+                {
+                    DlssdReport dr = DlssdReport.Inspect(game, dlssdPath.Text);
+                    dlssdReady = dr.Ready;
+                    if (!dr.Ready) notes.Add(dr.Error);
+                    else notes.Add(dr.FromGameDir
+                        ? "OpenRR：游戏目录已具备 nvngx_dlssd.dll (" + dr.Version + ")。"
+                        : "OpenRR：已选择 nvngx_dlssd.dll (" + dr.Version + ")，安装时将写入游戏目录。");
+                }
+                if (!installNr)
+                {
+                    weightsReady = true;
+                    notes.Add(installOpenRr
+                        ? "跨卡 NR：未勾选（无需 NR 权重）。"
+                        : "当前仅安装 OptiScaler（无需 OpenRR DLSSD 与 NR 权重）。");
+                }
+                else if (!CountAllowsNr)
+                {
+                    notes.Add("跨卡 NR：当前显卡条件不适配，请取消勾选「安装 跨卡 NR」。");
+                }
+                else
+                {
+                    try
+                    {
+                        WeightReport wr = CurrentSettings().AnalyzeWeights(game, weightPath.Text, installer.PackageWeightDir, installer.FallbackWeightDir);
+                        nextSmallBlocked = wr.SourceDll != null && string.IsNullOrEmpty(wr.SourceError) && !wr.DllSupportsSmall;
+                        weightsReady = wr.Ready;
+                        if (!string.IsNullOrEmpty(wr.SourceError))
+                            notes.Add(wr.SourceError);
+                        else if (wr.SmallRestrictedBy3108)
+                            notes.Add("检测到 nvngx_dlssnr.dll (" + wr.DllVersion + ")：该版本仅包含并仅允许使用 Silver 模型！请将「默认模型」切换为 Silver（优化 / 标准），或改用 310.9.16 的 nvngx_dlssnr.dll。");
+                        else if (wr.MissingItems.Count > 0)
+                            notes.Add("安装跨卡 NR 必须提供权重！缺少：" + string.Join("、", wr.MissingItems) +
+                                "。\r\n请点击「选 DLL…」选择 nvngx_dlssnr.dll（310.8.0 仅支持 Silver / 310.9.16 支持 Silver 与 Small），或「选目录…」选择已提取的 dlssnr-amd\\；暂不提供请取消勾选「安装 跨卡 NR」。");
+                        else if (wr.GeneratedItems.Count > 0)
+                            notes.Add(wr.SourceDll != null
+                                ? "跨卡 NR 已就绪：检测到 nvngx_dlssnr.dll (" + wr.DllVersion + "，" + (wr.DllSupportsSmall ? "支持 Silver 与 Small" : "仅支持 Silver") + ")，安装时将提取生成所选权重并留存至安装器 dlssnr-amd\\（后续免重复提取）。"
+                                : "跨卡 NR 已就绪：检测到基础权重，安装时将生成校验所选档位权重并留存至安装器 dlssnr-amd\\。");
+                        else
+                            notes.Add(wr.UsedPackageCache
+                                ? "跨卡 NR 已就绪：安装器目录 dlssnr-amd\\ 已留存所需权重（无需重复提取），安装时将直接部署。"
+                                : wr.DirectImports.Count > 0
+                                    ? "跨卡 NR 已就绪：所选目录权重校验通过，安装时将自动导入所需权重。"
+                                    : "跨卡 NR 已就绪：游戏目录已具备所选档位全部权重。");
+                    }
+                    catch (IOException ex) { notes.Add(ex.Message); }
+                }
+            }
+            bool allReady = dlssdReady && weightsReady;
+            weights.ForeColor = !supported || (!installOpenRr && !installNr)
+                ? SystemColors.ControlText
+                : (allReady ? Color.DarkGreen : Color.Firebrick);
+            weights.Text = string.Join("\r\n", notes);
+            if (smallBlockedByWeight != nextSmallBlocked)
+            {
+                smallBlockedByWeight = nextSmallBlocked;
+                model.Invalidate();
+            }
+            install.Enabled = !busy && supported && dlssdReady && (!installNr || CountAllowsNr && weightsReady);
+        }
+
+        void SelectGame()
+        {
+            Game game = Selected;
+            location.Text = game == null ? "" : game.Executable;
+            if (game == null) status.Text = "请选择游戏，或手动定位游戏主程序。";
+            else if (!game.Supported) status.Text = "OptiScaler：未验证\r\n跨卡 NR：未验证";
+            else
+            {
+                string mode = "";
+                string modeId = null;
+                string optiId = null;
+                try { mode = installer.InstalledMode(game); modeId = installer.InstalledModeId(game); optiId = installer.InstalledOptiSource(game); SetSettings(Settings.Read(game)); }
+                catch (Exception ex) { mode = ex.Message; SetSettings(new Settings()); }
+                bool isVulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+                refreshing = true;
+                if (modeId == "full") { optOpenRr.Checked = !isVulkan; optNr.Checked = CountAllowsNr; }
+                else if (modeId == "nr") { optOpenRr.Checked = false; optNr.Checked = CountAllowsNr; }
+                else if (modeId == "openrr") { optOpenRr.Checked = !isVulkan; optNr.Checked = false; }
+                else if (modeId == "opti") { optOpenRr.Checked = false; optNr.Checked = false; }
+                else { optOpenRr.Checked = !isVulkan; optNr.Checked = CountAllowsNr; }
+                if (isVulkan && optNr.Checked) optiSource.SelectedIndex = 0;
+                else if (optiId == "opennr") optiSource.SelectedIndex = 1;
+                else if (optiId == "redotter") optiSource.SelectedIndex = 0;
+                else optiSource.SelectedIndex = game.IsReframework ? 1 : 0;
+                refreshing = false;
+                string originNote = game.IsReframework
+                    ? "RE 引擎推荐 OpenNR · 插件走 REFramework"
+                    : isVulkan
+                        ? "Vulkan 跨卡 NR 走 2RadeonNR 宿主 · 仅 OptiScaler 可选 RedOtter/OpenNR"
+                        : "非 RE 引擎推荐 RedOtter";
+                status.Text = "OptiScaler：已验证 · " + game.Api + "（" + originNote + "）\r\n跨卡 NR：" +
+                    (CountAllowsNr ? (hardware != null && hardware.Detected ? "已验证 · " + game.Api : "游戏已验证 · 硬件待确认")
+                                    : "当前显卡条件不适配") +
+                    (hardware == null ? "" : "\r\n" + hardware.Description) +
+                    (mode.Length == 0 ? "" : "\r\n" + mode);
+            }
+            UpdateState();
+        }
+
+        async Task Busy(Func<Task> action)
+        {
+            busy = true;
+            UpdateState();
+            try { await action(); }
+            catch (Exception ex) { Log(ex.Message); MessageBox.Show(this, ex.Message, "操作未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            finally { busy = false; UpdateState(); }
+        }
+
+        Task Scan()
+        {
+            string selection = Selected == null ? "" : Selected.Executable;
+            return Busy(async () =>
+            {
+                var result = await Task.Run(() =>
+                {
+                    var records = installer.Managed().ToArray();
+                    return Tuple.Create(records, Library.Scan(records), Hardware.Read());
+                });
+                managed = result.Item1;
+                hardware = result.Item3;
+                FillGames(result.Item2.Concat(custom), selection);
+                Log("已识别 " + games.Items.Cast<Game>().Count(g => g.Supported) + " 个游戏安装。");
+            });
+        }
+
+        void FillGames(IEnumerable<Game> list, string current)
+        {
+            Game[] unique = list.GroupBy(g => g.Executable, StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToArray();
+            games.BeginUpdate();
+            try
+            {
+                games.Items.Clear();
+                games.Items.AddRange(unique);
+                int index = Array.FindIndex(unique, g => Paths.Same(g.Executable, current));
+                if (unique.Length > 0) games.SelectedIndex = Math.Max(0, index);
+            }
+            finally { games.EndUpdate(); }
+            SelectGame();
+        }
+
+        void Browse()
+        {
+            using (var picker = new OpenFileDialog { Title = "选择游戏主程序", Filter = "游戏程序 (*.exe)|*.exe", CheckFileExists = true })
+            {
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    Game game = Game.FromExe(picker.FileName);
+                    custom.Add(game);
+                    FillGames(games.Items.Cast<Game>().Concat(new[] { game }), game.Executable);
+                }
+                catch (Exception ex) { Log(ex.Message); }
+            }
+        }
+
+        void BrowseDlssd()
+        {
+            using (var picker = new OpenFileDialog
+            {
+                Title = "选择 OpenRR 运行库 nvngx_dlssd.dll（需要 310.9.1 或更高版本）",
+                Filter = "nvngx_dlssd.dll|nvngx_dlssd.dll|DLL 文件 (*.dll)|*.dll",
+                CheckFileExists = true
+            })
+            {
+                if (File.Exists(dlssdPath.Text)) picker.InitialDirectory = Path.GetDirectoryName(dlssdPath.Text);
+                else if (Directory.Exists(dlssdPath.Text)) picker.InitialDirectory = dlssdPath.Text;
+                if (picker.ShowDialog(this) == DialogResult.OK)
+                    dlssdPath.Text = picker.FileName;
+            }
+        }
+
+        void BrowseWeightDll()
+        {
+            using (var picker = new OpenFileDialog
+            {
+                Title = "选择 NVIDIA 权重文件 nvngx_dlssnr.dll（310.8.0 仅支持 Silver，310.9.16 支持 Silver 与 Small）",
+                Filter = "nvngx_dlssnr.dll|nvngx_dlssnr.dll|DLL 文件 (*.dll)|*.dll",
+                CheckFileExists = true
+            })
+            {
+                if (File.Exists(weightPath.Text)) picker.InitialDirectory = Path.GetDirectoryName(weightPath.Text);
+                else if (Directory.Exists(weightPath.Text)) picker.InitialDirectory = weightPath.Text;
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                weightPath.Text = picker.FileName;
+                if (Selected != null && Selected.Supported)
+                {
+                    WeightReport wr = CurrentSettings().AnalyzeWeights(Selected, picker.FileName, installer.PackageWeightDir, installer.FallbackWeightDir);
+                    if (wr.SmallRestrictedBy3108 && Settings.IsSmallModel(CurrentSettings().Model))
+                    {
+                        refreshing = true;
+                        model.SelectedIndex = 1;
+                        PopulateLevels(3);
+                        refreshing = false;
+                        Log("检测到 nvngx_dlssnr.dll (" + wr.DllVersion + ")，该权重仅支持 Silver 模型，已自动切换默认模型为 Silver（优化）。");
+                        UpdateState();
+                    }
+                }
+            }
+        }
+
+        void BrowseWeights()
+        {
+            using (var picker = new FolderBrowserDialog
+            {
+                Description = "请选择包含跨卡 NR 权重 (.bin) 或 nvngx_dlssnr.dll 的文件夹",
+                ShowNewFolderButton = false
+            })
+            {
+                if (Directory.Exists(weightPath.Text)) picker.SelectedPath = weightPath.Text;
+                else if (File.Exists(weightPath.Text)) picker.SelectedPath = Path.GetDirectoryName(weightPath.Text);
+                if (picker.ShowDialog(this) == DialogResult.OK)
+                    weightPath.Text = picker.SelectedPath;
+            }
+        }
+
+        void OpenHelp()
+        {
+            try { Process.Start(new ProcessStartInfo(Path.Combine(root, "使用帮助.txt")) { UseShellExecute = true }); }
+            catch (Exception ex) { Log(ex.Message); }
+        }
+
+        Task Install()
+        {
+            Game game = Selected;
+            if (game == null) return Task.CompletedTask;
+            Settings config = CurrentSettings();
+            InstallOptions options = CurrentOptions();
+            return Busy(async () =>
+            {
+                Preview plan = await Task.Run(() => installer.Plan(game, options, config));
+                string optiLabel = options.IsOpenNr ? "OpenNR" : (game.Api == "Vulkan" && options.CrossGpuNr ? "2RadeonNR Vulkan + RedOtter" : "RedOtter");
+                string modeText = "OptiScaler (" + optiLabel + ")" + (options.OpenRr ? " + OpenRR" : "") + (options.CrossGpuNr ? " + 跨卡 NR" : "");
+                string lines = modeText + "\r\n" + plan.Summary + "\r\n" + game.Root + "\r\n";
+                if (options.CrossGpuNr)
+                {
+                    lines += "\r\nNR " + (config.Enabled ? "开启" : "关闭") + " · " +
+                        ModelLabels[Array.IndexOf(Settings.Models, config.Model)] + " · " + ((Option)level.SelectedItem).Text + "\r\n";
+                }
+                if (weights.Text.Length > 0) lines += weights.Text + "\r\n";
+                if (plan.Conflicts.Count > 0)
+                    lines += "\r\n下列文件归属未确认，处理后可重试：\r\n" + string.Join("\r\n", plan.Conflicts.Distinct()) + "\r\n";
+                int reused = plan.Changes.Count(c => !c.Remove && Paths.Same(c.Existing, c.Hash));
+                if (reused > 0) lines += "\r\n沿用 " + reused + " 项。\r\n";
+                var previewLines = plan.Changes.Where(c => c.Remove || !Paths.Same(c.Existing, c.Hash))
+                    .OrderByDescending(c => c.Remove).Select(c =>
+                    (c.Remove ? "移除  " : c.ExternalSource != null ? "导入权重  " : c.Existing == null ? "新增  " : "替换  ") + c.Target)
+                    .Concat(plan.GeneratedWeights.Select(w => "生成权重  dlssnr-amd\\" + w));
+                lines += "\r\n" + string.Join("\r\n", previewLines);
+                if (!Confirm("安装预览", lines, plan.Conflicts.Count == 0 ? "安装" : null)) return;
+                await Task.Run(() => installer.Install(game, options, plan, Log));
+                RefreshManaged();
+            });
+        }
+
+        Task Adopt()
+        {
+            Game game = Selected;
+            if (game == null) return Task.CompletedTask;
+            return Busy(async () =>
+            {
+                Preview plan = await Task.Run(() => installer.AdoptPreview(game));
+                if (plan.Legacy.Count == 0) { Log("没有发现可接管的旧文件。"); return; }
+                if (!Confirm("接管旧安装", game.Root + "\r\n\r\n" + string.Join("\r\n", plan.Legacy.Keys), "接管")) return;
+                await Task.Run(() => installer.Adopt(game, plan));
+                Log("已接管 " + plan.Legacy.Count + " 项。");
+                RefreshManaged();
+            });
+        }
+
+        Task Uninstall(bool all)
+        {
+            string[] executables = all ? managed : new[] { Selected.Executable };
+            return Busy(async () =>
+            {
+                string locations = string.Join("\r\n", executables);
+                if (!Confirm("直接卸载", "将移除已管理的组件文件，并保留模型权重。卸载不会创建备份。\r\n\r\n" + locations, "卸载")) return;
+                await Task.Run(() =>
+                {
+                    foreach (string exe in executables)
+                    {
+                        try { Log(Path.GetDirectoryName(exe)); installer.Uninstall(Game.FromRecordedExe(exe), Log); }
+                        catch (Exception ex) { Log(ex.Message); }
+                    }
+                });
+                RefreshManaged();
+            });
+        }
+
+        void RefreshManaged()
+        {
+            managed = installer.Managed().ToArray();
+            SelectGame();
+        }
+
+        bool Confirm(string title, string text, string action)
+        {
+            using (var dialog = new Form
+            {
+                Text = title, Font = Font, StartPosition = FormStartPosition.CenterParent,
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false,
+                ClientSize = new Size(Math.Min(680, ClientSize.Width - 40), Math.Min(482, ClientSize.Height - 40)),
+                MinimumSize = new Size(420, 290), AutoScaleMode = AutoScaleMode.Dpi
+            })
+            {
+                var panel = Table(1);
+                panel.Dock = DockStyle.Fill;
+                panel.Padding = new Padding(10);
+                panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                var details = new TextBox {
+                    Text = text, ReadOnly = true, Multiline = true, WordWrap = true, ScrollBars = ScrollBars.Vertical,
+                    Dock = DockStyle.Fill, AccessibleName = title
+                };
+                panel.Controls.Add(details, 0, 0);
+                var close = ButtonText(action != null ? "取消" : "关闭");
+                close.DialogResult = DialogResult.Cancel;
+                var buttons = Flow(close);
+                if (action != null)
+                {
+                    var commit = ButtonText(action);
+                    commit.DialogResult = DialogResult.OK;
+                    buttons.Controls.Add(commit);
+                    dialog.AcceptButton = commit;
+                }
+                dialog.CancelButton = close;
+                panel.Controls.Add(buttons, 0, 1);
+                dialog.Controls.Add(panel);
+                dialog.ActiveControl = close;
+                return dialog.ShowDialog(this) == DialogResult.OK;
+            }
+        }
+
+        void Log(string text)
+        {
+            if (InvokeRequired) { Invoke(new Action<string>(Log), text); return; }
+            string entry = DateTime.Now.ToString("HH:mm:ss") + "  " + text;
+            output.AppendText(entry + Environment.NewLine);
+            try { Directory.CreateDirectory(data); File.AppendAllText(Path.Combine(data, "installer.log"), entry + Environment.NewLine); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+        }
+
+        internal void SetVerificationGame(Game game)
+        {
+            hardware = new Hardware { Adapters = 2, Radeon = 2, Detected = true };
+            FillGames(new[] { game }, game.Executable);
+        }
+    }
+}

@@ -1,0 +1,372 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Windows.Forms;
+
+namespace RadeonInstaller
+{
+    // Runs against new scratch folders and never starts or changes an installed game.
+    static class Verification
+    {
+        public static int Run(string packageRoot, string output)
+        {
+            if (Directory.Exists(output)) return 2;
+            Directory.CreateDirectory(output);
+            var log = new List<string>();
+            try
+            {
+                string state = Path.Combine(output, "records");
+                var installer = new Installer(packageRoot, state, true);
+                var package = Package.Read(packageRoot);
+                string exeRoot = Path.Combine(output, "中文目录");
+                Game dx = FakeGame(Path.Combine(exeRoot, "2077", "bin", "x64"), "Cyberpunk2077.exe");
+                Game vk = FakeGame(Path.Combine(exeRoot, "终末地"), "Endfield.exe");
+                Game re9 = FakeGame(Path.Combine(exeRoot, "RE9"), "re9.exe");
+                Action<string> report = message => log.Add(message);
+                string fixDir = Path.Combine(output, "fixtures");
+                string dlssdGood = Path.Combine(fixDir, "nvngx_dlssd.dll");
+                string dlssdOld = Path.Combine(fixDir, "nvngx_dlssd_old.dll");
+                string dlssnr3108 = Path.Combine(fixDir, "310.8.0", "nvngx_dlssnr.dll");
+                string dlssnr3109 = Path.Combine(fixDir, "310.9.16", "nvngx_dlssnr.dll");
+                MakeVersionDll(dlssdGood, "310.9.1.0");
+                MakeVersionDll(dlssdOld, "310.3.0.0");
+                MakeVersionDll(dlssnr3108, "310.8.0.0");
+                MakeVersionDll(dlssnr3109, "310.9.16.0");
+
+                var optOptiOnly = new InstallOptions { OpenRr = false, CrossGpuNr = false };
+                var optOpenRrOnly = new InstallOptions { OpenRr = true, CrossGpuNr = false, DlssdSource = dlssdGood };
+                string weightSeed = Path.Combine(output, "seed-weights", "dlssnr-amd");
+                Directory.CreateDirectory(weightSeed);
+                foreach (string wName in new Settings().RequiredWeights())
+                {
+                    string wp = Path.Combine(weightSeed, wName);
+                    Directory.CreateDirectory(Path.GetDirectoryName(wp));
+                    File.WriteAllText(wp, "seed weight " + wName);
+                }
+                string silverSeed = Path.Combine(weightSeed, Settings.Silver + ".bin");
+                File.WriteAllText(silverSeed, "seed silver");
+                File.WriteAllText(Path.Combine(weightSeed, Settings.Silver + "_INT4.bin"), "seed silver int4");
+
+                Assert(!Game.FromExe(FakeGame(exeRoot, "Unknown.exe").Executable).Supported, "未知游戏识别");
+                Assert(dx.Supported && vk.Supported && re9.Supported && re9.IsReframework && dx.Api == "DX12" && vk.Api == "Vulkan", "图形 API 与 REFramework 识别");
+                foreach (Game game in new[] { dx, vk })
+                {
+                    bool vulkan = game.Api == "Vulkan";
+                    var optFull = new InstallOptions { OpenRr = !vulkan, CrossGpuNr = true, WeightSource = Path.GetDirectoryName(weightSeed), DlssdSource = dlssdGood };
+                    string proxy = Path.Combine(game.Root, game.Proxy);
+                    File.WriteAllText(proxy, "unrelated file");
+                    var conflict = installer.Plan(game, optOptiOnly, new Settings());
+                    Assert(conflict.Conflicts.Contains(game.Proxy), "陌生同名代理");
+                    File.Delete(proxy);
+
+                    bool blockedMissingWeights = false;
+                    try { installer.Plan(game, new InstallOptions { OpenRr = !vulkan, CrossGpuNr = true, DlssdSource = dlssdGood }, new Settings()); }
+                    catch (IOException) { blockedMissingWeights = true; }
+                    Assert(blockedMissingWeights, game.Api + " 缺少权重禁止安装跨卡 NR");
+
+                    if (!vulkan)
+                    {
+                        bool blockedMissingDlssd = false;
+                        try { installer.Plan(game, new InstallOptions { OpenRr = true, CrossGpuNr = false }, new Settings()); }
+                        catch (IOException) { blockedMissingDlssd = true; }
+                        Assert(blockedMissingDlssd, "DX12 缺少 nvngx_dlssd.dll 禁止安装 OpenRR");
+                        bool blockedOldDlssd = false;
+                        try { installer.Plan(game, new InstallOptions { OpenRr = true, CrossGpuNr = false, DlssdSource = dlssdOld }, new Settings()); }
+                        catch (IOException) { blockedOldDlssd = true; }
+                        Assert(blockedOldDlssd, "DX12 旧版 nvngx_dlssd.dll 禁止安装 OpenRR");
+                    }
+
+                    if (vulkan)
+                    {
+                        bool blockedVkRr = false;
+                        try { installer.Plan(game, new InstallOptions { OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed }, new Settings()); }
+                        catch (IOException) { blockedVkRr = true; }
+                        Assert(blockedVkRr, "Vulkan 不支持 OpenRR");
+                    }
+
+                    installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
+                    Assert(File.Exists(proxy) && !File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
+                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "干净目录仅装 OptiScaler");
+                    Assert(installer.Uninstall(game, report) == 0, "卸载新装的仅 OptiScaler");
+
+                    if (!vulkan)
+                    {
+                        installer.Install(game, optOpenRrOnly, installer.Plan(game, optOpenRrOnly, new Settings()), report);
+                        Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")) &&
+                               !File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
+                               !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "DX12 仅装 OptiScaler + OpenRR");
+                        var optNrOnly = new InstallOptions { OpenRr = false, CrossGpuNr = true, WeightSource = weightSeed };
+                        installer.Install(game, optNrOnly, installer.Plan(game, optNrOnly, new Settings()), report);
+                        Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "2radeonnr.asi")) &&
+                               File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
+                               !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "DX12 仅装 OptiScaler + 跨卡 NR");
+                    }
+
+                    var full = installer.Plan(game, optFull, new Settings());
+                    Assert(full.Conflicts.Count == 0, "全新安装预览");
+                    installer.Install(game, optFull, full, report);
+                    Settings defaults = Settings.Read(game);
+                    Assert(!defaults.Enabled && defaults.Model == Settings.Small && defaults.Level == 3, "首版默认值");
+                    Assert(File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")), "无头内核");
+                    Assert(File.Exists(Path.Combine(game.Root, "dlssnr-amd", "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin")), "自动导入权重");
+                    string plugin = vulkan ? "2radeonnr_vk.asi" : "2radeonnr.asi";
+                    Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", plugin)), "匹配 ASI");
+                    Assert(!File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "dlssnr-amd.asi")), "单一 NR 加载路径");
+                    foreach (Change change in full.Changes)
+                        Assert(Paths.Same(Paths.Hash(Path.Combine(game.Root, change.Target)), change.Hash), "已部署哈希 " + change.Target);
+                    var config = new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni)));
+                    Assert(config.Get("Plugins", "LoadAsiPlugins") == "true", "加载 ASI");
+                    if (vulkan)
+                        Assert(config.Get("Upscalers", "VulkanUpscaler") == "2RadeonNR Vulkan", "Vulkan 超分配置");
+                    else
+                    {
+                        Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "DX12 RedOtter OpenRR 插件");
+                        Assert(File.Exists(Path.Combine(game.Root, "openrr-amd", "nvngx_dlssd.dll")), "DX12 RedOtter OpenRR 运行库");
+                        Assert(File.Exists(Path.Combine(game.Root, "openrr-amd.ini")), "DX12 RedOtter OpenRR 配置");
+                        Assert(config.Get("Spoofing", "Dxgi") == "auto", "DX12 OpenRR Dxgi 配置");
+                    }
+
+                    string weight = Path.Combine(game.Root, "dlssnr-amd", "CC_SMALL_FP8_OPTIMIZED.bin");
+                    File.WriteAllText(weight, "dummy user weight");
+                    string other = Path.Combine(game.Root, "other-mod.txt");
+                    File.WriteAllText(other, "dummy independent mod");
+                    File.AppendAllText(Path.Combine(game.Root, Installer.OptiIni), "\r\n[Custom]\r\nPreserveMe = yes\r\n");
+                    installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
+                    Assert(!File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
+                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "切回仅 OptiScaler");
+                    Assert(new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni))).Get("Custom", "PreserveMe") == "yes", "切换后保留其他配置");
+                    Assert(File.Exists(proxy) && File.Exists(weight) && File.Exists(other), "切换后保留权重及无关文件");
+                    log.Add(game.Api + " 独立路线切换、权重硬校验、文件哈希与默认值通过。");
+                }
+
+                Assert(installer.Managed().Count == 2, "批量卸载前管理记录");
+                string locked = Path.Combine(dx.Root, dx.Proxy);
+                using (var hold = File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.None))
+                    Assert(installer.Uninstall(dx, report) == 1, "占用的文件仍保留在管理记录");
+                Assert(installer.Managed().Count == 2 && File.Exists(locked), "占用失败保留");
+                foreach (string executable in installer.Managed())
+                {
+                    Game game = Game.FromExe(executable);
+                    Assert(installer.Uninstall(game, report) == 0, "批量卸载");
+                    Assert(File.Exists(Path.Combine(game.Root, "dlssnr-amd", "CC_SMALL_FP8_OPTIMIZED.bin")), "卸载保留共享权重");
+                    Assert(File.Exists(Path.Combine(game.Root, "other-mod.txt")), "卸载保留无关文件");
+                    Assert(!Directory.EnumerateFiles(game.Root, "*", SearchOption.AllDirectories)
+                        .Any(file => file.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) ||
+                                     file.EndsWith(".2radeonnr-new", StringComparison.OrdinalIgnoreCase)), "卸载无备份");
+                }
+                Assert(installer.Managed().Count == 0, "清除已卸载项");
+
+                Payload stock = package.Files.Single(file => file.Group == "host");
+                File.Copy(Path.Combine(packageRoot, stock.Source), Path.Combine(dx.Root, "version.dll"));
+                File.Copy(Path.Combine(packageRoot, package.Files.Single(file => file.Group == "optiini").Source),
+                          Path.Combine(dx.Root, Installer.OptiIni));
+                File.Copy(Path.Combine(packageRoot, package.Files.Single(file => file.Target == "dlssnr_core.dll").Source),
+                          Path.Combine(dx.Root, "dlssnr_core.dll"));
+                var old = installer.AdoptPreview(dx);
+                Assert(old.Legacy.ContainsKey("version.dll") && old.Legacy.ContainsKey("dlssnr_core.dll") &&
+                       old.Legacy.ContainsKey(Installer.OptiIni), "识别旧组件");
+                installer.Adopt(dx, old);
+                Assert(installer.Managed().Count == 1, "接管写入管理记录");
+                Assert(installer.Uninstall(dx, report) == 0 && !File.Exists(Path.Combine(dx.Root, "version.dll")), "直接卸载旧组件");
+
+                var custom = new Settings { Enabled = true, Model = Settings.Silver, Level = 2 };
+                var startPlan = installer.Plan(vk, new InstallOptions { CrossGpuNr = true, WeightSource = weightSeed }, custom);
+                Assert(System.Text.Encoding.UTF8.GetString(startPlan.Changes.Single(c => c.Target == Settings.StartName).Content).StartsWith("1"), "Vulkan 开启时写入开关");
+                var customIni = new Ini(System.Text.Encoding.UTF8.GetString(startPlan.Changes.Single(c => c.Target == Settings.IniName).Content));
+                Assert(customIni.Get("Network", "Model") == Settings.Silver && customIni.Get(Settings.Silver, "Layers") == "2", "读取非默认模型档位");
+
+                bool blockedVkOpenNr = false;
+                try { installer.Plan(vk, new InstallOptions { OptiSource = "opennr", OpenRr = false, CrossGpuNr = true, WeightSource = weightSeed }, new Settings()); }
+                catch (IOException) { blockedVkOpenNr = true; }
+                Assert(blockedVkOpenNr, "Vulkan 跨卡 NR 拦截 OpenNR 宿主选择");
+
+                File.Copy(dlssdOld, Path.Combine(re9.Root, "nvngx_dlssd.dll"), true);
+                byte[] vanillaRe9Dlssd = File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll"));
+                bool blockedRe9OldDlssd = false;
+                try { installer.Plan(re9, new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = false }, new Settings()); }
+                catch (IOException) { blockedRe9OldDlssd = true; }
+                Assert(blockedRe9OldDlssd, "RE9 原版 310.3.0 不满足 OpenRR 需用户提供 310.9.1+ DLSSD");
+                var re9OpenNrRr = new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = false, DlssdSource = dlssdGood };
+                installer.Install(re9, re9OpenNrRr, installer.Plan(re9, re9OpenNrRr, new Settings()), report);
+                Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")) &&
+                       !File.Exists(Path.Combine(re9.Root, "dlssnr_core.dll")) &&
+                       !File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 选 OpenNR 独立安装 OpenRR");
+                var re9Full = new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood };
+                installer.Install(re9, re9Full, installer.Plan(re9, re9Full, new Settings()), report);
+                Assert(File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 部署 REFramework 插件");
+                Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")), "RE9 部署 OpenNR OpenRR 与 REFramework");
+                Assert(!File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "RE9 不双装 OptiScaler ASI");
+                var re9Ini = new Ini(File.ReadAllText(Path.Combine(re9.Root, Installer.OptiIni)));
+                Assert(re9Ini.Get("Upscalers", "Dx12Upscaler") == "opennr-rr" && re9Ini.Get("OpenNR-RR", "Enabled") == "true" && re9Ini.Get("NR", "Enabled") == "false", "RE9 OpenRR 配置");
+                installer.Install(re9, optOptiOnly, installer.Plan(re9, optOptiOnly, new Settings()), report);
+                Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
+                       !File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) &&
+                       !File.Exists(Path.Combine(re9.Root, "OptiScaler", "amd_fidelityfx_denoiser_dx12.dll")), "RE9 切回 RedOtter 仅 OptiScaler 还原原版 nvngx_dlssd.dll 并清理 OpenNR 库");
+                Assert(installer.Uninstall(re9, report) == 0, "卸载 RE9");
+                Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd), "RE9 卸载保持原版 nvngx_dlssd.dll");
+                File.Delete(Path.Combine(re9.Root, "nvngx_dlssd.dll"));
+
+                var dxOpenNr = new InstallOptions { OptiSource = "opennr", OpenRr = false, CrossGpuNr = false };
+                installer.Install(dx, dxOpenNr, installer.Plan(dx, dxOpenNr, new Settings()), report);
+                Assert(File.Exists(Path.Combine(dx.Root, dx.Proxy)) && !File.Exists(Path.Combine(dx.Root, "dinput8.dll")), "普通 DX12 选 OpenNR 不误装 REFramework dinput8.dll");
+                Assert(installer.Uninstall(dx, report) == 0, "卸载普通 DX12 OpenNR 测试");
+                Assert(File.Exists(Path.Combine(packageRoot, "来源目录说明.md")), "离线包附带来源目录说明");
+                Assert(package.Files.Any(f => f.Group == "modeltools" && f.Target == "dlssnr_extract_model.exe") &&
+                       package.Files.Any(f => f.Group == "modeltools" && f.Target == "dlssnr-int4-weights.exe") &&
+                       package.Files.Any(f => f.Group == "modeltools" && f.Target == @"CC_SILVER_AARDWOLD_OPTIMIZED\CC_SILVER_AARDWOLD_OPTIMIZED.delta") &&
+                       package.Files.Any(f => f.Group == "modeltools" && f.Target == @"CC_SMALL_FP8_OPTIMIZED\CC_SMALL_FP8_OPTIMIZED.delta"),
+                       "离线包附带 RedOtter 模型转换工具与差分表");
+
+                Game cleanDx = FakeGame(Path.Combine(exeRoot, "Clean2077", "bin", "x64"), "Cyberpunk2077.exe");
+                WeightReport wr3108Small = new Settings { Model = Settings.Small, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3108);
+                WeightReport wr3108Silver = new Settings { Model = Settings.Silver, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3108);
+                WeightReport wr3109Small = new Settings { Model = Settings.Small, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3109);
+                Assert(wr3108Small.SmallRestrictedBy3108 && !wr3108Small.Ready, "310.8.0 权重禁止 Small 模型");
+                Assert(!wr3108Silver.SmallRestrictedBy3108 && wr3108Silver.Ready, "310.8.0 权重允许 Silver 模型");
+                Assert(wr3109Small.DllSupportsSmall && wr3109Small.Ready, "310.9.16 权重允许 Small 模型");
+
+                string silverOnlySeed = Path.Combine(output, "silver-only-seed");
+                Directory.CreateDirectory(silverOnlySeed);
+                File.WriteAllText(Path.Combine(silverOnlySeed, "CC_SILVER_AARDWOLD.bin"), "silver base");
+                Assert(new Settings { Model = "CC_SILVER_AARDWOLD", Level = 0 }.AnalyzeWeights(cleanDx, silverOnlySeed).Ready, "仅含 Silver 基础权重时可装 Silver");
+                Assert(!new Settings { Model = Settings.Small, Level = 3 }.AnalyzeWeights(cleanDx, silverOnlySeed).Ready, "仅含 Silver 时拦截 Small");
+                WeightReport pkgCacheHit = new Settings { Model = "CC_SILVER_AARDWOLD", Level = 0 }.AnalyzeWeights(cleanDx, null, silverOnlySeed);
+                Assert(pkgCacheHit.Ready && pkgCacheHit.UsedPackageCache && pkgCacheHit.DirectImports.ContainsKey("CC_SILVER_AARDWOLD.bin"), "安装器目录留存权重免重复提取");
+
+                byte[] basePayload = { 1, 2, 3, 4 };
+                byte[] deltaXor = { 0x10, 0x20, 0x30, 0x40 };
+                byte[] layerName = System.Text.Encoding.UTF8.GetBytes("w0");
+                string synBase = Path.Combine(output, "syn-base.bin");
+                string synDelta = Path.Combine(output, "syn-delta.delta");
+                string synOut = Path.Combine(output, "syn-out.bin");
+                using (var bw = new BinaryWriter(File.Create(synBase)))
+                {
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("NRMODEL1"));
+                    bw.Write((uint)1); bw.Write((uint)0);
+                    bw.Write((uint)layerName.Length); bw.Write(layerName);
+                    bw.Write((ulong)(16 + 4 + layerName.Length + 16)); bw.Write((ulong)basePayload.Length);
+                    bw.Write(basePayload);
+                }
+                using (var bw = new BinaryWriter(File.Create(synDelta)))
+                {
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("NRXDIFF1"));
+                    bw.Write((uint)1);
+                    bw.Write((uint)layerName.Length); bw.Write(layerName);
+                    bw.Write((ulong)deltaXor.Length); bw.Write(deltaXor);
+                }
+                Installer.ApplyDeltaPatch(synBase, synDelta, synOut);
+                byte[] patched = File.ReadAllBytes(synOut);
+                Assert(patched.Skip(patched.Length - 4).SequenceEqual(new byte[] { 0x11, 0x22, 0x33, 0x44 }), "NRXDIFF1 差分合成校验");
+
+                var expSettings = new Settings { Model = Settings.Silver, Level = 4 };
+                string expMissing = expSettings.MissingWeights(dx);
+                Assert(expMissing.Contains("width128.bin") && expMissing.Contains("block62.layer0.layer.attn_pos_bias.bin"), "实验版缺 RDNA3 增量权重提示");
+
+                installer.Install(vk, optOptiOnly, installer.Plan(vk, optOptiOnly, new Settings()), report);
+                var legacyIni = new Ini(File.ReadAllText(Path.Combine(vk.Root, Installer.OptiIni)));
+                legacyIni.Set("Upscalers", "VulkanUpscaler", "CoGPU Vulkan");
+                File.WriteAllText(Path.Combine(vk.Root, Installer.OptiIni), legacyIni.ToString());
+                installer.Install(vk, optOptiOnly, installer.Plan(vk, optOptiOnly, new Settings()), report);
+                Assert(new Ini(File.ReadAllText(Path.Combine(vk.Root, Installer.OptiIni))).Get("Upscalers", "VulkanUpscaler") == "auto", "切回仅 OptiScaler 清理旧 CoGPU Vulkan 配置");
+                Assert(installer.Uninstall(vk, report) == 0, "清理旧配置测试目录");
+
+                string[] oldAsiHashes;
+                Assert(package.Legacy.TryGetValue(@"OptiScaler\plugins\cogpu_nr.asi", out oldAsiHashes) && oldAsiHashes.Length > 0, "包内含旧版 cogpu_nr.asi 指纹");
+                string legacyAsiPath = Path.Combine(dx.Root, "OptiScaler", "plugins", "cogpu_nr.asi");
+                Directory.CreateDirectory(Path.GetDirectoryName(legacyAsiPath));
+                File.WriteAllText(legacyAsiPath, "unknown cogpu asi");
+                var conflictAsi = installer.Plan(dx, new InstallOptions { OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood }, new Settings());
+                Assert(conflictAsi.Conflicts.Contains(@"OptiScaler\plugins\cogpu_nr.asi"), "未收录旧 cogpu_nr.asi 拦截冲突防双插件");
+                File.Delete(legacyAsiPath);
+
+                CaptureLayout(installer, packageRoot, output, dx, 960, 660, 1F, "layout-normal");
+                CaptureLayout(installer, packageRoot, output, vk, 738, 488, 1F, "layout-compact");
+                CaptureLayout(installer, packageRoot, output, vk, 1120, 810, 1.5F, "layout-150");
+                log.Add("三种窗口布局完成边界与重叠检查。150% 为控件缩放模拟。");
+                log.Add("PASS");
+                File.WriteAllLines(Path.Combine(output, "result.txt"), log);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                log.Add(ex.ToString());
+                File.WriteAllLines(Path.Combine(output, "result.txt"), log);
+                return 1;
+            }
+        }
+
+        static void MakeVersionDll(string path, string version)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            using (var provider = new Microsoft.CSharp.CSharpCodeProvider())
+            {
+                var cp = new System.CodeDom.Compiler.CompilerParameters { OutputAssembly = path, GenerateExecutable = false };
+                var res = provider.CompileAssemblyFromSource(cp, "[assembly: System.Reflection.AssemblyFileVersion(\"" + version + "\")]");
+                if (res.Errors.HasErrors) throw new InvalidOperationException(res.Errors[0].ErrorText);
+            }
+        }
+
+        static Game FakeGame(string folder, string exe)
+        {
+            Directory.CreateDirectory(folder);
+            string path = Path.Combine(folder, exe);
+            File.WriteAllText(path, "scratch fixture");
+            return Game.FromExe(path);
+        }
+
+        static void CaptureLayout(Installer installer, string root, string output, Game game, int width, int height,
+            float scale, string name)
+        {
+            using (var form = new SetupWindow(installer, root, output, true))
+            {
+                form.SetVerificationGame(game);
+                if (scale != 1) form.Scale(new SizeF(scale, scale));
+                form.ClientSize = new Size(width, height);
+                CreateControls(form);
+                form.PerformLayout();
+                using (var bitmap = new Bitmap(form.Width, form.Height))
+                {
+                    form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+                    bitmap.Save(Path.Combine(output, name + ".png"));
+                }
+                VerifySiblingBounds(form, name);
+            }
+        }
+
+        static void CreateControls(Control parent)
+        {
+            var handle = parent.Handle;
+            foreach (Control child in parent.Controls) CreateControls(child);
+        }
+
+        static void VerifySiblingBounds(Control parent, string layout)
+        {
+            var controls = parent.Controls.Cast<Control>().Where(c => c.Width > 0 && c.Height > 0).ToArray();
+            for (int i = 0; i < controls.Length; i++)
+            {
+                Control control = controls[i];
+                if (!(parent is Panel) || !((Panel)parent).AutoScroll)
+                {
+                    Assert(control.Left >= 0 && control.Right <= parent.ClientSize.Width + 2,
+                           layout + " 横向边界 " + control.GetType().Name + " " + control.Text);
+                    Assert(control.Top >= 0 && control.Bottom <= parent.ClientSize.Height + 2,
+                           layout + " 纵向边界 " + control.GetType().Name + " " + control.Text);
+                }
+                for (int j = i + 1; j < controls.Length; j++)
+                {
+                    Rectangle overlap = Rectangle.Intersect(control.Bounds, controls[j].Bounds);
+                    Assert(overlap.Width <= 1 || overlap.Height <= 1,
+                           layout + " 重叠 " + control.Text + " / " + controls[j].Text);
+                }
+                VerifySiblingBounds(control, layout);
+            }
+        }
+
+        static void Assert(bool condition, string name)
+        {
+            if (!condition) throw new InvalidOperationException("未通过：" + name);
+        }
+    }
+}

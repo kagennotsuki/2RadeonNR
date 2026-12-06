@@ -77,20 +77,20 @@ static bool VkWorkerEnsureNetDims(UINT w, UINT h, ID3D12Resource* sample = nullp
     return true;
 }
 
-extern "C" void CoGpuVulkanDrawPluginTab(const void* optiApi, void*, const char* statusText,
+extern "C" void TwoRadeonNrVulkanDrawPluginTab(const void* optiApi, void*, const char* statusText,
                                          int* ioNrOn, int* ioRestartRequested) {
-    DrawCoGpuOptiMenu(static_cast<const OptiPluginApi*>(optiApi), statusText,
+    DrawTwoRadeonNrOptiMenu(static_cast<const OptiPluginApi*>(optiApi), statusText,
                      ioNrOn, ioRestartRequested);
 }
 
-extern "C" void CoGpuVulkanGetHotkeys(int* outMenuVk, int* outNrVk, BOOL* outCaptureBusy) {
+extern "C" void TwoRadeonNrVulkanGetHotkeys(int* outMenuVk, int* outNrVk, BOOL* outCaptureBusy) {
     EnsureStartupSavedParamsLoaded();
     if (outMenuVk) *outMenuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
     if (outNrVk) *outNrVk = g_hotkeys.nrVk.load(std::memory_order_relaxed);
     if (outCaptureBusy) *outCaptureBusy = g_hotkeys.IsCaptureBusy() ? TRUE : FALSE;
 }
 
-static void FillRuntimeParamsPod(CoGpuVulkanRuntimeParams* out) {
+static void FillRuntimeParamsPod(TwoRadeonNrVulkanRuntimeParams* out) {
     EnsureStartupSavedParamsLoaded();
     const Params p = CaptureParams();
     out->hdrHistAutoExp = p.hdrHistAutoExp;
@@ -113,7 +113,7 @@ static void FillRuntimeParamsPod(CoGpuVulkanRuntimeParams* out) {
     out->diagLogOn = (InterlockedCompareExchange(&g_diagLogOn, 0, 0) != 0) ? 1 : 0;
 }
 
-static void ApplyRuntimeParamsPod(const CoGpuVulkanRuntimeParams* in) {
+static void ApplyRuntimeParamsPod(const TwoRadeonNrVulkanRuntimeParams* in) {
     Params p = CaptureParams();
     p.nrStyle = std::clamp(in->nrStyle, 0, 2);
     p.nrIntensity = std::clamp(in->nrIntensity, 0.0f, 2.0f);
@@ -304,7 +304,7 @@ static void VkApplyModeLocked(bool nrEnabled, const char* tag) {
 }
 } // namespace
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBStartWithDevices(
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBStartWithDevices(
     ID3D12Device* render, ID3D12Device* worker, ID3D12Resource* sample, HWND window, DXGI_COLOR_SPACE_TYPE colorSpace) {
     if (!render || !worker || !sample || !IsWindow(window)) return E_INVALIDARG;
     std::lock_guard lockB(vkBControl);
@@ -363,7 +363,7 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBStartWithDevices(
         MONITORINFOEXW mi{};
         mi.cbSize = sizeof(mi);
         if (mon && GetMonitorInfoW(mon, &mi)) {
-            whiteNits = CoGpuQueryWindowsSdrWhiteByDevice(mi.szDevice);
+            whiteNits = TwoRadeonNrQueryWindowsSdrWhiteByDevice(mi.szDevice);
         }
         g_scWindowsWhiteNits.store(whiteNits, std::memory_order_relaxed);
     } else {
@@ -372,7 +372,7 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBStartWithDevices(
 
     {
         char stageCfg[64] = {};
-        if (GetEnvironmentVariableA("COGPU_VKB_STAGE", stageCfg, sizeof(stageCfg)) &&
+        if (GetEnvironmentVariableA("TWO_RADEON_NR_VKB_STAGE", stageCfg, sizeof(stageCfg)) &&
             _stricmp(stageCfg, "no_ngx") == 0) {
             Log("VK-B: stage=no_ngx (skipping dlssnr_core load)");
         }
@@ -408,7 +408,7 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBStartWithDevices(
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBSubmit(const CoGpuVulkanBInput* input) {
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBSubmit(const TwoRadeonNrVulkanBInput* input) {
     if (!input || !input->color || !input->ready || !input->retired ||
         !input->readyValue || !input->retiredValue || input->ready == input->retired || input->frame < 1) {
         return E_INVALIDARG;
@@ -426,7 +426,7 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBSubmit(const CoGpuVulkanBIn
         desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 ||
         desc.Format != g_upFmtC) return E_INVALIDARG;
 
-    if (input->size >= sizeof(CoGpuVulkanBInput)) {
+    if (input->size >= sizeof(TwoRadeonNrVulkanBInput)) {
         const bool outHdr = (input->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
                              input->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
         AmdNrSetSwapChainHdrInfo(0, input->colorSpace, outHdr ? 1u : 0u);
@@ -457,9 +457,9 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBSubmit(const CoGpuVulkanBIn
         VkWorkerResumeLocked();
     }
 
-    if (input->flags & COGPU_VK_FLAG_METADATA_VALID)
-        g_depthInverted.store((input->flags & COGPU_VK_FLAG_DEPTH_INVERTED) != 0, std::memory_order_relaxed);
-    if (input->flags & COGPU_VK_FLAG_RESET_HISTORY) {
+    if (input->flags & TWO_RADEON_NR_VK_FLAG_METADATA_VALID)
+        g_depthInverted.store((input->flags & TWO_RADEON_NR_VK_FLAG_DEPTH_INVERTED) != 0, std::memory_order_relaxed);
+    if (input->flags & TWO_RADEON_NR_VK_FLAG_RESET_HISTORY) {
         R28BumpEpoch("vkBGuideReset");
         g_vkModeResetSeq.fetch_add(1, std::memory_order_release);
     }
@@ -598,22 +598,25 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBSubmit(const CoGpuVulkanBIn
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) void CoGpuVulkanBPoll() {
+extern "C" __declspec(dllexport) void TwoRadeonNrVulkanBPoll() {
     std::lock_guard lock(vkBControl);
     if (vkBStarted && !vkBFailed) VkBPollLocked();
 }
 
-extern "C" __declspec(dllexport) void CoGpuVulkanBSetVisible(BOOL visible) {
+extern "C" __declspec(dllexport) void TwoRadeonNrVulkanBSetVisible(BOOL visible) {
     std::lock_guard lock(vkBControl);
     if (!vkBStarted || vkBFailed) return;
     visible = visible && vkSelectedNr;
     const bool previous = g_vkBVisible.exchange(visible != FALSE, std::memory_order_acq_rel);
     if (previous == (visible != FALSE)) return;
     R28BumpEpoch(visible ? "vulkanBResume" : "vulkanBSuspend");
-    if (!visible) BformPresentShow(false);
+    if (!visible) {
+        g_vkBLastFreshPresent.store(0, std::memory_order_release);
+        BformPresentShow(false);
+    }
 }
 
-extern "C" __declspec(dllexport) void CoGpuVulkanBSetPresentAllowed(BOOL allowed) {
+extern "C" __declspec(dllexport) void TwoRadeonNrVulkanBSetPresentAllowed(BOOL allowed) {
     const HWND window = g_gameHwnd;
     const bool visible = !window || (IsWindowVisible(window) && !IsIconic(window));
     const bool focused = allowed != FALSE;
@@ -621,25 +624,35 @@ extern "C" __declspec(dllexport) void CoGpuVulkanBSetPresentAllowed(BOOL allowed
     const bool enabled = visible && (focused || keepOverlay);
     const unsigned windowState = unsigned(focused) | unsigned(visible) << 1 | unsigned(keepOverlay) << 2;
     static std::atomic<unsigned> lastWindowState{~0u};
-    if (lastWindowState.load(std::memory_order_relaxed) != windowState &&
-        lastWindowState.exchange(windowState, std::memory_order_relaxed) != windowState) {
+    const unsigned previousWindow = lastWindowState.exchange(windowState, std::memory_order_relaxed);
+    if (previousWindow != windowState) {
         Log("VK-B: overlay permission=%d focus=%d visible=%d keep_unfocused=%d",
             enabled, focused, visible, keepOverlay);
     }
+    const bool refocused = windowState == 7 && previousWindow == 6;
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG lastFresh = g_vkBLastFreshPresent.load(std::memory_order_acquire);
+    const bool stalled = enabled && lastFresh && now > lastFresh && now - lastFresh >= 750 &&
+        g_vkBLastFreshPresent.compare_exchange_strong(lastFresh, 0, std::memory_order_acq_rel);
     UINT64 gate = g_vkBPresentGate.load(std::memory_order_acquire);
     do {
-        if ((gate & 1u) == static_cast<UINT64>(enabled)) return;
+        if ((gate & 1u) == static_cast<UINT64>(enabled) && !refocused && !stalled) return;
     } while (!g_vkBPresentGate.compare_exchange_weak(
         gate, ((gate + 2) & ~UINT64(1)) | static_cast<UINT64>(enabled),
         std::memory_order_acq_rel, std::memory_order_acquire));
-    if (!enabled) BformPresentShow(false);
+    if (stalled) {
+        Log("VK-B: stale overlay tick=%llu age_ms=%llu compose=%llu accepted=%llu focus=%d",
+            now, now - lastFresh, g_vkBComposeFence.load(std::memory_order_acquire),
+            g_vkBPresented.load(std::memory_order_relaxed), focused);
+    }
+    if (!enabled || refocused || stalled) BformPresentShow(false);
 }
 
-extern "C" __declspec(dllexport) UINT64 CoGpuVulkanBPresented() {
+extern "C" __declspec(dllexport) UINT64 TwoRadeonNrVulkanBPresented() {
     return g_vkBPresented.load(std::memory_order_acquire);
 }
 
-extern "C" __declspec(dllexport) UINT64 CoGpuVulkanBCompletedComposition() {
+extern "C" __declspec(dllexport) UINT64 TwoRadeonNrVulkanBCompletedComposition() {
     const UINT64 latest = g_vkBComposeFence.load(std::memory_order_acquire);
     if (!latest || !g_worker.fe) return 0;
     const UINT64 completed = g_worker.fe->GetCompletedValue();
@@ -667,12 +680,12 @@ static HRESULT VkShutdownAllLocked() {
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanShutdownAll() {
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanShutdownAll() {
     std::lock_guard lockB(vkBControl);
     return VkShutdownAllLocked();
 }
 
-extern "C" HRESULT CoGpuVulkanFinalize() {
+extern "C" HRESULT TwoRadeonNrVulkanFinalize() {
     std::lock_guard lockB(vkBControl);
     if (!vkWorkerInitDone) return S_FALSE;
     const auto parked = VkShutdownAllLocked();
@@ -699,7 +712,7 @@ extern "C" HRESULT CoGpuVulkanFinalize() {
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanSelectMode(BOOL nrEnabled, UINT netW, UINT netH) {
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanSelectMode(BOOL nrEnabled, UINT netW, UINT netH) {
     std::lock_guard lockB(vkBControl);
     if (!vkWorkerInitDone) {
         g_nrOn = (nrEnabled != FALSE);
@@ -738,7 +751,7 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanSelectMode(BOOL nrEnabled, U
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanGetNetDims(UINT refW, UINT refH, UINT* outW, UINT* outH) {
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanGetNetDims(UINT refW, UINT refH, UINT* outW, UINT* outH) {
     if (!outW || !outH) return E_INVALIDARG;
     UINT w = 0, h = 0;
     ComputeNetDims((int)g_nrScaleMode, refW, refH, w, h);
@@ -747,20 +760,20 @@ extern "C" __declspec(dllexport) HRESULT CoGpuVulkanGetNetDims(UINT refW, UINT r
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanBStop() {
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBStop() {
     std::lock_guard lockB(vkBControl);
     if (!vkBStarted) return S_FALSE;
     return VkShutdownAllLocked();
 }
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanGetParams(CoGpuVulkanRuntimeParams* out) {
-    if (!out || out->size < sizeof(CoGpuVulkanRuntimeParams)) return E_INVALIDARG;
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanGetParams(TwoRadeonNrVulkanRuntimeParams* out) {
+    if (!out || out->size < sizeof(TwoRadeonNrVulkanRuntimeParams)) return E_INVALIDARG;
     FillRuntimeParamsPod(out);
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) HRESULT CoGpuVulkanSetParams(const CoGpuVulkanRuntimeParams* in) {
-    if (!in || in->size < sizeof(CoGpuVulkanRuntimeParams)) return E_INVALIDARG;
+extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanSetParams(const TwoRadeonNrVulkanRuntimeParams* in) {
+    if (!in || in->size < sizeof(TwoRadeonNrVulkanRuntimeParams)) return E_INVALIDARG;
     g_nrOn = (in->nrEnabled != 0);
     ApplyRuntimeParamsPod(in);
     return S_OK;
@@ -774,8 +787,8 @@ std::mutex vkExtentMutex;
 std::unordered_map<void*, VkExtentContracts> vkExtentByContext;
 }
 
-extern "C" HRESULT CoGpuVulkanApplyRenderExtent(void* ctx, UINT rw, UINT rh, UINT aw, UINT ah,
-                                                 BOOL settingsChanged, CoGpuVulkanExtent* out) {
+extern "C" HRESULT TwoRadeonNrVulkanApplyRenderExtent(void* ctx, UINT rw, UINT rh, UINT aw, UINT ah,
+                                                 BOOL settingsChanged, TwoRadeonNrVulkanExtent* out) {
     if (!ctx || !rw || !rh || !aw || !ah || !out) return E_INVALIDARG;
     std::lock_guard lock(vkExtentMutex);
     auto& contracts = vkExtentByContext[ctx];
@@ -789,7 +802,7 @@ extern "C" HRESULT CoGpuVulkanApplyRenderExtent(void* ctx, UINT rw, UINT rh, UIN
     return S_OK;
 }
 
-extern "C" void CoGpuVulkanForgetRenderExtent(void* ctx) {
+extern "C" void TwoRadeonNrVulkanForgetRenderExtent(void* ctx) {
     std::lock_guard lock(vkExtentMutex);
     vkExtentByContext.erase(ctx);
 }

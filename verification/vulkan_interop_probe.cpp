@@ -49,7 +49,7 @@ bool CheckDx(HRESULT result, const char* where) {
     return false;
 }
 
-bool CheckInterop(const CoGpuVk::InteropResult& result) {
+bool CheckInterop(const TwoRadeonNrVk::InteropResult& result) {
     if (result) return true;
     std::printf("%s: VkResult=%d HRESULT=0x%08lx\n", result.operation, int(result.vk),
                 static_cast<unsigned long>(result.dx));
@@ -70,7 +70,7 @@ bool InitVulkan(VulkanInstance& vk, bool presentProbe) {
 
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pApplicationName = "CoGPU Vulkan interop probe";
+    app.pApplicationName = "2RadeonNR Vulkan interop probe";
     app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -113,7 +113,7 @@ VkPhysicalDevice FindPhysical(const VulkanInstance& vk, const LUID& luid) {
     return VK_NULL_HANDLE;
 }
 
-bool InitDevice(VulkanInstance& vk, VkPhysicalDevice physical, CoGpuVk::InteropDevice& access,
+bool InitDevice(VulkanInstance& vk, VkPhysicalDevice physical, TwoRadeonNrVk::InteropDevice& access,
                 bool presentProbe) {
     const auto queues =
         vk.Proc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
@@ -212,22 +212,22 @@ ComPtr<ID3D12Resource> CreateSharedTexture(ID3D12Device* render, DXGI_FORMAT for
     return texture;
 }
 
-bool ProbeTexture(ID3D12Device* render, const CoGpuVk::InteropDevice& access, DXGI_FORMAT dxFormat,
+bool ProbeTexture(ID3D12Device* render, const TwoRadeonNrVk::InteropDevice& access, DXGI_FORMAT dxFormat,
                   VkFormat vkFormat, const char* label) {
     const auto texture = CreateSharedTexture(render, dxFormat, 32);
     if (!texture) return false;
-    CoGpuVk::SharedImage image;
+    TwoRadeonNrVk::SharedImage image;
     if (!CheckInterop(image.Open(access, texture.Get(), vkFormat,
                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))) return false;
     std::printf("Shared image imported: %s\n", label);
     return true;
 }
 
-bool ProbeFence(ID3D12Device* render, const CoGpuVk::InteropDevice& access) {
+bool ProbeFence(ID3D12Device* render, const TwoRadeonNrVk::InteropDevice& access) {
     ComPtr<ID3D12Fence> fence;
     if (!CheckDx(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence)),
                  "create same-adapter D3D12 fence")) return false;
-    CoGpuVk::SharedFence bridge;
+    TwoRadeonNrVk::SharedFence bridge;
     if (!CheckInterop(bridge.Open(access, fence.Get()))) return false;
 
     const auto read = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
@@ -419,11 +419,11 @@ bool ProbeCrossAdapter(ID3D12Device* sender, ID3D12Device* receiver, const char*
     return exact;
 }
 template<class Fn>
-Fn DeviceProc(const CoGpuVk::InteropDevice& access, const char* name) {
+Fn DeviceProc(const TwoRadeonNrVk::InteropDevice& access, const char* name) {
     return reinterpret_cast<Fn>(access.deviceProc(access.device, name));
 }
 
-bool WriteVulkanPixels(const CoGpuVk::InteropDevice& access, uint32_t family,
+bool WriteVulkanPixels(const TwoRadeonNrVk::InteropDevice& access, uint32_t family,
                        VkImage image, VkSemaphore ready) {
     const auto createPool = DeviceProc<PFN_vkCreateCommandPool>(access, "vkCreateCommandPool");
     const auto destroyPool = DeviceProc<PFN_vkDestroyCommandPool>(access, "vkDestroyCommandPool");
@@ -502,16 +502,16 @@ bool WriteVulkanPixels(const CoGpuVk::InteropDevice& access, uint32_t family,
     return written;
 }
 
-bool ProbeVulkanPixels(ID3D12Device* render, ID3D12Device* worker, const CoGpuVk::InteropDevice& access,
+bool ProbeVulkanPixels(ID3D12Device* render, ID3D12Device* worker, const TwoRadeonNrVk::InteropDevice& access,
                        uint32_t family, DXGI_FORMAT dxFormat, VkFormat vkFormat, const char* direction,
                        const unsigned char* pixel, size_t pixelSize) {
     const auto texture = CreateSharedTexture(render, dxFormat, static_cast<UINT>(4096 / (64 * pixelSize)));
     if (!texture) return false;
-    CoGpuVk::SharedImage image;
+    TwoRadeonNrVk::SharedImage image;
     if (!CheckInterop(image.Open(access, texture.Get(), vkFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT))) return false;
 
     ComPtr<ID3D12Fence> ready;
-    CoGpuVk::SharedFence fence;
+    TwoRadeonNrVk::SharedFence fence;
     if (!CheckDx(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&ready)), "create Vulkan pixel fence") ||
         !CheckInterop(fence.Open(access, ready.Get())) ||
         !WriteVulkanPixels(access, family, image.Image(), fence.Semaphore())) return false;
@@ -524,19 +524,19 @@ bool ProbeVulkanPixels(ID3D12Device* render, ID3D12Device* worker, const CoGpuVk
 }
 // Exercise the provider's submit contract directly, with a host-signalled gate so
 // checks before GPU completion are deterministic even on an idle machine.
-bool ProbeBatchCache(VkPhysicalDevice physical, const CoGpuVk::InteropDevice& access, uint32_t family,
+bool ProbeBatchCache(VkPhysicalDevice physical, const TwoRadeonNrVk::InteropDevice& access, uint32_t family,
                      ID3D12Device* render, ID3D12Device* worker) {
     const auto src = CreateSharedTexture(render, DXGI_FORMAT_R8G8B8A8_UNORM, 16);
     const auto dst = CreateSharedTexture(render, DXGI_FORMAT_R8G8B8A8_UNORM, 16);
-    CoGpuVk::SharedImage input, output;
+    TwoRadeonNrVk::SharedImage input, output;
     const auto usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!src || !dst || !CheckInterop(input.Open(access, src.Get(), VK_FORMAT_R8G8B8A8_UNORM, usage)) ||
         !CheckInterop(output.Open(access, dst.Get(), VK_FORMAT_R8G8B8A8_UNORM, usage))) return false;
     ComPtr<ID3D12Fence> gate;
-    CoGpuVk::SharedFence gateVk;
+    TwoRadeonNrVk::SharedFence gateVk;
     if (FAILED(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&gate))) ||
         !CheckInterop(gateVk.Open(access, gate.Get()))) return false;
-    CoGpuVk::VulkanComputeBridge bridge;
+    TwoRadeonNrVk::VulkanComputeBridge bridge;
     if (!bridge.Init(physical, access.device, access.deviceProc, render, [](const char* s){std::puts(s);})) return false;
     VkQueue queue{};
     DeviceProc<PFN_vkGetDeviceQueue>(access,"vkGetDeviceQueue")(access.device,family,0,&queue);
@@ -568,7 +568,7 @@ bool ProbeBatchCache(VkPhysicalDevice physical, const CoGpuVk::InteropDevice& ac
             b.dstAccessMask=release ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT;
             barrier(c,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&b);
         };
-        using Batch=CoGpuVk::VulkanComputeBridge::Batch;
+        using Batch=TwoRadeonNrVk::VulkanComputeBridge::Batch;
         auto submit = [&](VkCommandBuffer* buffers, uint32_t count, uint64_t waitValue, Batch& batch) {
             VkSemaphore signal{}, wait=gateVk.Semaphore();
             uint64_t value{};
@@ -758,7 +758,7 @@ struct PresentProbe {
     PFN_vkQueueWaitIdle queueIdle{};
 };
 
-bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const CoGpuVk::InteropDevice& access,
+bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const TwoRadeonNrVk::InteropDevice& access,
                       ID3D12Device* render, ID3D12Device* worker) {
     PresentProbe probe(vk);
     const auto createSurface = vk.Proc<PFN_vkCreateWin32SurfaceKHR>("vkCreateWin32SurfaceKHR");
@@ -770,7 +770,7 @@ bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const CoGpu
     if (!createSurface || !getSupport || !getCaps || !getFormats || !probe.destroySurface) return false;
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
-    probe.window = CreateWindowExW(0, L"STATIC", L"CoGPU Vulkan present probe", WS_POPUP,
+    probe.window = CreateWindowExW(0, L"STATIC", L"2RadeonNR Vulkan present probe", WS_POPUP,
                                    0, 0, 64, 16, nullptr, nullptr, instance, nullptr);
     if (!probe.window) return false;
     VkWin32SurfaceCreateInfoKHR surfaceInfo{};
@@ -818,7 +818,7 @@ bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const CoGpu
     const auto createSemaphore = DeviceProc<PFN_vkCreateSemaphore>(access, "vkCreateSemaphore");
     const auto createFence = DeviceProc<PFN_vkCreateFence>(access, "vkCreateFence");
     const auto resetFence = DeviceProc<PFN_vkResetFences>(access, "vkResetFences");
-    const CoGpuVk::PresentCopyCommands copy{
+    const TwoRadeonNrVk::PresentCopyCommands copy{
         DeviceProc<PFN_vkCmdPipelineBarrier>(access, "vkCmdPipelineBarrier"),
         DeviceProc<PFN_vkCmdCopyImage>(access, "vkCmdCopyImage")};
     probe.destroySwapchain = DeviceProc<PFN_vkDestroySwapchainKHR>(access, "vkDestroySwapchainKHR");
@@ -878,11 +878,11 @@ bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const CoGpu
 
     const auto texture = CreateSharedTexture(render, dxFormat, 16);
     if (!texture) return false;
-    CoGpuVk::SharedImage bridgeImage;
+    TwoRadeonNrVk::SharedImage bridgeImage;
     ComPtr<ID3D12Fence> ready;
-    CoGpuVk::SharedFence bridgeFence;
+    TwoRadeonNrVk::SharedFence bridgeFence;
     ComPtr<ID3D12Fence> consumed;
-    CoGpuVk::SharedFence consumedBridge;
+    TwoRadeonNrVk::SharedFence consumedBridge;
     if (!CheckInterop(bridgeImage.Open(access, texture.Get(), format->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
         !CheckDx(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&ready)), "create present bridge fence") ||
         !CheckInterop(bridgeFence.Open(access, ready.Get())) ||
@@ -923,7 +923,7 @@ bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const CoGpu
         if (!CheckVk(end(lists[0]), "end probe render commands") ||
             !CheckVk(begin(lists[1], &beginInfo), "begin probe capture commands")) return false;
 
-        CoGpuVk::RecordPresentCopy(copy, lists[1], {images[index], bridgeImage.Image(), swapInfo.imageExtent,
+        TwoRadeonNrVk::RecordPresentCopy(copy, lists[1], {images[index], bridgeImage.Image(), swapInfo.imageExtent,
                                                    vk.queueFamily, frame > 0});
         if (!CheckVk(end(lists[1]), "end probe capture commands")) return false;
         VkSubmitInfo renderSubmit{};
@@ -945,9 +945,9 @@ bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const CoGpu
         info.pSwapchains = &probe.swapchain;
         info.pImageIndices = &index;
         const uint64_t readyValue = frame + 1;
-        const CoGpuVk::PresentCopySync sync{probe.rendered[index], bridgeFence.Semaphore(),
+        const TwoRadeonNrVk::PresentCopySync sync{probe.rendered[index], bridgeFence.Semaphore(),
                                             consumedBridge.Semaphore(), readyValue, frame, probe.fence};
-        if (!CheckVk(CoGpuVk::SubmitPresentCopy(submit, probe.queue, lists[1], info, sync), "submit present capture")) {
+        if (!CheckVk(TwoRadeonNrVk::SubmitPresentCopy(submit, probe.queue, lists[1], info, sync), "submit present capture")) {
             return false;
         }
         info.pWaitSemaphores = &probe.rendered[index];
@@ -973,24 +973,24 @@ bool ProbePresentCopy(VulkanInstance& vk, VkPhysicalDevice physical, const CoGpu
     std::printf("Presented %u captured frames, reused a per-image semaphore %u times.\n", count + 2, repeated);
     return repeated > 0;
 }
-bool ProbeBWorker(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3D12Device* render,
+bool ProbeBWorker(VulkanInstance& vk, const TwoRadeonNrVk::InteropDevice& access, ID3D12Device* render,
                   ID3D12Device* worker, bool composeOnly, bool showWindow, int cycles) {
-    const HMODULE library = LoadLibraryExW(L"cogpu_vulkan_worker.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    const HMODULE library = LoadLibraryExW(L"2radeonnr_vulkan_worker.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!library) {
         std::printf("Load B worker failed: Win32=%lu\n", GetLastError());
         return false;
     }
-    const auto start = reinterpret_cast<decltype(&CoGpuVulkanBStartWithDevices)>(
-        GetProcAddress(library, "CoGpuVulkanBStartWithDevices"));
-    const auto submit = reinterpret_cast<decltype(&CoGpuVulkanBSubmit)>(GetProcAddress(library, "CoGpuVulkanBSubmit"));
-    const auto poll = reinterpret_cast<decltype(&CoGpuVulkanBPoll)>(GetProcAddress(library, "CoGpuVulkanBPoll"));
-    const auto visible = reinterpret_cast<decltype(&CoGpuVulkanBSetVisible)>(
-        GetProcAddress(library, "CoGpuVulkanBSetVisible"));
-    const auto presented = reinterpret_cast<decltype(&CoGpuVulkanBPresented)>(
-        GetProcAddress(library, "CoGpuVulkanBPresented"));
-    const auto composed = reinterpret_cast<decltype(&CoGpuVulkanBCompletedComposition)>(
-        GetProcAddress(library, "CoGpuVulkanBCompletedComposition"));
-    const auto stop = reinterpret_cast<decltype(&CoGpuVulkanBStop)>(GetProcAddress(library, "CoGpuVulkanBStop"));
+    const auto start = reinterpret_cast<decltype(&TwoRadeonNrVulkanBStartWithDevices)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBStartWithDevices"));
+    const auto submit = reinterpret_cast<decltype(&TwoRadeonNrVulkanBSubmit)>(GetProcAddress(library, "TwoRadeonNrVulkanBSubmit"));
+    const auto poll = reinterpret_cast<decltype(&TwoRadeonNrVulkanBPoll)>(GetProcAddress(library, "TwoRadeonNrVulkanBPoll"));
+    const auto visible = reinterpret_cast<decltype(&TwoRadeonNrVulkanBSetVisible)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBSetVisible"));
+    const auto presented = reinterpret_cast<decltype(&TwoRadeonNrVulkanBPresented)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBPresented"));
+    const auto composed = reinterpret_cast<decltype(&TwoRadeonNrVulkanBCompletedComposition)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBCompletedComposition"));
+    const auto stop = reinterpret_cast<decltype(&TwoRadeonNrVulkanBStop)>(GetProcAddress(library, "TwoRadeonNrVulkanBStop"));
     if (!start || !submit || !poll || !visible || !presented || !stop || (composeOnly && !composed)) {
         FreeLibrary(library);
         return false;
@@ -998,7 +998,7 @@ bool ProbeBWorker(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3D
 
     RECT area{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-    HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"CoGPU Vulkan B worker probe",
+    HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"2RadeonNR Vulkan B worker probe",
                                   WS_POPUP, area.right - 40, area.bottom - 32, 32, 18,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) {
@@ -1017,8 +1017,8 @@ bool ProbeBWorker(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3D
             const auto texture = CreateSharedTexture(render, DXGI_FORMAT_B8G8R8A8_UNORM, 720, 1280);
             if (!texture) return false;
             ComPtr<ID3D12Fence> ready, retired;
-            CoGpuVk::SharedImage image;
-            CoGpuVk::SharedFence fence;
+            TwoRadeonNrVk::SharedImage image;
+            TwoRadeonNrVk::SharedFence fence;
             if (!CheckInterop(image.Open(access, texture.Get(), VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
                 !CheckDx(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&ready)), "create worker input fence") ||
                 !CheckDx(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&retired)), "create worker retirement fence") ||
@@ -1034,7 +1034,7 @@ bool ProbeBWorker(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3D
             UINT64 last = 0;
             unsigned completions = 0;
             for (; completions < 2 && GetTickCount64() < modelDeadline; ++frame) {
-                const CoGpuVulkanBInput input{texture.Get(), ready.Get(), 1, retired.Get(), static_cast<uint64_t>(frame), frame};
+                const TwoRadeonNrVulkanBInput input{texture.Get(), ready.Get(), 1, retired.Get(), static_cast<uint64_t>(frame), frame};
                 const HRESULT accepted = submit(&input);
                 if (accepted != S_OK || !WaitForCopy(retired.Get(), input.retiredValue)) {
                     std::printf("Submit B frame %d: HRESULT=0x%08lx\n", frame, static_cast<unsigned long>(accepted));
@@ -1059,7 +1059,7 @@ bool ProbeBWorker(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3D
             const UINT64 total = presented();
             const UINT64 compFence = composed ? composed() : 0;
             visible(FALSE);
-            const CoGpuVulkanBInput hidden{texture.Get(), ready.Get(), 1, retired.Get(), static_cast<uint64_t>(frame), frame};
+            const TwoRadeonNrVulkanBInput hidden{texture.Get(), ready.Get(), 1, retired.Get(), static_cast<uint64_t>(frame), frame};
             const bool skipped = submit(&hidden) == S_FALSE;
             const bool stopped = CheckDx(stop(), "stop B worker");
             std::printf("Cycle %d: B worker DComp frames=%llu, hidden input skipped=%u.\n", cycle + 1,
@@ -1073,39 +1073,39 @@ bool ProbeBWorker(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3D
         allOk = allOk && ok;
     }
 
-    const auto finalize = reinterpret_cast<decltype(&CoGpuVulkanFinalize)>(
-        GetProcAddress(library, "CoGpuVulkanFinalize"));
+    const auto finalize = reinterpret_cast<decltype(&TwoRadeonNrVulkanFinalize)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanFinalize"));
     const bool finalized = finalize && CheckDx(finalize(), "finalize B worker process");
     DestroyWindow(window);
     return allOk && finalized;
 }
 
-bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3D12Device* render,
+bool ProbeABSwitch(VulkanInstance& vk, const TwoRadeonNrVk::InteropDevice& access, ID3D12Device* render,
                    ID3D12Device* worker) {
-    const HMODULE library = LoadLibraryExW(L"cogpu_vulkan_worker.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    const HMODULE library = LoadLibraryExW(L"2radeonnr_vulkan_worker.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!library) {
         std::printf("Load worker failed for A/B switch probe: Win32=%lu\n", GetLastError());
         return false;
     }
-    const auto bStart = reinterpret_cast<decltype(&CoGpuVulkanBStartWithDevices)>(
-        GetProcAddress(library, "CoGpuVulkanBStartWithDevices"));
-    const auto bSubmit = reinterpret_cast<decltype(&CoGpuVulkanBSubmit)>(
-        GetProcAddress(library, "CoGpuVulkanBSubmit"));
-    const auto bPoll = reinterpret_cast<decltype(&CoGpuVulkanBPoll)>(GetProcAddress(library, "CoGpuVulkanBPoll"));
-    const auto bVisible = reinterpret_cast<decltype(&CoGpuVulkanBSetVisible)>(
-        GetProcAddress(library, "CoGpuVulkanBSetVisible"));
-    const auto bComposed = reinterpret_cast<decltype(&CoGpuVulkanBCompletedComposition)>(
-        GetProcAddress(library, "CoGpuVulkanBCompletedComposition"));
-    const auto aStart = reinterpret_cast<decltype(&CoGpuVulkanAStartWithDevices)>(
-        GetProcAddress(library, "CoGpuVulkanAStartWithDevices"));
-    const auto aSubmit = reinterpret_cast<decltype(&CoGpuVulkanASubmit)>(
-        GetProcAddress(library, "CoGpuVulkanASubmit"));
-    const auto aPoll = reinterpret_cast<decltype(&CoGpuVulkanAPollAnswer)>(
-        GetProcAddress(library, "CoGpuVulkanAPollAnswer"));
-    const auto selectMode = reinterpret_cast<decltype(&CoGpuVulkanSelectMode)>(
-        GetProcAddress(library, "CoGpuVulkanSelectMode"));
-    const auto shutdownAll = reinterpret_cast<decltype(&CoGpuVulkanShutdownAll)>(
-        GetProcAddress(library, "CoGpuVulkanShutdownAll"));
+    const auto bStart = reinterpret_cast<decltype(&TwoRadeonNrVulkanBStartWithDevices)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBStartWithDevices"));
+    const auto bSubmit = reinterpret_cast<decltype(&TwoRadeonNrVulkanBSubmit)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBSubmit"));
+    const auto bPoll = reinterpret_cast<decltype(&TwoRadeonNrVulkanBPoll)>(GetProcAddress(library, "TwoRadeonNrVulkanBPoll"));
+    const auto bVisible = reinterpret_cast<decltype(&TwoRadeonNrVulkanBSetVisible)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBSetVisible"));
+    const auto bComposed = reinterpret_cast<decltype(&TwoRadeonNrVulkanBCompletedComposition)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanBCompletedComposition"));
+    const auto aStart = reinterpret_cast<decltype(&TwoRadeonNrVulkanAStartWithDevices)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanAStartWithDevices"));
+    const auto aSubmit = reinterpret_cast<decltype(&TwoRadeonNrVulkanASubmit)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanASubmit"));
+    const auto aPoll = reinterpret_cast<decltype(&TwoRadeonNrVulkanAPollAnswer)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanAPollAnswer"));
+    const auto selectMode = reinterpret_cast<decltype(&TwoRadeonNrVulkanSelectMode)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanSelectMode"));
+    const auto shutdownAll = reinterpret_cast<decltype(&TwoRadeonNrVulkanShutdownAll)>(
+        GetProcAddress(library, "TwoRadeonNrVulkanShutdownAll"));
     if (!bStart || !bSubmit || !bPoll || !bVisible || !bComposed ||
         !aStart || !aSubmit || !aPoll || !selectMode || !shutdownAll) {
         std::puts("Missing worker exports for --ab-switch probe.");
@@ -1115,7 +1115,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
 
     RECT area{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-    HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"CoGPU Vulkan A/B switch probe",
+    HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"2RadeonNR Vulkan A/B switch probe",
                                   WS_POPUP, area.right - 40, area.bottom - 32, 32, 18,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) {
@@ -1161,8 +1161,8 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
         }
 
         ComPtr<ID3D12Fence> readyB, retiredB, readyA, retiredA, composedReadyA;
-        CoGpuVk::SharedImage imgB;
-        CoGpuVk::SharedFence fenB;
+        TwoRadeonNrVk::SharedImage imgB;
+        TwoRadeonNrVk::SharedFence fenB;
         if (!CheckInterop(imgB.Open(access, texB.Get(), VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
             !CheckDx(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&readyB)), "B ready") ||
             !CheckDx(render->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&retiredB)), "B retired") ||
@@ -1183,7 +1183,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
         unsigned bDone = 0;
         const auto deadB1 = GetTickCount64() + 150000;
         for (; bDone < 2 && GetTickCount64() < deadB1; ++frameB) {
-            const CoGpuVulkanBInput in{texB.Get(), readyB.Get(), 1, retiredB.Get(), static_cast<uint64_t>(frameB), frameB};
+            const TwoRadeonNrVulkanBInput in{texB.Get(), readyB.Get(), 1, retiredB.Get(), static_cast<uint64_t>(frameB), frameB};
             if (bSubmit(&in) != S_OK || !WaitForCopy(retiredB.Get(), in.retiredValue)) return false;
             const auto d = GetTickCount64() + 180;
             while (bComposed() <= lastB && GetTickCount64() < d) { bPoll(); Sleep(10); }
@@ -1203,7 +1203,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
         int lastBridgeSlot = -1;
         const auto deadA = GetTickCount64() + 30000;
         for (; aDone < 2 && GetTickCount64() < deadA; ++frameA) {
-            CoGpuVulkanAInput in{};
+            TwoRadeonNrVulkanAInput in{};
             in.color = texAIn.Get();
             in.composedOut = texAOut.Get();
             in.ready = readyA.Get();
@@ -1215,7 +1215,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
             in.frame = frameA;
             in.preExposure = 1.0f;
             in.exposureScale = 1.0f;
-            in.flags = COGPU_VK_FLAG_HDR | COGPU_VK_FLAG_METADATA_VALID;
+            in.flags = TWO_RADEON_NR_VK_FLAG_HDR | TWO_RADEON_NR_VK_FLAG_METADATA_VALID;
             in.bridgeSlot = 4;
             if (!CheckDx(readyA->Signal(in.readyValue), "signal A input ready")) return false;
             const HRESULT sr = aSubmit(&in);
@@ -1223,7 +1223,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
             if (sr == S_OK && !WaitForCopy(retiredA.Get(), in.retiredValue)) return false;
             const auto d = GetTickCount64() + 250;
             while (GetTickCount64() < d) {
-                CoGpuVulkanAAnswer ans{};
+                TwoRadeonNrVulkanAAnswer ans{};
                 if (aPoll(&ans) == S_OK && ans.frame > lastAFrame) {
                     lastAFrame = ans.frame;
                     lastBridgeSlot = ans.slot;
@@ -1265,7 +1265,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
         const auto nextOut = CreateSharedTexture(render, DXGI_FORMAT_R11G11B10_FLOAT, 720, 1280,
                                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (!nextOut) return false;
-        CoGpuVulkanAInput delayed{};
+        TwoRadeonNrVulkanAInput delayed{};
         delayed.color = texAIn.Get();
         delayed.composedOut = nextOut.Get();
         delayed.ready = readyA.Get();
@@ -1275,9 +1275,9 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
         delayed.readyValue = delayed.retiredValue = delayed.composedReadyValue = UINT64(frameA);
         delayed.bridgeSlot = 3;
         delayed.preExposure = delayed.exposureScale = 1.0f;
-        delayed.flags = COGPU_VK_FLAG_HDR | COGPU_VK_FLAG_METADATA_VALID;
+        delayed.flags = TWO_RADEON_NR_VK_FLAG_HDR | TWO_RADEON_NR_VK_FLAG_METADATA_VALID;
         if (aSubmit(&delayed) != S_OK) return false;
-        CoGpuVulkanAAnswer previous{};
+        TwoRadeonNrVulkanAAnswer previous{};
         const HRESULT pollHr = aPoll(&previous);
         if (FAILED(readyA->Signal(delayed.readyValue)) || !WaitForCopy(retiredA.Get(), delayed.retiredValue)) return false;
         if (pollHr != S_OK || previous.frame != lastAFrame || previous.composedOut != texAOut.Get()) return false;
@@ -1289,7 +1289,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
         unsigned bDone2 = 0;
         const auto deadB2 = GetTickCount64() + 15000;
         for (; bDone2 < 2 && GetTickCount64() < deadB2; ++frameB) {
-            const CoGpuVulkanBInput in{texB.Get(), readyB.Get(), 1, retiredB.Get(), static_cast<uint64_t>(frameB), frameB};
+            const TwoRadeonNrVulkanBInput in{texB.Get(), readyB.Get(), 1, retiredB.Get(), static_cast<uint64_t>(frameB), frameB};
             if (bSubmit(&in) != S_OK || !WaitForCopy(retiredB.Get(), in.retiredValue)) return false;
             const auto d = GetTickCount64() + 180;
             while (bComposed() <= lastB && GetTickCount64() < d) { bPoll(); Sleep(10); }
@@ -1303,7 +1303,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
         if (selectMode(TRUE, FALSE, 0, 0) != S_OK) return false;
         QueryPerformanceCounter(&end);
         const double offMs = 1000.0 * (end.QuadPart - begin.QuadPart) / hz.QuadPart;
-        CoGpuVulkanBInput disabled{texB.Get(), readyB.Get(), 1, retiredB.Get(), UINT64(frameB), frameB};
+        TwoRadeonNrVulkanBInput disabled{texB.Get(), readyB.Get(), 1, retiredB.Get(), UINT64(frameB), frameB};
         if (bSubmit(&disabled) != S_FALSE || selectMode(TRUE, TRUE, 0, 0) != S_OK) return false;
         std::printf("Same-mode NR OFF CPU duration %.3f ms, disabled input skipped.\n", offMs);
         ComPtr<ID3D12Fence> auxRetired;
@@ -1320,7 +1320,7 @@ bool ProbeABSwitch(VulkanInstance& vk, const CoGpuVk::InteropDevice& access, ID3
                 unsigned sent = 0;
                 while (GetTickCount64() < deadline && (bComposed() <= before || sent < 3)) {
                     ++frameB;
-                    CoGpuVulkanBInput in{texB.Get(), readyB.Get(), 1, retiredB.Get(), UINT64(frameB), frameB};
+                    TwoRadeonNrVulkanBInput in{texB.Get(), readyB.Get(), 1, retiredB.Get(), UINT64(frameB), frameB};
                     if (guides) {
                         in.mv = mv.Get();
                         in.depth = depth.Get();
@@ -1405,7 +1405,7 @@ int main(int argc, char* argv[]) {
                  "create worker D3D12 device")) return 2;
     if (batchProbe || adapterProbe || workerProbe || presentProbe || abSwitchProbe) {
         ComPtr<ID3D12Device> selectedRender, selectedWorker;
-        if (!CheckDx(CoGpuVk::CreateInteropDevices(vk.instance, physical, &selectedRender, &selectedWorker,
+        if (!CheckDx(TwoRadeonNrVk::CreateInteropDevices(vk.instance, physical, &selectedRender, &selectedWorker,
                                                   [](const char* line) { std::puts(line); }),
                      "verify real Vulkan/DXCore adapters")) return 2;
         const LUID expectedRender = render->GetAdapterLuid();
@@ -1422,7 +1422,7 @@ int main(int argc, char* argv[]) {
         render = selectedRender;
         worker = selectedWorker;
     }
-    CoGpuVk::InteropDevice access{};
+    TwoRadeonNrVk::InteropDevice access{};
     if (!InitDevice(vk, physical, access, presentProbe)) return 2;
 
     if (batchProbe) return ProbeBatchCache(physical, access, vk.queueFamily, render.Get(), worker.Get()) ? 0 : 1;

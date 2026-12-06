@@ -21,7 +21,7 @@ $Out = (Resolve-Path -LiteralPath $Out).Path
 
 $src = Join-Path $project 'src'
 $pluginSdk = Join-Path $project 'third_party\optiscaler-plugin-sdk'
-$target = Join-Path $Out 'cogpu_nr_vk.asi'
+$target = Join-Path $Out '2radeonnr_vk.asi'
 $args = @(
     '/nologo /LD /O2 /MT /EHsc /W4 /std:c++20 /utf-8'
     '/DNOMINMAX /DWIN32_LEAN_AND_MEAN /DVK_USE_PLATFORM_WIN32_KHR'
@@ -29,7 +29,7 @@ $args = @(
     """$src\vulkan\vulkan_provider.cpp"" ""$src\vulkan\vulkan_interop.cpp"" ""$src\vulkan\vulkan_present_copy.cpp"""
     """$src\vulkan\vulkan_shared_resources.cpp"" ""$src\vulkan\vulkan_b_capture.cpp"" ""$src\vulkan\vulkan_compute.cpp"""
     '/link /MACHINE:x64 dxgi.lib dxcore.lib d3d12.lib user32.lib'
-    "/OUT:""$target"" /IMPLIB:""$Out\cogpu_nr_vk.lib"""
+    "/OUT:""$target"" /IMPLIB:""$Out\2radeonnr_vk.lib"""
 ) -join ' '
 
 Push-Location -LiteralPath $Out

@@ -1,10 +1,48 @@
 #include "vulkan_present_copy.h"
+#include "vulkan_fault_trace.h"
+
+#include <windows.h>
+#include <evntprov.h>
 
 #include <algorithm>
 #include <new>
 #include <vector>
 
-namespace CoGpuVk {
+#pragma comment(lib, "advapi32.lib")
+
+namespace TwoRadeonNrVk {
+namespace {
+struct FaultProvider {
+    REGHANDLE registration{};
+
+    FaultProvider() {
+        constexpr GUID provider{0x786b2aeb, 0x993a, 0x4a79, {0xa6, 0x16, 0x41, 0x4d, 0x99, 0x47, 0xb8, 0x78}};
+        EventRegister(&provider, nullptr, nullptr, &registration);
+    }
+
+    ~FaultProvider() {
+        if (registration) EventUnregister(registration);
+    }
+};
+
+REGHANDLE FaultProviderHandle() {
+    static const FaultProvider provider;
+    return provider.registration;
+}
+} // namespace
+
+bool VulkanFaultTraceEnabled() {
+    const auto provider = FaultProviderHandle();
+    return provider && EventProviderEnabled(provider, 4, 1);
+}
+
+void TraceVulkanFault(VulkanFaultEvent event, std::initializer_list<uint64_t> values) {
+    if (!VulkanFaultTraceEnabled()) return;
+    const EVENT_DESCRIPTOR descriptor{static_cast<USHORT>(event), 1, 0, 4, 0, 0, 1};
+    EVENT_DATA_DESCRIPTOR data{};
+    EventDataDescCreate(&data, values.begin(), static_cast<ULONG>(values.size() * sizeof(uint64_t)));
+    EventWrite(FaultProviderHandle(), &descriptor, 1, &data);
+}
 
 void RecordPresentCopy(const PresentCopyCommands& commands, VkCommandBuffer commandBuffer,
                        const PresentCopyRegion& region) {
@@ -98,7 +136,13 @@ VkResult SubmitPresentCopy(PFN_vkQueueSubmit submit, VkQueue queue, VkCommandBuf
     info.pCommandBuffers = &commandBuffer;
     info.signalSemaphoreCount = 2;
     info.pSignalSemaphores = signals;
-    return submit(queue, 1, &info, sync.commandDone);
+    TraceVulkanFault(VulkanFaultEvent::PresentCopyBegin,
+                     {TraceId(queue), TraceId(commandBuffer), TraceId(sync.bridge),
+                      sync.bridgeReady, sync.bridgeRetired, TraceId(sync.commandDone)});
+    const VkResult result = submit(queue, 1, &info, sync.commandDone);
+    TraceVulkanFault(VulkanFaultEvent::PresentCopyEnd,
+                     {TraceId(queue), TraceId(commandBuffer), static_cast<uint64_t>(static_cast<int64_t>(result))});
+    return result;
 }
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

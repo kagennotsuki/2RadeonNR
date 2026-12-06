@@ -33,7 +33,7 @@ parts = [
 ]
 
 for sym, src in shaders:
-    with TemporaryDirectory(prefix="cogpu-vulkan-spv-") as scratch:
+    with TemporaryDirectory(prefix="2radeonnr-vulkan-spv-") as scratch:
         spv = Path(scratch) / src.with_suffix(".spv").name
         cmd = [
             str(dxc),

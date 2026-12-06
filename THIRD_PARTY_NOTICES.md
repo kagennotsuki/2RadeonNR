@@ -17,6 +17,12 @@ This repository incorporates or builds upon several open-source components and c
   - Default configuration `configs/dlssnr-amd.ini` originates from `DLSSNR-AMD`.
   - Model weights, ACO files and shaders are available from the matching upstream release. `src/stage1_dlssnr_core/prepare_assets_010.ps1` stages the 0.1.0-hotfix assets and verifies the generated weights against upstream hashes.
 
+### TheAutomatic / DLSSNR-AMD (selected v0.1.0m9 changes)
+
+The headless build applies the fork's RenoDX and runtime color-format changes, screenshot format handling, D3D12 command-list vtable identity check, and shared depth texture checks to the original Hotfix sources. The Vulkan native menu adapts the fork's self-wait guard to 2RadeonNR's effective Present wait list, which may contain a capture relay.
+
+The fork records its additional contributions and upstream attribution in its [NOTICE](https://github.com/TheAutomatic/DLSSNR-AMD/blob/v0.1.0m9/NOTICE) and [LICENSE](https://github.com/TheAutomatic/DLSSNR-AMD/blob/v0.1.0m9/LICENSE). The vtable and Vulkan menu changes credit `donglingsui-del` in the [m9 release notes](https://github.com/TheAutomatic/DLSSNR-AMD/releases/tag/v0.1.0m9).
+
 ### Neural-coprocessor (MGPU Bridge)
 - **Author / Repository**: `maohgad-web` — <https://github.com/maohgad-web/Neural-coprocessor>
 - **License**: **MIT License**
@@ -57,6 +63,34 @@ This repository incorporates or builds upon several open-source components and c
 - **Repository**: <https://github.com/optiscaler/OptiScaler> (Tested build from <https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261030>, also distributed unmodified inside `mochizuki0323/DLSSNR-AMD` v0.0.9)
 - **License**: **GNU General Public License v3.0 (GPL-3.0)**
 - **Integration Boundary**:
-  - `CoGPU-For-FSRtoAMD` does **not** include, compile, or statically link OptiScaler GPL-3.0 source code, nor does this repository redistribute OptiScaler binaries (`dxgi.dll`, XeSS/FFX SDK DLLs).
-  - Instead, `cogpu_nr.asi` implements the generic `InitializeASI` plugin entry and runtime NGX/DXGI interface, loaded dynamically by the user's own OptiScaler installation (`LoadAsiPlugins=true`).
+  - `2RadeonNR` does **not** include, compile, or statically link OptiScaler GPL-3.0 source code, nor does this repository redistribute OptiScaler binaries (`dxgi.dll`, XeSS/FFX SDK DLLs).
+  - Instead, `2radeonnr.asi` implements the generic `InitializeASI` plugin entry and runtime NGX/DXGI interface, loaded dynamically by the user's own OptiScaler installation (`LoadAsiPlugins=true`).
   - Please respect OptiScaler's GPL-3.0 terms when obtaining and using OptiScaler separately.
+
+## 8. RedOtter Bundle & OpenRR-ASI (TheAutomatic)
+- Upstream / Author: TheAutomatic
+  - OpenRR-ASI: `https://github.com/TheAutomatic/OpenRR-ASI`
+  - DLSSNR-AMD / Model Tools: `https://github.com/TheAutomatic/DLSSNR-AMD`
+  - Original Upstream OpenRR: `https://github.com/OpenNeuralRendering/OpenRR` (MIT License)
+  - Original Upstream DLSSNR-AMD: `https://gitlab.com/mochizuki0323/DLSSNR-AMD` (MIT License)
+- License: **PolyForm Noncommercial License 1.0.0** (`https://polyformproject.org/licenses/noncommercial/1.0.0`) for `openrr-amd.asi`, precompiled ACO records, and RedOtter package additions; upstream components retain their respective MIT / Apache-2.0 / BSD / GPL-3.0 licenses (preserved verbatim under `Licenses/RedOtter/` in installer packages).
+- **Required Notice** (preserved verbatim from RedOtter / OpenRR-ASI):
+  > Copyright (c) 2026 TheAutomatic (https://github.com/TheAutomatic/OpenRR-ASI)
+  > This software is completely free for noncommercial use under PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0). Commercial resale, paid redistribution, paid bundles, paid downloads/groups, and paid installation, tuning, or setup services are strictly prohibited. If you paid for this software, request a refund immediately!
+  > Noncommercial modifications and derivative works may credit their own authors, but MUST keep original author attribution (TheAutomatic), the official repository URL, all upstream copyright notices (including OpenNeuralRendering/OpenRR and mochizuki0323/DLSSNR-AMD), and all "Required Notice:" lines intact.
+
+## 9. OpenNR Bundle (OpenNR-Installer / OpenNR-OptiScaler / OpenRR 0.1.8)
+- OpenNR-Installer: `https://github.com/zmodelerlover/OpenNR-Installer`
+- OpenNR-OptiScaler (`0.7.1-opennr`): `https://github.com/MatheusFerreiraS/OpenNR-OptiScaler` — **GNU General Public License v3.0 (GPL-3.0)** (preserved in `Licenses/OpenNR/OptiScaler_GPL3_LICENSE.txt` and `Licenses/OpenNR/OpenNR_SOURCE.txt`).
+- OpenNR OpenRR (`0.1.8`, `OpenNrRrRuntime.dll` & `opennr-rr.aco`): `https://github.com/OpenNeuralRendering/OpenRR` — redistributed in the OpenNR package alongside `Licenses/OpenNR/THEAUTOMATIC-PERMISSION.md`.
+
+## 10. REFramework (`dinput8.dll`)
+- Upstream: `https://github.com/praydog/REFramework` (Author: praydog)
+- License: **MIT License** (preserved in `Licenses/OpenNR/REFramework-LICENSE.txt`).
+
+## 11. 2RadeonNR Windows Installer & Release Packaging
+- Author / Maintainer: `kagennotsuki` (`https://github.com/kagennotsuki/2RadeonNR`)
+- License: **PolyForm Noncommercial License 1.0.0** (free for personal noncommercial use; commercial sale, paid redistribution, and paid installation services are strictly prohibited).
+- Notes:
+  - The Windows installer (`2RadeonNR-Installer.exe`) aggregates unmodified upstream runtimes (`RedOtter` OptiScaler/OpenRR, `OpenNR` OpenNR-OptiScaler/OpenRR/REFramework) solely as separate installable directories under `payload/` alongside each project's full upstream license and source notice.
+  - NVIDIA proprietary DLLs (`nvngx_dlssnr.dll`, `nvngx_dlssd.dll`) and extracted NVIDIA neural weight files (`CC_*.bin`) are **never** distributed in source control or release archives; users supply them locally on their own machine.

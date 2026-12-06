@@ -1,14 +1,16 @@
 // optiscaler_adapter_on_core.cpp -- OptiScaler NGX ASI adapter on top of ffx_core_reuse.cpp
-// Exports InitializeASI() (loaded from OptiScaler/plugins/cogpu_nr.asi) plus AmdNr*
+// Exports InitializeASI() (loaded from OptiScaler/plugins/2radeonnr.asi) plus AmdNr*
 // (exported from ffx_core_reuse.cpp for finalimg.addon64 B-form compatibility).
 // Captures OptiScaler's D3D12 NGX Create/Evaluate/Release calls via MinHook and forwards
-// SuperSampling frames into ProxyExecute + A3 / B-form core cleanly.
+// SuperSampling and Ray Reconstruction frames into the DX12 capture core.
 
 #include <windows.h>
 #include <intrin.h>
+#include <tlhelp32.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -35,6 +37,7 @@ extern "C" int  AmdNrNeedFinal();
 extern "C" int  AmdNrBbHandoff(void* cl, void* tex, unsigned frameTag);
 extern "C" void AmdNrSetPresentQueue(void* queue);
 extern "C" void AmdNrSetSwapChainHdrInfo(uint32_t bbFmt, int colorSpace, uint32_t outputHdr);
+extern "C" void AmdNrDrawMenuOnPresent(void* cl, void* bb);
 extern "C" void* g_realDispatchFn;
 
 // ---- Minimal MSVC-ABI NGX declarations (matches NVSDK_NGX_Parameter vtable layout) ----
@@ -45,6 +48,7 @@ enum NVSDK_NGX_Result : int {
 };
 
 enum NVSDK_NGX_Feature : int {
+    NVSDK_NGX_Feature_Unclassified = 0,
     NVSDK_NGX_Feature_SuperSampling = 1,
     NVSDK_NGX_Feature_FrameGeneration = 11,
     NVSDK_NGX_Feature_RayReconstruction = 13,
@@ -123,6 +127,28 @@ static PFN_NgxCreate g_realCreate = nullptr;
 static PFN_NgxEval   g_realEval = nullptr;
 static PFN_NgxRel    g_realRelease = nullptr;
 
+static std::wstring NormalizeStorageDirW(std::wstring dir) {
+    if (dir.size() > 11) {
+        const wchar_t* tail = dir.c_str() + (dir.size() - 11);
+        if (_wcsicmp(tail, L"\\_storage_\\") == 0 || _wcsicmp(tail, L"/_storage_/") == 0 ||
+            _wcsicmp(tail, L"\\_storage_/") == 0 || _wcsicmp(tail, L"/_storage_\\") == 0) {
+            dir.resize(dir.size() - 10);
+        }
+    }
+    return dir;
+}
+
+static std::string NormalizeStorageDirA(std::string dir) {
+    if (dir.size() > 11) {
+        const char* tail = dir.c_str() + (dir.size() - 11);
+        if (_stricmp(tail, "\\_storage_\\") == 0 || _stricmp(tail, "/_storage_/") == 0 ||
+            _stricmp(tail, "\\_storage_/") == 0 || _stricmp(tail, "/_storage_\\") == 0) {
+            dir.resize(dir.size() - 10);
+        }
+    }
+    return dir;
+}
+
 static void EnsureBaseDir() {
     if (g_baseDir[0]) return;
     HMODULE m = g_opti ? g_opti : GetModuleHandleA(nullptr);
@@ -131,7 +157,8 @@ static void EnsureBaseDir() {
     if (!n) return;
     char* s = strrchr(p, '\\');
     if (s) s[1] = 0;
-    lstrcpynA(g_baseDir, p, MAX_PATH);
+    std::string norm = NormalizeStorageDirA(p);
+    lstrcpynA(g_baseDir, norm.c_str(), MAX_PATH);
 }
 
 extern "C" int CoreDiagLogEnabled();
@@ -150,7 +177,7 @@ static void Logf(const char* fmt, ...) {
         if (g_baseDir[0]) {
             char lp[MAX_PATH];
             lstrcpynA(lp, g_baseDir, MAX_PATH);
-            lstrcatA(lp, "cogpu_nr_adapter.log");
+            lstrcatA(lp, "2radeonnr_adapter.log");
             g_log = _fsopen(lp, "w", _SH_DENYNO);
         }
     }
@@ -240,7 +267,7 @@ static std::wstring OptiScalerIniPath() {
     const auto slash = ini.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return {};
     ini.resize(slash + 1);
-    return ini + L"OptiScaler.ini";
+    return NormalizeStorageDirW(std::move(ini)) + L"OptiScaler.ini";
 }
 
 static void ReadCreateSizes(TrackedFeature& t, const NVSDK_NGX_Parameter* p) {
@@ -291,12 +318,16 @@ static D3D12_RESOURCE_STATES MotionVectorState() {
     return state;
 }
 
-static int InferUnseenFeature(const NVSDK_NGX_Parameter* p) {
-    if (GetRes(p, "DLSSG.Backbuffer")) return NVSDK_NGX_Feature_FrameGeneration;
+static int InferUnseenFeature(const NVSDK_NGX_Parameter* p, bool callerOpti) {
+    if (GetRes(p, "DLSSG.Backbuffer"))
+        return callerOpti ? NVSDK_NGX_Feature_SuperSampling : NVSDK_NGX_Feature_FrameGeneration;
     for (const char* k : {"DLSSD.Color", "DLSSD.DiffuseAlbedo", "DLSSD.SpecularAlbedo",
-                          "GBuffer.DiffuseAlbedo", "GBuffer.SpecularAlbedo"}) {
+                          "DLSSD.SpecularHitDistance"}) {
         if (GetRes(p, k)) return NVSDK_NGX_Feature_RayReconstruction;
     }
+    // Preserve passthrough for outside callers that only supply generic GBuffer keys.
+    if (!callerOpti && (GetRes(p, "GBuffer.DiffuseAlbedo") || GetRes(p, "GBuffer.SpecularAlbedo")))
+        return NVSDK_NGX_Feature_Unclassified;
     return NVSDK_NGX_Feature_SuperSampling;
 }
 
@@ -315,6 +346,7 @@ struct PendingNgxCall {
     ID3D12Resource* reactive = nullptr;
     ID3D12Resource* output = nullptr;
 
+    bool rayReconstruction = false;
     bool colorAsRes = true;
     bool mvAsRes = true;
     bool depthAsRes = true;
@@ -350,7 +382,7 @@ static int RealNgxDispatchTrampoline(void* /*ctx*/, void* cmdList, const void* p
 
     bool patchedJitter = false;
     bool patchedGuides = false;
-    if (params && params != &cur->cp && cmdList == cur->cmd) {
+    if (!cur->rayReconstruction && params && params != &cur->cp && cmdList == cur->cmd) {
         const auto* cp = static_cast<const CoreParams*>(params);
         if (cp->jitterX != cur->jx || cp->jitterY != cur->jy) {
             p->Set("Jitter.Offset.X", cp->jitterX);
@@ -390,20 +422,28 @@ static int RealNgxDispatchTrampoline(void* /*ctx*/, void* cmdList, const void* p
     return static_cast<int>(rc);
 }
 
-namespace Step2bDxgi { static void Install(); }
+namespace Step2bDxgi {
+    static void Install();
+    static void OnEvaluateCmd(ID3D12GraphicsCommandList* cmd);
+}
 
 // ---- Detours ----
 static NVSDK_NGX_Result __cdecl hk_create(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Feature feature,
                                           NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) {
     Step2bDxgi::Install();
     g_realDispatchFn = reinterpret_cast<void*>(&RealNgxDispatchTrampoline);
+    TrackedFeature rrCreate{};
+    if (p && feature == NVSDK_NGX_Feature_RayReconstruction) {
+        ReadCreateSizes(rrCreate, p);
+        rrCreate.flagsKnown = TryGetUInt(p, "DLSS.Feature.Create.Flags", &rrCreate.createFlags);
+    }
     const NVSDK_NGX_Result r = g_realCreate ? g_realCreate(cmd, feature, p, out) : NVSDK_NGX_Result_Fail;
     if (r == NVSDK_NGX_Result_Success && out && *out) {
         std::lock_guard<std::mutex> lk(g_featMtx);
         TrackedFeature& t = g_features[(*out)->Id];
-        t = TrackedFeature{};
+        t = rrCreate;
         t.feature = static_cast<int>(feature);
-        if (p) {
+        if (p && (feature != NVSDK_NGX_Feature_RayReconstruction || !t.createW || !t.createH)) {
             ReadCreateSizes(t, p);
             unsigned flags = 0;
             if (TryGetUInt(p, "DLSS.Feature.Create.Flags", &flags)) {
@@ -432,6 +472,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
 
     struct InsideGuard { InsideGuard() { ++g_inside; } ~InsideGuard() { --g_inside; } } inside;
     g_realDispatchFn = reinterpret_cast<void*>(&RealNgxDispatchTrampoline);
+    Step2bDxgi::OnEvaluateCmd(cmd);
 
     TrackedFeature tCopy;
     {
@@ -442,7 +483,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
             HMODULE caller = nullptr;
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller);
-            t.feature = (caller == g_opti) ? NVSDK_NGX_Feature_SuperSampling : InferUnseenFeature(p);
+            t.feature = InferUnseenFeature(p, caller == g_opti);
             ReadCreateSizes(t, p);
             unsigned flags = 0;
             if (TryGetUInt(p, "DLSS.Feature.Create.Flags", &flags)) {
@@ -461,11 +502,13 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
         tCopy = t;
     }
 
-    if (tCopy.feature != NVSDK_NGX_Feature_SuperSampling) {
+    const bool rr = tCopy.feature == NVSDK_NGX_Feature_RayReconstruction;
+    if (!rr && tCopy.feature != NVSDK_NGX_Feature_SuperSampling) {
         return g_realEval(cmd, h, p, callback);
     }
 
     PendingNgxCall cur{};
+    cur.rayReconstruction = rr;
     cur.cmd = cmd;
     cur.h = h;
     cur.p = p;
@@ -481,14 +524,29 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
         cur.reactiveKey = "ReactiveMask";
     }
 
-    if (!cur.color || !cur.output) {
-        return g_realEval(cmd, h, p, callback);
+    if (rr) {
+        if (!cur.color) cur.color = GetRes(p, "DLSSD.Color", &cur.colorAsRes);
+        if (!cur.output) cur.output = GetRes(p, "DLSSD.Output");
+        if (!cur.mv) cur.mv = GetRes(p, "DLSSD.MotionVectors", &cur.mvAsRes);
+        if (!cur.depth) cur.depth = GetRes(p, "DLSSD.Depth", &cur.depthAsRes);
+    }
+    if (!cur.color || !cur.output || (rr && (!cur.mv || !cur.depth))) {
+        if (!rr) return g_realEval(cmd, h, p, callback);
+        AdapterFrameDesc rejected{};
+        rejected.rayReconstruction = true;
+        rejected.okCode = NVSDK_NGX_Result_Success;
+        rejected.errCode = NVSDK_NGX_Result_Fail;
+        PendingNgxCall* saved = g_pending;
+        g_pending = &cur;
+        const int rc = ProxyExecute(nullptr, cmd, nullptr, NAN, &rejected);
+        g_pending = saved;
+        return static_cast<NVSDK_NGX_Result>(rc);
     }
 
     const D3D12_RESOURCE_DESC cd = cur.color->GetDesc();
     const D3D12_RESOURCE_DESC od = cur.output->GetDesc();
     // A3's composed image and cache have a zero-origin whole-output contract.
-    if (tCopy.outputSubrects && (GetUInt(p, "DLSS.Output.Subrect.Base.X") ||
+    if (!rr && tCopy.outputSubrects && (GetUInt(p, "DLSS.Output.Subrect.Base.X") ||
                                 GetUInt(p, "DLSS.Output.Subrect.Base.Y")))
         return g_realEval(cmd, h, p, callback);
 
@@ -574,7 +632,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
     AdapterFrameDesc ad{};
     ad.contextToken = reinterpret_cast<void*>(static_cast<uintptr_t>(h->Id));
     ad.commandList = cmd;
-    ad.hasUnsupportedExt = false;
+    ad.rayReconstruction = rr;
     ad.color = { cur.color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true };
     ad.motionVectors = { cur.mv, MotionVectorState(), true };
     ad.depth = { cur.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true };
@@ -662,7 +720,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
 using Microsoft::WRL::ComPtr;
 
 namespace Step2bDxgi {
-    enum Kind { kPresent = 0, kPresent1, kSetColorSpace1, kCreateSc, kCreateHwnd, kCreateCore, kCreateFac, kCreateFac1, kCreateFac2, kKindCount };
+    enum Kind { kPresent = 0, kPresent1, kSetColorSpace1, kCreateSc, kCreateHwnd, kCreateCore, kCreateFac, kCreateFac1, kCreateFac2, kExecCmd, kKindCount };
     static constexpr int kSlots = 8;
 
     static std::mutex g_mtx;
@@ -673,6 +731,9 @@ namespace Step2bDxgi {
     static std::unordered_map<IDXGISwapChain*, int> g_scColorSpaces;
     static std::unordered_map<IDXGISwapChain*, uint32_t> g_scOutputHdrCache;
     static std::unordered_map<IDXGISwapChain*, uint64_t> g_scOutputTickCache;
+    static ID3D12GraphicsCommandList* volatile g_lastEvalCmd = nullptr;
+    static ComPtr<ID3D12CommandQueue> g_fallbackDirectQueue;
+    static std::atomic<bool> g_lateInitAttempted{false};
 
     static thread_local int t_creating = 0;
     static thread_local int t_presentDepth = 0;
@@ -710,8 +771,21 @@ namespace Step2bDxgi {
         {
             std::lock_guard<std::mutex> lk(g_mtx);
             auto it = g_scQueues.find(sc);
-            if (it == g_scQueues.end() || !it->second) return;
-            queue = it->second;
+            if (it == g_scQueues.end() || !it->second) {
+                if (g_fallbackDirectQueue) {
+                    HWND hwnd = nullptr;
+                    ComPtr<IDXGISwapChain1> sc1;
+                    DXGI_SWAP_CHAIN_DESC sd{};
+                    if ((SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1 && SUCCEEDED(sc1->GetHwnd(&hwnd)) && hwnd) ||
+                        (SUCCEEDED(sc->GetDesc(&sd)) && sd.OutputWindow)) {
+                        g_scQueues[sc] = g_fallbackDirectQueue;
+                        queue = g_fallbackDirectQueue;
+                    }
+                }
+                if (!queue) return;
+            } else {
+                queue = it->second;
+            }
         }
         AmdNrSetPresentQueue(queue.Get());
 
@@ -816,6 +890,7 @@ namespace Step2bDxgi {
             if (FAILED(g_bb.al[pi]->Reset()) || FAILED(g_bb.cl[pi]->Reset(g_bb.al[pi].Get(), nullptr))) return;
 
             auto* cl = g_bb.cl[pi].Get();
+            AmdNrDrawMenuOnPresent(cl, bb.Get());
             TransitionRes(cl, bb.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
             TransitionRes(cl, g_bb.staging[pi].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
             cl->CopyResource(g_bb.staging[pi].Get(), bb.Get());
@@ -919,6 +994,24 @@ namespace Step2bDxgi {
             if (SUCCEEDED(hr) && out && !t_creating) AdoptFactory(*out);
             return hr;
         }
+        static void STDMETHODCALLTYPE exec_cmd(ID3D12CommandQueue* q, UINT numLists, ID3D12CommandList* const* lists) {
+            using Fn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+            reinterpret_cast<Fn>(g_orig[kExecCmd][S])(q, numLists, lists);
+            if (!t_creating && q && numLists > 0 && lists && !g_fallbackDirectQueue &&
+                q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                ID3D12GraphicsCommandList* evalCmd = g_lastEvalCmd;
+                bool matched = (evalCmd == nullptr);
+                if (evalCmd) {
+                    for (UINT i = 0; i < numLists; ++i) {
+                        if (lists[i] == evalCmd) { matched = true; break; }
+                    }
+                }
+                if (matched) {
+                    std::lock_guard<std::mutex> lk(g_mtx);
+                    if (!g_fallbackDirectQueue) g_fallbackDirectQueue = q;
+                }
+            }
+        }
         static void* of(Kind k) {
             switch (k) {
             case kPresent:       return reinterpret_cast<void*>(&present);
@@ -930,6 +1023,7 @@ namespace Step2bDxgi {
             case kCreateFac:  return reinterpret_cast<void*>(&create_fac);
             case kCreateFac1: return reinterpret_cast<void*>(&create_fac1);
             case kCreateFac2: return reinterpret_cast<void*>(&create_fac2);
+            case kExecCmd:    return reinterpret_cast<void*>(&exec_cmd);
             default: return nullptr;
             }
         }
@@ -1019,13 +1113,17 @@ namespace Step2bDxgi {
             wcscat_s(sysPath, L"\\dxgi.dll");
             dxgiSys = GetModuleHandleW(sysPath);
         }
-        HMODULE mods[2] = { dxgiMain, (dxgiSys && dxgiSys != dxgiMain) ? dxgiSys : nullptr };
+        HMODULE mods[3] = {
+            dxgiMain,
+            (dxgiSys && dxgiSys != dxgiMain) ? dxgiSys : nullptr,
+            (g_opti && g_opti != dxgiMain && g_opti != dxgiSys) ? g_opti : nullptr
+        };
         const struct { const char* name; Kind kind; } entries[] = {
             { "CreateDXGIFactory",  kCreateFac  },
             { "CreateDXGIFactory1", kCreateFac1 },
             { "CreateDXGIFactory2", kCreateFac2 },
         };
-        static HMODULE s_hookedMods[4]{};
+        static HMODULE s_hookedMods[6]{};
         for (HMODULE m : mods) {
             if (!m) continue;
             bool seen = false;
@@ -1036,9 +1134,77 @@ namespace Step2bDxgi {
             for (const auto& e : entries) {
                 if (HookFnPtr(reinterpret_cast<void*>(GetProcAddress(m, e.name)), e.kind)) ++cnt;
             }
-            char mpath[MAX_PATH] = {};
-            GetModuleFileNameA(m, mpath, MAX_PATH);
-            Logf("Step2b: hooked %d/3 DXGI factory entry points on %p (%s)", cnt, (void*)m, mpath);
+            if (cnt > 0) {
+                char mpath[MAX_PATH] = {};
+                GetModuleFileNameA(m, mpath, MAX_PATH);
+                Logf("Step2b: hooked %d/3 DXGI factory entry points on %p (%s)", cnt, (void*)m, mpath);
+            }
+        }
+    }
+
+    static bool HasPresentHooks() {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        return (g_used[kPresent] > 0 || g_used[kPresent1] > 0) && !g_scQueues.empty();
+    }
+
+    static void EnsureLateHooks(ID3D12GraphicsCommandList* cmd) {
+        if (!cmd || HasPresentHooks() || g_lateInitAttempted.exchange(true)) return;
+        ComPtr<ID3D12Device> dev;
+        if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
+
+        HMODULE sysDxgi = LoadLibraryW(L"C:\\Windows\\System32\\dxgi.dll");
+        if (!sysDxgi) return;
+        auto cf1 = reinterpret_cast<HRESULT(WINAPI*)(REFIID, void**)>(GetProcAddress(sysDxgi, "CreateDXGIFactory1"));
+        if (!cf1) return;
+
+        ComPtr<IDXGIFactory2> f2;
+        if (FAILED(cf1(IID_PPV_ARGS(&f2))) || !f2) return;
+
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> tempQ;
+        if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&tempQ))) || !tempQ) return;
+
+        const bool okEq = HookVtableSlot(tempQ.Get(), 10, kExecCmd);
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"TwoRadeonNrStep2bLateDummy";
+        RegisterClassExW(&wc);
+        HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+                                    0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+        bool okP = false, okP1 = false, okCs = false;
+        if (hwnd) {
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            sd.Width = 64; sd.Height = 64;
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.BufferCount = 2;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            sd.SampleDesc.Count = 1;
+            ComPtr<IDXGISwapChain1> sc1;
+            ++t_creating;
+            const HRESULT hr = f2->CreateSwapChainForHwnd(tempQ.Get(), hwnd, &sd, nullptr, nullptr, &sc1);
+            --t_creating;
+            if (SUCCEEDED(hr) && sc1) {
+                okP = HookVtableSlot(sc1.Get(), 8, kPresent);
+                okP1 = HookVtableSlot(sc1.Get(), 22, kPresent1);
+                ComPtr<IDXGISwapChain3> sc3;
+                if (SUCCEEDED(sc1->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3)
+                    okCs = HookVtableSlot(sc3.Get(), 38, kSetColorSpace1);
+            }
+            DestroyWindow(hwnd);
+        }
+        Logf("Step2b: late Present hook fallback (Present=%d Present1=%d SetCS=%d ExecCmd=%d)",
+             (int)okP, (int)okP1, (int)okCs, (int)okEq);
+    }
+
+    static void OnEvaluateCmd(ID3D12GraphicsCommandList* cmd) {
+        g_lastEvalCmd = cmd;
+        if (!HasPresentHooks() && !g_lateInitAttempted.load()) {
+            EnsureLateHooks(cmd);
         }
     }
 }
@@ -1070,35 +1236,167 @@ static bool IsNonGameHelperExe() {
     const char* slash = strrchr(exe, '\\');
     const char* base = slash ? (slash + 1) : exe;
     return (_stricmp(base, "REDEngineErrorReporter.exe") == 0) ||
-           (_stricmp(base, "CrashReporter.exe") == 0);
+           (_stricmp(base, "CrashReporter.exe") == 0) ||
+           (_stricmp(base, "CrashReport.exe") == 0);
 }
 
-extern "C" void InitializeASI() {
-    static bool done = false;
-    if (done) return;
-    done = true;
-    if (IsNonGameHelperExe()) return;
+static bool HasNgxD3D12Exports(HMODULE m) {
+    return m &&
+           GetProcAddress(m, "NVSDK_NGX_D3D12_CreateFeature") != nullptr &&
+           GetProcAddress(m, "NVSDK_NGX_D3D12_EvaluateFeature") != nullptr &&
+           GetProcAddress(m, "NVSDK_NGX_D3D12_ReleaseFeature") != nullptr;
+}
 
+static HMODULE FindOptiScalerHostModule() {
+    HMODULE selfMod = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(_ReturnAddress()), &g_opti);
-    if (!g_opti) g_opti = GetModuleHandleW(nullptr);
+                       reinterpret_cast<LPCWSTR>(&FindOptiScalerHostModule), &selfMod);
+
+    for (const wchar_t* name : { L"dxgi.dll", L"OptiScaler.dll", L"d3d12.dll", L"version.dll", L"winmm.dll", L"dbghelp.dll" }) {
+        HMODULE m = GetModuleHandleW(name);
+        if (m && m != selfMod && HasNgxD3D12Exports(m)) return m;
+    }
+
+    HMODULE fallback = nullptr;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                HMODULE m = reinterpret_cast<HMODULE>(me.modBaseAddr);
+                if (!m || m == selfMod) continue;
+                if (_wcsicmp(me.szModule, L"dlssnr_core.dll") == 0 ||
+                    _wcsicmp(me.szModule, L"_nvngx.dll") == 0 ||
+                    _wcsicmp(me.szModule, L"nvngx.dll") == 0) {
+                    continue;
+                }
+                if (!HasNgxD3D12Exports(m)) continue;
+                if (_wcsicmp(me.szModule, L"dxgi.dll") == 0 || _wcsicmp(me.szModule, L"OptiScaler.dll") == 0) {
+                    fallback = m;
+                    break;
+                }
+                if (!fallback) fallback = m;
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    }
+    return fallback;
+}
+
+static bool InstallAdapterCore(HMODULE hostMod, const char* entryTag, IUnknown* rfQueue, IDXGISwapChain* rfSwapchain) {
+    static std::mutex s_initMtx;
+    static std::atomic<bool> s_done{false};
+    static bool s_ready = false;
+    std::lock_guard<std::mutex> lk(s_initMtx);
+    if (s_done.load()) return s_ready;
+    if (IsNonGameHelperExe()) {
+        s_done.store(true);
+        s_ready = true;
+        return true;
+    }
+
+    g_opti = hostMod ? hostMod : GetModuleHandleW(nullptr);
     CoreSetRuntimeBaseModule(g_opti);
     g_realDispatchFn = reinterpret_cast<void*>(&RealNgxDispatchTrampoline);
 
     EnsureBaseDir();
     char modPath[MAX_PATH] = {};
     GetModuleFileNameA(g_opti, modPath, MAX_PATH);
-    Logf("InitializeASI: g_opti=%p (%s) baseDir=%s", (void*)g_opti, modPath, g_baseDir);
+    Logf("%s: g_opti=%p (%s) baseDir=%s", entryTag, (void*)g_opti, modPath, g_baseDir);
 
     const MH_STATUS init = MH_Initialize();
     if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
-        Logf("InitializeASI: MH_Initialize failed: %s", MH_StatusToString(init));
-        return;
+        Logf("%s: MH_Initialize failed: %s", entryTag, MH_StatusToString(init));
+        s_done.store(true);
+        s_ready = false;
+        return false;
     }
 
     const bool ok = HookExport("NVSDK_NGX_D3D12_CreateFeature",   reinterpret_cast<void*>(&hk_create),  reinterpret_cast<void**>(&g_realCreate)) &&
                     HookExport("NVSDK_NGX_D3D12_EvaluateFeature", reinterpret_cast<void*>(&hk_evaluate), reinterpret_cast<void**>(&g_realEval)) &&
                     HookExport("NVSDK_NGX_D3D12_ReleaseFeature",  reinterpret_cast<void*>(&hk_release), reinterpret_cast<void**>(&g_realRelease));
-    Logf("InitializeASI: D3D12 NGX hooks %s", ok ? "READY" : "FAILED");
+    Logf("%s: D3D12 NGX hooks %s", entryTag, ok ? "READY" : "FAILED");
     Step2bDxgi::Install();
+    if (rfQueue && rfSwapchain) {
+        Step2bDxgi::AdoptSwapChain(rfQueue, rfSwapchain);
+    }
+    s_done.store(true);
+    s_ready = ok;
+    return ok;
+}
+
+extern "C" void InitializeASI() {
+    HMODULE caller = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller);
+    InstallAdapterCore(caller, "InitializeASI", nullptr, nullptr);
+}
+
+// ---- REFramework Native Plugin Entry Points (REFramework API v1.x) ----
+struct TwoRadeonNrRfPluginVersion {
+    int major;
+    int minor;
+    int patch;
+    const char* game_name;
+};
+
+struct TwoRadeonNrRfRendererData {
+    int renderer_type;   // 0 = D3D11, 1 = D3D12
+    void* device;
+    void* swapchain;
+    void* command_queue;
+};
+
+struct TwoRadeonNrRfPluginInitParam {
+    const void* reframework_module;
+    const TwoRadeonNrRfPluginVersion* version;
+    const void* functions;
+    const TwoRadeonNrRfRendererData* renderer_data;
+};
+
+static bool TryExtractRfD3D12(const void* rawParam, IUnknown** outQueue, IDXGISwapChain** outSc) {
+    *outQueue = nullptr;
+    *outSc = nullptr;
+    if (!rawParam) return false;
+    __try {
+        const auto* p = reinterpret_cast<const TwoRadeonNrRfPluginInitParam*>(rawParam);
+        const auto* rd = p->renderer_data;
+        if (!rd || rd->renderer_type != 1 || !rd->swapchain || !rd->command_queue) return false;
+        ID3D12CommandQueue* q = nullptr;
+        IDXGISwapChain* sc = nullptr;
+        IUnknown* qUnk = reinterpret_cast<IUnknown*>(rd->command_queue);
+        IUnknown* scUnk = reinterpret_cast<IUnknown*>(rd->swapchain);
+        if (FAILED(qUnk->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&q))) || !q) return false;
+        if (FAILED(scUnk->QueryInterface(__uuidof(IDXGISwapChain), reinterpret_cast<void**>(&sc))) || !sc) {
+            q->Release();
+            return false;
+        }
+        *outQueue = q;
+        *outSc = sc;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+extern "C" void reframework_plugin_required_version(TwoRadeonNrRfPluginVersion* version) {
+    if (!version) return;
+    version->major = 1;
+    version->minor = 0;
+    version->patch = 0;
+    version->game_name = nullptr;
+}
+
+extern "C" bool reframework_plugin_initialize(const void* param) {
+    if (IsNonGameHelperExe()) return true;
+    HMODULE hostMod = FindOptiScalerHostModule();
+    IUnknown* rfQueue = nullptr;
+    IDXGISwapChain* rfSc = nullptr;
+    const bool hasRfD3D12 = TryExtractRfD3D12(param, &rfQueue, &rfSc);
+    const bool ok = InstallAdapterCore(hostMod, "InitializeREFramework", rfQueue, rfSc);
+    if (rfQueue) rfQueue->Release();
+    if (rfSc) rfSc->Release();
+    Logf("InitializeREFramework: hostMod=%p hasRfD3D12=%d ok=%d", (void*)hostMod, (int)hasRfD3D12, (int)ok);
+    return ok;
 }

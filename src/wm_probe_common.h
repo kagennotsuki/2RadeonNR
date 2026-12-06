@@ -8,8 +8,8 @@ constexpr unsigned limit = 300, width = 1024, height = 32, inset = 32;
 constexpr unsigned screen_w = 3840, screen_h = 2160;
 constexpr unsigned x0 = screen_w - width - inset, y0 = screen_h - height - inset;
 constexpr ULONGLONG duration = 30000;
-constexpr char arm_env[] = "COGPU_WMTEST_20261111_START";
-constexpr char stop_env[] = "COGPU_WMTEST_20261111_STOP";
+constexpr char arm_env[] = "TWO_RADEON_NR_WMTEST_20261111_START";
+constexpr char stop_env[] = "TWO_RADEON_NR_WMTEST_20261111_STOP";
 constexpr char switch_file[] = "xess_proxy.watermark-test.txt";
 
 inline bool Enabled(const char* dir) {

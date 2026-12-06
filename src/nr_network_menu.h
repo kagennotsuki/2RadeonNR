@@ -12,7 +12,7 @@ struct NrNetworkMenuState {
     bool motionWithoutDepth = true;
     bool memoryGuard = false;
     bool validStatus = false;
-    CoGpuNrStatus status{};
+    TwoRadeonNrStatus status{};
 };
 
 static constexpr const char* kNrModels010[] = {
@@ -49,9 +49,11 @@ static NrNetworkMenuState ReadNrNetworkMenu(bool updated) {
     if (!IniReadAll(ModuleDir() + "dlssnr-amd.ini", ini)) return s;
     const auto layers = [&](const char* section, const char* key, int fallback) {
         if (!IniGetValue(ini, section, key, value)) return fallback;
-        static constexpr const char* words[] = {"quality", "balanced", "performance", "ultra performance"};
-        for (int i = 0; i < 4; ++i)
+        static constexpr const char* words[] = {"quality", "balanced", "performance", "ultra performance", "experimental ultra performance"};
+        for (int i = 0; i < 5; ++i)
             if (_stricmp(value.c_str(), words[i]) == 0 || value == std::to_string(i)) return i;
+        if (_stricmp(value.c_str(), "experimental") == 0 || _stricmp(value.c_str(), "experimental ultra") == 0 ||
+            _stricmp(value.c_str(), "ultra-new") == 0) return 4;
         return fallback;
     };
     const auto flag = [&](const char* key, bool fallback) {
@@ -92,7 +94,7 @@ static void DrawNrNetworkMenu(Combo combo, Checkbox checkbox, Slider slider, Not
         s = ReadNrNetworkMenu(updated);
     }
     if (updated) {
-        CoGpuNrStatus status{};
+        TwoRadeonNrStatus status{};
         if (NgxBackendGetCoreStatus(status)) {
             s.status = status;
             s.validStatus = true;
@@ -102,7 +104,7 @@ static void DrawNrNetworkMenu(Combo combo, Checkbox checkbox, Slider slider, Not
             snprintf(line, sizeof(line), "实际模型: %s　请求: %s%s",
                      s.status.running[0] ? s.status.running : "等待首帧",
                      s.status.requested[0] ? s.status.requested : "—",
-                     (s.status.flags & kCoGpuNrBuilding) ? "（构建中）" : "");
+                     (s.status.flags & kTwoRadeonNrBuilding) ? "（构建中）" : "");
             note(line);
             if (s.status.reason[0]) note(s.status.reason);
         }
@@ -118,30 +120,35 @@ static void DrawNrNetworkMenu(Combo combo, Checkbox checkbox, Slider slider, Not
     if (combo("NR 网络模型", m, modelLabels, 4) && m >= 0 && m < 4 &&
         put("Network", "Model", models[m])) s.model = m;
 
-    static constexpr const char* levels[] = {"质量 (Quality)", "均衡 (Balanced)", "性能 (Performance)", "超级性能 (Ultra Performance)"};
-    static constexpr const char* smallLevels[] = {"质量 (Quality)", "性能 (Performance)", "超级性能 (Ultra Performance)"};
-    static constexpr int smallValues[] = {0, 2, 3};
+    static constexpr const char* levels[] = {
+        "质量 (Quality)", "均衡 (Balanced)", "性能 (Performance)", "超级性能 (Ultra Performance)",
+        "实验版超级性能 (7000系 20261204-ultra-new)"};
+    static constexpr const char* smallLevels[] = {
+        "质量 (Quality)", "性能 (Performance)", "超级性能 (Ultra Performance)",
+        "实验版超级性能 (7000系 20261204-ultra-new)"};
+    static constexpr int smallValues[] = {0, 2, 3, 4};
+    static constexpr int smallModelId[] = {3, 7, 8, 10};
     if (updated && s.model == 0) {
-        if (s.validStatus && (s.status.flags & kCoGpuNrRdn3)) {
-            note("FP8 轻量优化版：当前显卡支持质量档 (Quality)。");
-        } else {
-            int level = s.smallLayers == 3 ? 2 : s.smallLayers == 2 ? 1 : 0;
-            if (combo("FP8 优化档位", level, smallLevels, 3) && level >= 0 && level < 3) {
-                const int modelId = level == 0 ? 3 : level == 1 ? 7 : 8;
-                if (s.validStatus && (s.status.unavailableModels & (1u << modelId))) {
-                    note("该档位不可用，请查看模型状态或内核日志。");
-                } else if (put(models[0], "Layers", std::to_string(smallValues[level]))) {
-                    s.smallLayers = smallValues[level];
-                }
+        int level = s.smallLayers == 4 ? 3 : s.smallLayers == 3 ? 2 : s.smallLayers == 2 ? 1 : 0;
+        if (combo("FP8 优化档位", level, smallLevels, 4) && level >= 0 && level < 4) {
+            const int modelId = smallModelId[level];
+            if (s.validStatus && (s.status.unavailableModels & (1u << modelId))) {
+                note(level == 3 && !(s.status.flags & kTwoRadeonNrRdn3)
+                         ? "实验版超级性能仅适用于 7000 系 (RDNA3)，9000 系请使用超级性能。"
+                         : "该档位不可用，请查看模型状态或内核日志。");
+            } else if (put(models[0], "Layers", std::to_string(smallValues[level]))) {
+                s.smallLayers = smallValues[level];
             }
         }
     }
     if (s.model == 2) {
         int level = s.silverLayers;
-        static constexpr int silverModelId[] = {4, 2, 5, 6};
-        if (combo("Silver 优化档位", level, levels, 4) && level >= 0 && level < 4) {
+        static constexpr int silverModelId[] = {4, 2, 5, 6, 9};
+        if (combo("Silver 优化档位", level, levels, 5) && level >= 0 && level < 5) {
             if (updated && s.validStatus && (s.status.unavailableModels & (1u << silverModelId[level]))) {
-                note("该档位不可用，请查看模型状态或内核日志。");
+                note(level == 4 && !(s.status.flags & kTwoRadeonNrRdn3)
+                         ? "实验版超级性能仅适用于 7000 系 (RDNA3)，9000 系请使用超级性能。"
+                         : "该档位不可用，请查看模型状态或内核日志。");
             } else if (put(updated ? models[2] : "Network", updated ? "Layers" : "OptimizedLayers",
                            std::to_string(level))) {
                 s.silverLayers = level;
@@ -160,7 +167,7 @@ static void DrawNrNetworkMenu(Combo combo, Checkbox checkbox, Slider slider, Not
         if (checkbox(label, checked) && put("Network", key, checked ? "1" : "0")) target = checked;
     };
     flag("风格后分级", "Style Grade", s.styleGrade);
-    if (updated && s.styleGrade && s.validStatus && (s.status.flags & kCoGpuNrRdn4))
+    if (updated && s.styleGrade && s.validStatus && (s.status.flags & kTwoRadeonNrRdn4))
         flag("风格后分级加速 (RDNA4)", "Style Grade Acceleration", s.styleAcceleration);
     flag("历史采样仅用当前像素动态矢量（重启生效）", "Motion Without Depth", s.motionWithoutDepth);
     if (NgxBackendHasOutputStatus()) flag("显存保护 (低显存防爆)", "Memory Guard", s.memoryGuard);

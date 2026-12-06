@@ -42,19 +42,24 @@
 #include <sys/stat.h>
 #include "b_ui_trace.h"
 #include "nr_hotkeys.h"
+#include "nr_input_capture.h"
 #include "wm_probe_common.h"
 #include "../third_party/optiscaler-plugin-sdk/optiscaler_plugin.h"
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::high_resolution_clock;
 
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
 static ID3D12Device* g_vkExternalWorkerDevice = nullptr;
 static std::atomic<bool> g_vkBVisible{false};
 // Bit 0 is permission to present. Higher bits change on every permission transition.
 static std::atomic<UINT64> g_vkBPresentGate{1};
 static thread_local bool g_vkOnWorkerThread = false;
 static UINT64 g_vkBLastPresentedGate = 0; // Worker-owned, or reset while paused.
+static std::atomic<ULONGLONG> g_vkBLastFreshPresent{0};
+static ULONGLONG g_vkBPresentRetryAfter = 0;
+static ULONGLONG g_vkBNextPresentSample = 0;
+static std::optional<UINT> g_vkBLastOccludedPresentCount;
 static UINT64 g_vkBMenuFence = 0;
 static std::atomic<int> g_vkMenuWheel{0};
 static bool VkStandaloneMenuDrawB(ID3D12GraphicsCommandList*, ID3D12Resource*);
@@ -68,10 +73,10 @@ static HMODULE g_self = nullptr, g_runtimeBaseMod = nullptr;
 extern "C" void CoreSetRuntimeBaseModule(HMODULE mod) { g_runtimeBaseMod = mod; }
 static FILE* g_log = nullptr;
 static volatile bool g_nrOn = false;
-#ifdef COGPU_VULKAN_WORKER
-static CoGpuHotkeyState g_hotkeys{true};
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+static TwoRadeonNrHotkeyState g_hotkeys{true};
 #else
-static CoGpuHotkeyState g_hotkeys{false};
+static TwoRadeonNrHotkeyState g_hotkeys{false};
 #endif
 static bool g_disabled = false;
 static ComPtr<ID3D12Resource> g_fedTex[8];   // ≥ K（K 上限 8）
@@ -96,7 +101,7 @@ static bool g_cpuIn = false;   // xess_proxy.cpuin.txt=1 → 强制 CPU 回读�
 static ComPtr<ID3D12Resource> g_xHdrUp;  // 头部上传缓冲
 static const UINT64 XHDR = 512;
 
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
 static std::atomic<bool> g_menuOpen{false};
 #else
 static volatile bool g_menuOpen = false;
@@ -292,9 +297,19 @@ static void StageBtLogLine(const char* line) {
     g_btLogUsed += bytes;
     g_btLogBatch[g_btLogUsed++] = '\n';
 }
+static std::string NormalizeStorageDir(std::string dir) {
+    if (dir.size() > 11) {
+        const char* tail = dir.c_str() + (dir.size() - 11);
+        if (_stricmp(tail, "\\_storage_\\") == 0 || _stricmp(tail, "/_storage_/") == 0 ||
+            _stricmp(tail, "\\_storage_/") == 0 || _stricmp(tail, "/_storage_\\") == 0) {
+            dir.resize(dir.size() - 10);
+        }
+    }
+    return dir;
+}
 static std::string ModuleDir() {
     char p[MAX_PATH] = { 0 };
-#ifdef COGPU_ASI_BUILD
+#ifdef TWO_RADEON_NR_ASI_BUILD
     HMODULE dirMod = g_runtimeBaseMod;
 #else
     HMODULE dirMod = g_self;
@@ -302,7 +317,7 @@ static std::string ModuleDir() {
     DWORD n = GetModuleFileNameA(dirMod, p, MAX_PATH);
     if (!n) return std::string();
     std::string s(p); size_t q = s.find_last_of("\\/");
-    return (q == std::string::npos) ? std::string() : s.substr(0, q + 1);
+    return (q == std::string::npos) ? std::string() : NormalizeStorageDir(s.substr(0, q + 1));
 }
 static bool ReadDiagFlagFile(const std::string& path, bool& outOn, FILETIME& outFt) {
     WIN32_FILE_ATTRIBUTE_DATA fad{};
@@ -668,13 +683,14 @@ static const UINT kSrvA2Mv      = kSrvCount4 + 5u;   // dedicated A2 MV scratch,
 static const UINT kSrvDepCur    = kSrvCount4 + 6u;   // current frame depth SRV
 static const UINT kSrvDepPacked = kSrvCount4 + 7u;   // packed depth (kNetW x kNetH R32F) UAV
 static const UINT kSrvA2Dep     = kSrvCount4 + 8u;   // dedicated A2 depth scratch UAV
+static const UINT kSrvRrGuides  = kSrvA2Dep + 1u;     // four descriptors per Present command list
 static volatile int  g_kDelay = 3;                // 呈现延迟（帧），固定 3
 static const int     kFeedLag = 2;                // 喂帧滞后（结构固定）
 #include <memory>
 #include "adapter_frame_desc.h"
 static volatile bool g_kDelayAuto = true;         // 保留字段：现在不再改 kDelay
 
-// ---------------- backend select: lmxxf (default) / NGX feature 18 ----------------
+// ---------------- backend select: NGX feature 18 ----------------
 // Only when xess_proxy.backend.txt says "ngx". Missing file or anything else = today's behaviour.
 // The backend itself lives in ngx_f18_backend.cpp (load + hand over textures + Evaluate).
 #include "nr_core_extensions.h"
@@ -745,6 +761,10 @@ static bool  g_fastNeutralLive  = false;
 static constexpr bool g_backendNgx = true;
 static std::atomic<bool> g_keepBOverlayUnfocused{false};
 static volatile LONG  g_c4On = 0;                   // xess_proxy.c4.txt = 1 才跑（ProxyExecute init 读一次）
+static bool           g_c4CfgExplicit = false;
+static bool           g_r28CfgExplicit = false;
+static bool           g_queueHookCfgExplicitOff = false;
+static std::atomic<bool> g_c4HandoffSeen{false};
 // ---------------- worker ----------------
 enum NgxBatch { NgxEval, NgxReadback, NgxCompose, NgxBatchCount };
 static constexpr DWORD kWorkerWaitMs = 300;
@@ -752,7 +772,7 @@ struct Worker {
     std::thread th; std::mutex m; std::condition_variable cv; std::condition_variable cvOut;
     std::condition_variable pausedCv;
     bool pauseReq = false, pausedAck = false, exited = false;
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     bool overlayUpdate = false;
 #endif
     std::vector<uint8_t> inBuf, outBuf;
@@ -774,7 +794,9 @@ struct Worker {
     HANDLE waitEvent = nullptr;
     UINT64 waitEventFv = 0;  // A timeout does not cancel SetEventOnCompletion's registration.
     ~Worker() {
-        if (waitEvent) CloseHandle(waitEvent);
+        quit = true;
+        if (th.joinable()) th.detach();
+        if (waitEvent) { CloseHandle(waitEvent); waitEvent = nullptr; }
     }
     ComPtr<ID3D12Fence> fe; UINT64 fv = 0;
     ComPtr<ID3D12Fence> xferFe;   // 跨卡共享围栏
@@ -806,6 +828,7 @@ struct Worker {
     bool detDispatchLogged = false;
 };
 static Worker g_worker;
+static NrInputCapture::Window g_inputCaptureWindow;
 struct HdrHistorySettings { int curve, exposureSource, histogram; };
 static HdrHistorySettings WorkerHdrSettings();
 static char g_statusLine[256] = { 0 };   // 运行时自报状态（GetStatus），菜单里显示
@@ -853,6 +876,7 @@ static thread_local int         g_tlDecodeWaitEnqueued = -1;  // -1=unknown / 0=
 
 // ============ G0 探针：UIGate 观察全局状态（只读，无日志输出于此） ============
 static volatile LONGLONG  g_g0LastTick  = 0;      // 上次 ProxyExecute 调用 tick（只走 InterlockedExchange64）
+static std::atomic<bool>  g_proxyInitializing{false}; // 首次 BuildResources/WorkerInit 期间暂停 UI 空档误判
 static volatile LONGLONG  g_g0Seq       = 0;      // 调用序列号（InterlockedIncrement64；读侧不读清）
 static volatile LONGLONG  g_g0MaxIv     = 0;      // 本秒最大间隔 ms（入口 CAS 原子 max；热键线程读清）
 static volatile LONGLONG  g_g0Count     = 0;      // 本秒调用计数（热键线程读清）
@@ -1056,7 +1080,7 @@ static bool WorkerAllocNetResources() {
 
 static bool WorkerInit(ID3D12Device* gameDev) {
     Worker& W = g_worker;
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (g_vkExternalWorkerDevice) {
         if (!gameDev || g_vkExternalWorkerDevice == gameDev) return false;
         W.dev = g_vkExternalWorkerDevice;
@@ -1179,7 +1203,7 @@ static bool WorkerInit(ID3D12Device* gameDev) {
             dc.Description, dc.DeviceId,
             (unsigned)dc.AdapterLuid.HighPart, (unsigned)dc.AdapterLuid.LowPart);
     }
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     }
 #endif
     D3D12_COMMAND_QUEUE_DESC qd{};
@@ -1197,7 +1221,7 @@ static bool WorkerInit(ID3D12Device* gameDev) {
             return false;
         }
     }
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (FAILED(W.dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
                                   IID_PPV_ARGS(W.fe.GetAddressOf())))) return false;
 #else
@@ -1269,7 +1293,7 @@ struct BformSlotTag {
 };
 static BformSlotTag g_slotTag[K];
 static std::atomic<AdapterFloat2> g_bLegacyGuideMvScale[K]{};
-// ===== r28 块1（2026-11-16）：票据环数据结构（r28-实施拆分 §3.1）。块1 只建结构，不参与运行；块2 起使用 =====
+// ===== r28 票据环数据结构 =====
 enum : uint8_t { R_FREE = 0, R_RESV, R_COLW, R_READY, R_LEASED, R_RETIRING, R_SEALED };
 // gate = epoch:16 | gen:8 | state:8，一次 32 位 CAS 完成状态迁移
 struct R28Slot {
@@ -1299,7 +1323,7 @@ static volatile LONG g_r28CntNoComp   = 0;   // B：有同代新 READY，但生�
 static volatile LONG g_r28CntReclaimReady = 0; // A：成功回收已完成且可替代的 READY
 static volatile LONG g_r28CntAckWater = 0;   // B：RETIRING→FREE 累计水位
 static volatile LONG g_r28CntDevRem   = 0;   // B：fence UINT64_MAX（设备移除）
-// r28 块4 计数（提前到此块，供 R28ReadCfg/:1299 和 R28PublishStats/:1436 使用；HIT-1 修复前向引用）
+// r28 MV 计数
 static volatile LONG g_r28MvEn        = 1;   // r28.txt 第二个数：1=拷 MV（默认）；0=mvOk 恒 0
 static volatile LONG g_r28CntMvOkZero = 0;   // B 端 mvOk=0 次数计数
 // 2026-11-19 mvpair：MV 暂存入槽的"提交身份配对"计数（R28TK 行尾 mvPair 段打印；定义/用法检索 MvPair）
@@ -1314,7 +1338,6 @@ static volatile LONG g_mvPairCntC4Rej   = 0;   // C4 开启 MV 却无有效源 /
 static volatile LONG g_mvPairCntWaitFail = 0;  // C4 有围栏但设备移除或 Wait 失败
 static volatile LONG g_mvPairDeepMode   = 0;   // 0=未定（深比对开）/ 1=浅比对已证实（深比对关）/ 2=已确认深命中 / 3=淘汰后恢复深比对（2、3 都保持开启）
 static volatile LONG g_r28LastUiEp    = -1;  // 被动 epoch bump（D6=B）：上次检测到的 g_uiState.epoch
-// 块1 影子记账（A 侧，present 线程单写；B worker 只用 Interlocked 读来打汇总行）。与上面块2 的真实字段分开，互不影响。
 static bool g_bpReady = false;
 static bool g_bpFailed = false;
 // 答案交付（按形态分路）：A 形态在 worker 内等落地并当场交付；B 形态整段跳过
@@ -1328,15 +1351,12 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive = false
 static void BformPresentShow(bool show);
 
 // =====================================================================================
-// 【UI 自动开关 v4 · B0 基础设施】声明与全局状态
-//   设计：E:\AI\多角色编排\04_证据\runs\run-20261105-1822\ui-auto-switch-design-v4-lead-20261114.md
-//   本节标号 P1..P23 对应设计 §9.1 的修改点；实现顺序 B0→B1/B3/B4→B2→B5→B6。
-//   三条硬约束（设计 §1.2）：
+// 【UI 自动开关状态机】声明与全局状态
+//   三条硬约束：
 //     ① 原子发布：整个 UiGateStatePacket 由 SRWLOCK 保护（独占写 / 共享读），不分步 CAS；
 //     ② 租约配对：游戏线程每帧 +1，UiGateAutoLeave 析构时 -1（RAII 覆盖所有 return 路径）；
 //     ③ 令牌完整：BformSlotTag 的 epoch + attempt + frame 三字段都校验。
-//   默认【完全直通】：xess_proxy.uigate.txt 不存在或 mode=0 时 g_uiFeatureOn=0，
-//   UiGateEnter 只做一对 Interlocked ±1，其余行为与旧版一模一样（不影响现役配置）。
+//   默认直通：xess_proxy.uigate.txt 不存在或 mode=0 时 g_uiFeatureOn=0。
 // =====================================================================================
 enum UiGateState {
     UIG_OFF = 0,    // 功能关闭（NR 不走我们的链，直通 real()）
@@ -1347,9 +1367,7 @@ enum UiGateState {
     UIG_STARTING    // 正在启动（预热 primeLeft 帧）
 };
 
-// 状态包（唯一原子发布单元）。字段与设计 §2.3 一一对应，
-// 另加 minFrame：设计 §4.3 消费端用 snap.minFrame 做 frame 下限校验，但 §2.3 漏列了该字段
-// （两处不自洽）；这里补上，STARTING 时写入当前帧号，让上一代的旧令牌整体过期。
+// 状态包（唯一原子发布单元）；minFrame 为本代允许的最小帧号下限，用于让上一代旧令牌整体过期。
 struct UiGateStatePacket {
     LONG   state;       // UiGateState
     UINT   epoch;       // 换代计数（STOPPING / STARTING / F10 / 热更新时 ++）
@@ -1378,22 +1396,9 @@ static volatile LONG g_uiResumeCoolMs = 2000; // STOPPED → STARTING 冷却（�
 static volatile LONG g_uiDrainWarnMs  = 3000; // 排空告警/边界等待上限（设计 §5.2：3 秒）
 static volatile LONG g_uiPrimeFrames  = 4;    // 预热帧数（设计 §5.3：4 帧）
 
-// ===== v4fix2：B 出画「身份」传播 + 单一显示闸门（2077 B 形态退出 UI 闪旧画面）=====
-// 现场证据（xess_proxy.log）：「UI closed, STOPPED -> STARTING」紧跟「Overlay shown(desired=1)」
-//   再紧跟「Priming 1/4」——说明覆盖层是在 STARTING（还没有任何新帧）时就被挂上的，
-//   贴上去的是进 UI 前最后一帧（旧交换链内容），于是 UI 一关先闪一下冻结旧画面。
-// 根因两层：
-//   ① ProxyExecute 热路径每帧 BformPresentShow(stage>=6 && bpReady && UiGateAllowsNr()) 抢先显示，
-//      而 UiGateAllowsNr 有意放行 STARTING（不放行会饿死预热）；
-//   ② OnPresentSuccess 对【每一次】Present 成功都递减 primeLeft，不校验该帧是不是"有效新帧"，
-//      所以 4 帧预热没有任何内容语义。
-// 修法（加强版 A）：
-//   ① 热路径只许 Hide；Show 只有一条出路 → OnPresentSuccess → OverlayGateTick；
-//   ② BformBDecode 成功时把槽位身份（epoch/attempt/frame）发布出来并推进解码序号；
-//   ③ 只有"有效新 epoch 新帧"的 B present 才推进 primeLeft；
-//   ④ 预热完成后武装闸门，再等【下一次】同 epoch 有效 B present 且其出画 fence 已落地
-//      （非阻塞轮询，天然多留一帧 compositor 裕量），然后重读 state/epoch/NR/stage/窗口再 ApplyOverlay；
-//   ⑤ 边界：UI 打开/关闭/排空/硬错/F10 一律取消 pending；全程有兜底期限，绝不无界等待。
+// ===== B 出画身份传播 + 单一显示闸门 =====
+//   热路径只许 Hide；Show 经 OnBPresentSuccess -> OverlayGateTick，仅在同 epoch 有效新帧
+//   完成预热且出画 fence 落地后才 ApplyOverlay，避免退出 UI 时闪出旧交换链冻结画面。
 static volatile LONG     g_bDecSeq = 0;            // 有效解码序号（令牌通过且是新帧才 ++）
 static volatile LONG     g_bDecFrame = -1;         // 最近一次有效解码的槽位帧号
 static volatile LONG     g_bDecEpoch = -1;         // 最近一次有效解码的槽位 epoch
@@ -1503,7 +1508,7 @@ static std::atomic<UINT> g_scOutputHdr{0};
 static std::atomic<float> g_scWindowsWhiteNits{0.0f};
 // Verbatim Windows SDR white level query from DLSSNR-AMD 0.1.0-hotfix (MIT, Copyright (c) 2026 mochizuki0323)
 // windows/src/pe/nr_asi_main.cpp:1894-1923
-static float CoGpuQueryWindowsSdrWhiteByDevice(const wchar_t* deviceName) {
+static float TwoRadeonNrQueryWindowsSdrWhiteByDevice(const wchar_t* deviceName) {
     if (!deviceName || !deviceName[0]) return 0.0f;
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
@@ -1618,6 +1623,7 @@ static void R28ReadCfg() {
     }
     fclose(f);
     if (!ok) { Log("R28CFG: xess_proxy.r28.txt 首行 \"%s\" 不是 0~2 的整数，按 0（旧路径）", b); return; }
+    g_r28CfgExplicit = true;
     if (v == 0) return;
     InterlockedExchange(&g_r28Mode, v);
     Log("R28CFG: r28=%ld mvEn=%ld", v, (long)InterlockedCompareExchange(&g_r28MvEn, 0, 0));
@@ -2209,9 +2215,19 @@ static ID3D12Resource* RecordDetailStability(Worker& W, ID3D12Resource* input, I
     return W.detOut.Get();
 }
 
+static void QueueWorkerFrame(int frame, int slot) {
+    std::lock_guard<std::mutex> lock(g_worker.m);
+    g_worker.inIndex = slot;
+    g_worker.inFrame = frame;
+    g_worker.f9Dispatch = frame;
+    g_worker.hasIn = true;
+    g_worker.cv.notify_one();
+}
+
 static void WorkerMain() {
     Worker& W = g_worker;
-#ifdef COGPU_VULKAN_WORKER
+    NrInputCapture::Recorder inputCapture(std::filesystem::path(ModuleDir()) / "dlssnr-amd-capture", Log);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     g_vkOnWorkerThread = true;
 #endif
     UINT lastHdrRebuildGen = g_bHdrRebuildGen.load(std::memory_order_acquire);
@@ -2219,20 +2235,20 @@ static void WorkerMain() {
         int idx = -1, frameId = -1;
         for (;;) {
             bool needPause = false, haveJob = false;
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
             bool updateOverlay = false;
 #endif
             {
                 std::unique_lock<std::mutex> lk(W.m);
                 if (!W.pauseReq) W.cv.wait(lk, [&] {
                     return W.quit || W.pauseReq || W.hasIn
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
                         || W.overlayUpdate
 #endif
                         ;
                 });
                 if (W.quit) break;
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
                 updateOverlay = W.overlayUpdate;
                 W.overlayUpdate = false;
 #endif
@@ -2243,7 +2259,7 @@ static void WorkerMain() {
                     haveJob = true;
                 }
             }
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
             if (updateOverlay) ApplyOverlay();
 #endif
             if (needPause) {
@@ -2543,7 +2559,7 @@ static void WorkerMain() {
                 (preHistory != lastPreHistory || newNoise != lastNewNoise || postHistory != lastPostHistory);
             const bool ilPresetChanged = fastEffWant == FastPasses::kInterleaved && fastCfg.ilPreset != lastIlPreset;
             NgxBackendSetTemporalControls(preHistory, postHistory, newNoise);
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
             const UINT64 resetToken = g_vkModeResetSeq.load(std::memory_order_acquire);
             const bool modeReset = resetToken != g_vkModeResetAckSeq.load(std::memory_order_relaxed);
             const bool doNgxReset = (W.processed.load(std::memory_order_relaxed) < 3 || ppChangedReset ||
@@ -2559,9 +2575,9 @@ static void WorkerMain() {
                     Log("NR-RESET: stale idle >250ms");
                 }
             }
-            const bool useCogpuDetailStability = !upstreamProcessing &&
+            const bool useTwoRadeonNrDetailStability = !upstreamProcessing &&
                 g_detailStability.load(std::memory_order_relaxed);
-            if (doNgxReset || !useCogpuDetailStability) W.detHistValid = false;
+            if (doNgxReset || !useTwoRadeonNrDetailStability) W.detHistValid = false;
             ID3D12Resource* ngxColorIn = usePqNgx ? W.colorPq.Get() : (useFp16Ngx ? W.colorFp16.Get() : W.color.Get());
             ID3D12Resource* ngxFeedIn = ngxColorIn;
             bool fastPreDone = false;
@@ -2627,6 +2643,18 @@ static void WorkerMain() {
                 hdrPayload.flags |= NrProcessing::kHdrIsHdr;
                 if (curHdrMode == 2) hdrPayload.flags |= NrProcessing::kHdrPqConvert;
             }
+            std::optional<NrInputCapture::Frame> captureFrame;
+            if (!skipEval && ensureOk) {
+                const auto captureNow = GetTickCount64();
+                const auto captureStart = g_inputCaptureWindow.ActiveStart(captureNow);
+                if (captureStart) {
+                    const auto inputState = ngxFeedIn != ngxColorIn ? D3D12_RESOURCE_STATE_COMMON
+                        : usePqNgx ? W.ngxColPqState
+                        : useFp16Ngx ? W.ngxColFp16State : W.ngxColState;
+                    captureFrame = inputCapture.Record(W.dev.Get(), W.cl.Get(), ngxFeedIn, inputState,
+                                                       captureStart, captureNow);
+                }
+            }
             const bool evalOk = !skipEval && ensureOk && NgxBackendEval(
                 W.cl.Get(), ngxFeedIn, ngxMvIn, evalDepth, kNetW, kNetH, doNgxReset, depInv,
                 W.ngxMvX, W.ngxMvY, evalSlot, upstreamProcessing ? &processingFrame : nullptr,
@@ -2666,6 +2694,7 @@ static void WorkerMain() {
             }
             const bool submittedEval = SubmitNgxBatch(W, NgxEval, "eval");
             if (!submittedEval) { NrHardFail("B1: NGX eval signal failed"); break; }
+            if (captureFrame) inputCapture.Submitted(std::move(*captureFrame), W.fe.Get(), W.fv);
             if (!skipEval || missingRequiredBMotion) {
                 const unsigned live = processingMode | (curHdrMode != 0 ? kProcessingHdr : 0u) |
                     (produced ? kProcessingRunning : 0u);
@@ -2673,7 +2702,7 @@ static void WorkerMain() {
                     Log("NR-PROCESSING: request=%u mode=%u form=B hdr=%d produced=%d",
                         unsigned(processing.mode), unsigned(processingMode), curHdrMode, int(produced));
             }
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
             if (produced && modeReset) g_vkModeResetAckSeq.store(resetToken, std::memory_order_release);
 #endif
             if (produced) {
@@ -2702,9 +2731,9 @@ static void WorkerMain() {
                 static int nb = 0;
                 if ((nb++ % 120) == 0) Log("NGX: no answer this frame (ensure=%d eval=%d)", (int)ensureOk, (int)evalOk);
             } else if (bPrep) {
-                if (wantFastPost || useCogpuDetailStability) {
+                if (wantFastPost || useTwoRadeonNrDetailStability) {
                     if (!ResetNgxBatch(W, NgxReadback, "b-post")) continue;
-                    if (useCogpuDetailStability) po = RecordDetailStability(W, ngxFeedIn, po, doNgxReset);
+                    if (useTwoRadeonNrDetailStability) po = RecordDetailStability(W, ngxFeedIn, po, doNgxReset);
                     if (wantFastPost) {
                         fastPostOk = g_fastEngine.RecordPost(
                             W.cl.Get(), ngxColorIn, useFp16Ngx ? W.ngxColFp16State : W.ngxColState,
@@ -2736,6 +2765,14 @@ static void WorkerMain() {
                     BformPresentShow(false);
                 } else {
                     const int slot = lastCompSlot ^ 1;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    const UINT64 presentRead = (std::max)(g_bCompStamp[slot].lastPresentFv,
+                        upscale ? g_bUpLastPresentFv : UINT64(0));
+                    // Let a busy presentation queue cost a B frame instead of adding
+                    // a wait on that queue to the neural worker.
+                    if (presentRead && g_bpFe && g_bpFe->GetCompletedValue() < presentRead)
+                        continue;
+#endif
                     if (!ResetNgxBatch(W, NgxCompose, "compose")) continue;
                     BformDiagReadback(W);
                     if (!BformWaitPresentReads(W, slot, upscale)) {
@@ -2754,7 +2791,7 @@ static void WorkerMain() {
                     if (recorded) {
                         if (!SubmitNgxBatch(W, NgxCompose, "compose")) { NrHardFail("B1: NGX compose signal failed"); break; }
                         const UINT64 composeFv = W.ngx[NgxCompose].lastFv;
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
                         g_vkBComposeFence.store(composeFv, std::memory_order_release);
 #endif
                         auto& stamp = g_bCompStamp[slot];
@@ -2788,6 +2825,7 @@ static void WorkerMain() {
         }
         (void)t0;
     }
+    inputCapture.Finish();
     {
         std::lock_guard lock(W.m);
         W.exited = true;
@@ -2898,8 +2936,8 @@ struct Params {
     bool nrRequireBMotion = false;
     NrProcessing::Profile processing;
     bool keepBOverlayUnfocused = false;
-    int hotkeyMenu = CoGpuDefaultMenuHotkey(false);
-    int hotkeyNr   = CoGpuDefaultNrHotkey(false);
+    int hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(false);
+    int hotkeyNr   = TwoRadeonNrDefaultNrHotkey(false);
     bool  mirrorOn;          // S1 镜像叠层
     // [Preprocess]（同步 dlssnr-amd.ini [Preprocess]，由 dlssnr_core.dll 单次执行）
     bool  ppOn, ppInverse;
@@ -2991,8 +3029,8 @@ static void ApplyParams(const Params& p) {
     g_nrRequireBMotion.store(p.nrRequireBMotion, std::memory_order_relaxed);
     SetProcessing(p.processing);
     g_keepBOverlayUnfocused.store(p.keepBOverlayUnfocused, std::memory_order_relaxed);
-    g_hotkeys.menuVk.store(CoGpuNormalizeHotkey(p.hotkeyMenu), std::memory_order_release);
-    g_hotkeys.nrVk.store(CoGpuNormalizeHotkey(p.hotkeyNr), std::memory_order_release);
+    g_hotkeys.menuVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyMenu), std::memory_order_release);
+    g_hotkeys.nrVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyNr), std::memory_order_release);
     const bool ppChanged = !g_ppLoaded || (g_ppOn != p.ppOn) || (g_ppInverse != p.ppInverse) ||
                            (g_ppExpMode != p.ppExpMode) || (g_ppBias != p.ppBias) ||
                            (g_ppCurve != p.ppCurve) || (g_ppContrast != p.ppContrast) ||
@@ -3050,12 +3088,12 @@ static Params FactoryParams() {
     p.detailStabAlpha = 0.15f;
     p.fastOn = false; p.fastMethod = 0;
     p.fastIlPasses = 3; p.fastEditStrength = 2.0f;
-#ifdef COGPU_VULKAN_WORKER
-    p.hotkeyMenu = CoGpuDefaultMenuHotkey(true);
-    p.hotkeyNr   = CoGpuDefaultNrHotkey(true);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    p.hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(true);
+    p.hotkeyNr   = TwoRadeonNrDefaultNrHotkey(true);
 #else
-    p.hotkeyMenu = CoGpuDefaultMenuHotkey(false);
-    p.hotkeyNr   = CoGpuDefaultNrHotkey(false);
+    p.hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(false);
+    p.hotkeyNr   = TwoRadeonNrDefaultNrHotkey(false);
 #endif
     return p;
 }
@@ -3162,8 +3200,8 @@ static bool LoadParamsFromFile(Params& p) {   // 只覆盖文件里出现的键
         else if (!strcmp(k, "nr_depth_mode")) p.nrDepthMode = iv;
         else if (!strcmp(k, "nr_require_b_motion")) p.nrRequireBMotion = iv != 0;
         else if (!strcmp(k, "keep_b_overlay_unfocused")) p.keepBOverlayUnfocused = iv != 0;
-        else if (!strcmp(k, "hotkey_menu")) p.hotkeyMenu = CoGpuNormalizeHotkey(iv);
-        else if (!strcmp(k, "hotkey_nr")) p.hotkeyNr = CoGpuNormalizeHotkey(iv);
+        else if (!strcmp(k, "hotkey_menu")) p.hotkeyMenu = TwoRadeonNrNormalizeHotkey(iv);
+        else if (!strcmp(k, "hotkey_nr")) p.hotkeyNr = TwoRadeonNrNormalizeHotkey(iv);
         else if (!strcmp(k, "debug_view")) p.debugView = iv;
         else if (!strcmp(k, "de_jitter")) p.dejitter = (iv != 0);
         else if (!strcmp(k, "bypass")) p.bypass = (iv != 0);
@@ -4584,7 +4622,6 @@ static bool g_depthPackReady = false;
 // r28 块4：MV 本地暂存环（kNetW×kNetH RG16F DEFAULT，8 个环位，以 T%8 为下标）
 static ComPtr<ID3D12Resource> g_mvHist[8];
 static int    g_mvHistT[8] = {-1,-1,-1,-1,-1,-1,-1,-1};  // 各环位对应帧号，初始 -1
-// g_r28MvEn / g_r28CntMvOkZero 已提前到 r28 计数块（:960 附近），HIT-1 修复前向引用
 // -------------------------------------------------------------------------------------
 // 2026-11-19 mvpair：MV 暂存入槽的"提交身份 + 帧号"配对（替换单格 g_mvPendingT 与只存围栏值的 g_fvMv[K]）
 //   生产端 ProxyExecute：在游戏传入的 cl 上录完 MvPack + CopyResource(g_mvHist[T&7]) 后，
@@ -4607,6 +4644,14 @@ struct MvFenceRec {
     AdapterFloat2 guideMvScale;
 };  // v == 0 ⇒ 无效
 static MvFenceRec g_fvMv[K] = {};
+// Only the game allocator's Reset can retire an RR copy with no observed GPU fence.
+struct RrCaptureRecord {
+    MvFenceRec completion;
+    ID3D12CommandAllocator* allocator = nullptr;  // owned by RrGuideFrame
+    bool allocatorReset = false;
+};
+static constexpr LONG kRrGuideSlots = 4;
+static RrCaptureRecord g_rrCaptures[kRrGuideSlots] = {};
 struct MvPairPend { LONG frame; UINT64 serial; const void* raw; const void* canon; bool live; };
 struct MvPairHit { LONG frame; UINT64 serial; int kind; };
 static MvPairPend g_mvPairPend[8] = {};                   // 待提交记录（下标 = N&7，与 g_mvHist 同步）
@@ -4657,7 +4702,8 @@ static void MvPairNoteEvict(LONG evicted) {
 }
 
 // 生产端：ProxyExecute 在 cl 上录完 MV 暂存拷贝后调用（游戏渲染线程，每帧 1 次）
-static void MvPairRegister(LONG frame, ID3D12GraphicsCommandList* cl, AdapterFloat2 guideMvScale) {
+static void MvPairRegister(LONG frame, ID3D12GraphicsCommandList* cl, AdapterFloat2 guideMvScale,
+                           ID3D12CommandAllocator* rrAllocator = nullptr) {
     if (!cl) return;
     const void* canon = MvPairCanon(cl);                 // 锁外 QI
     LONG evicted = 0;
@@ -4678,6 +4724,7 @@ static void MvPairRegister(LONG frame, ID3D12GraphicsCommandList* cl, AdapterFlo
     g_mvPairPend[idx] = {frame, serial, cl, canon, true};
     g_mvHistT[idx] = frame;
     g_fvMv[MvPairIdxK(frame)] = {frame, serial, 0, nullptr, guideMvScale};   // 只有本次登记的真实命中才能发布完成凭证
+    if (rrAllocator) g_rrCaptures[idx % kRrGuideSlots] = {g_fvMv[MvPairIdxK(frame)], rrAllocator, false};
     MvPairRecountLocked();
     ReleaseSRWLockExclusive(&g_mvPairLock);
     MvPairNoteEvict(evicted);
@@ -4767,6 +4814,11 @@ static void MvPairSignal(ID3D12CommandQueue* q, const MvPairHit& hit) {
         if (r.frame == hit.frame && r.serial == hit.serial && g_mvHistT[MvPairIdx8(hit.frame)] == hit.frame) {
             r.v = v; r.fence = f;
         }
+        auto& rr = g_rrCaptures[MvPairIdx8(hit.frame) % kRrGuideSlots].completion;
+        if (rr.serial == hit.serial) {
+            rr.v = v;
+            rr.fence = f;
+        }
         ReleaseSRWLockExclusive(&g_mvPairLock);
     } else {
         const LONG fails = InterlockedIncrement(&g_mvPairCntSigFail);
@@ -4792,6 +4844,219 @@ static MvFenceRec MvFenceFor(LONG frame) {
     return snap;
 }
 static bool g_mvPackReady = false;
+
+struct RrGuideFrame {
+    ComPtr<ID3D12Resource> motion, depth;
+    ComPtr<ID3D12Resource> sourceMotion, sourceDepth;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Fence> presentFence;
+    UINT64 presentValue = 0;
+    LONG frame = -1;
+    GuideRect motionRect, depthRect;
+};
+static RrGuideFrame g_rrGuides[kRrGuideSlots];
+static std::mutex g_rrGuideMutex;
+
+static RrCaptureRecord RrCaptureFor(LONG frame) {
+    AcquireSRWLockShared(&g_mvPairLock);
+    const auto rec = g_rrCaptures[frame % kRrGuideSlots];
+    ReleaseSRWLockShared(&g_mvPairLock);
+    return rec.completion.frame == frame ? rec : RrCaptureRecord{};
+}
+
+// A list can be reset with another allocator while its previous recording still runs.
+// Observe the actual recording allocator and wait for its successful Reset instead.
+static constexpr GUID kRrAllocatorKey =
+    {0xa96542ea, 0xd361, 0x447e, {0x80, 0x21, 0xd7, 0x48, 0x65, 0xf8, 0x03, 0x9c}};
+static constexpr UINT kRrListResetSlot = 10;       // ID3D12CommandList::GetType, then Close and Reset
+static constexpr UINT kRrAllocatorResetSlot = 8;  // first method after ID3D12DeviceChild
+struct RrResetHook { void** slot = nullptr; void* original = nullptr; };
+static RrResetHook g_rrResetHooks[8];
+static SRWLOCK g_rrResetLock = SRWLOCK_INIT;
+
+static void* RrOriginalReset(void* object, UINT index) {
+    auto** slot = *static_cast<void***>(object) + index;
+    AcquireSRWLockShared(&g_rrResetLock);
+    void* original = nullptr;
+    for (const auto& hook : g_rrResetHooks) if (hook.slot == slot) { original = hook.original; break; }
+    ReleaseSRWLockShared(&g_rrResetLock);
+    return original;
+}
+
+static bool RrInstallReset(void* object, UINT index, void* detour) {
+    auto** slot = *static_cast<void***>(object) + index;
+    AcquireSRWLockExclusive(&g_rrResetLock);
+    bool installed = (*slot == detour);
+    if (!installed) {
+        for (auto& hook : g_rrResetHooks) {
+            if (hook.slot == slot) {
+                // A later hook may still call ours. Chaining it again could create a cycle.
+                installed = true;
+                break;
+            }
+            if (hook.slot) continue;
+            DWORD old = 0;
+            if (VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old)) {
+                hook = {slot, *slot};
+                InterlockedExchangePointer(slot, detour);
+                VirtualProtect(slot, sizeof(*slot), old, &old);
+                installed = true;
+            }
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_rrResetLock);
+    return installed;
+}
+
+static HRESULT STDMETHODCALLTYPE RrAllocatorReset(ID3D12CommandAllocator* allocator) {
+    using Reset = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandAllocator*);
+    const auto original = reinterpret_cast<Reset>(RrOriginalReset(allocator, kRrAllocatorResetSlot));
+    const HRESULT result = original(allocator);
+    if (FAILED(result)) return result;
+    AcquireSRWLockExclusive(&g_mvPairLock);
+    bool pendingChanged = false;
+    for (auto& capture : g_rrCaptures) {
+        if (capture.allocator != allocator) continue;
+        capture.allocator = nullptr;
+        capture.allocatorReset = true;
+        auto& pending = g_mvPairPend[MvPairIdx8(capture.completion.frame)];
+        if (pending.live && pending.serial == capture.completion.serial) {
+            pending.live = false;
+            pendingChanged = true;
+        }
+    }
+    if (pendingChanged) MvPairRecountLocked();
+    ReleaseSRWLockExclusive(&g_mvPairLock);
+    return result;
+}
+
+static HRESULT STDMETHODCALLTYPE RrListReset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* allocator,
+                                              ID3D12PipelineState* pipeline) {
+    using Reset = HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+    const auto original = reinterpret_cast<Reset>(RrOriginalReset(list, kRrListResetSlot));
+    const HRESULT result = original(list, allocator, pipeline);
+    if (FAILED(result)) return result;
+    ComPtr<ID3D12CommandAllocator> previous;
+    UINT size = sizeof(ID3D12CommandAllocator*);
+    if (SUCCEEDED(list->GetPrivateData(kRrAllocatorKey, &size, previous.GetAddressOf()))) {
+        // A new recording must not claim the old copy's completion. Its allocator still owns that copy.
+        AcquireSRWLockExclusive(&g_mvPairLock);
+        bool pendingChanged = false;
+        for (auto& pending : g_mvPairPend) {
+            if (!pending.live || (pending.raw != list && pending.canon != list)) continue;
+            const auto& capture = g_rrCaptures[MvPairIdx8(pending.frame) % kRrGuideSlots];
+            if (capture.completion.serial != pending.serial) continue;
+            pending.live = false;
+            pendingChanged = true;
+        }
+        if (pendingChanged) MvPairRecountLocked();
+        ReleaseSRWLockExclusive(&g_mvPairLock);
+
+        auto* native = static_cast<ID3D12CommandAllocator*>(const_cast<void*>(MvPairCanon(allocator)));
+        if (!native || !RrInstallReset(native, kRrAllocatorResetSlot, reinterpret_cast<void*>(&RrAllocatorReset)) ||
+            FAILED(list->SetPrivateDataInterface(kRrAllocatorKey, native))) {
+            ID3D12CommandAllocator* unknown = nullptr;
+            list->SetPrivateData(kRrAllocatorKey, sizeof(unknown), &unknown);
+        }
+    }
+    return result;
+}
+
+static ComPtr<ID3D12CommandAllocator> RrRecordingAllocator(ID3D12GraphicsCommandList* list) {
+    auto* native = static_cast<ID3D12GraphicsCommandList*>(const_cast<void*>(MvPairCanon(list)));
+    if (!native || !RrInstallReset(native, kRrListResetSlot, reinterpret_cast<void*>(&RrListReset))) return {};
+    ComPtr<ID3D12CommandAllocator> allocator;
+    UINT size = sizeof(ID3D12CommandAllocator*);
+    native->GetPrivateData(kRrAllocatorKey, &size, allocator.GetAddressOf());
+    // Require a fresh Reset before the next capture, even if another layer replaced the hook.
+    ID3D12CommandAllocator* unknown = nullptr;
+    if (FAILED(native->SetPrivateData(kRrAllocatorKey, sizeof(unknown), &unknown))) return {};
+    return allocator;
+}
+
+static bool RrFenceDone(ID3D12Fence* fence, UINT64 value) {
+    if (!fence || !value) return false;
+    const UINT64 done = fence->GetCompletedValue();
+    return done != UINT64_MAX && done >= value;
+}
+
+static bool RrPrepareGuide(ID3D12Resource* input, bool depth, ComPtr<ID3D12Resource>& copy) {
+    const auto d = input->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 ||
+        d.SampleDesc.Count != 1 || !d.Width || !d.Height) return false;
+    DXGI_FORMAT format = d.Format;
+    if (depth) {
+        switch (format) {
+        case DXGI_FORMAT_D32_FLOAT: format = DXGI_FORMAT_R32_TYPELESS; break;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: format = DXGI_FORMAT_R32G8X24_TYPELESS; break;
+        case DXGI_FORMAT_D24_UNORM_S8_UINT: format = DXGI_FORMAT_R24G8_TYPELESS; break;
+        case DXGI_FORMAT_D16_UNORM: format = DXGI_FORMAT_R16_TYPELESS; break;
+        default: break;
+        }
+    }
+    if (copy) {
+        const auto old = copy->GetDesc();
+        if (old.Width == d.Width && old.Height == d.Height && old.Format == format) return true;
+    }
+    copy = MakeTex(g_dev.Get(), UINT(d.Width), d.Height, format, D3D12_RESOURCE_STATE_COMMON, false);
+    return copy != nullptr;
+}
+
+static void RrGuideBarrier(ID3D12GraphicsCommandList* list, ID3D12Resource* texture,
+                           D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    if (before == after) return;
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {texture, 0, before, after};
+    list->ResourceBarrier(1, &barrier);
+}
+
+static void RrCopyGuide(ID3D12GraphicsCommandList* list, ID3D12Resource* input, ID3D12Resource* copy,
+                        D3D12_RESOURCE_STATES state) {
+    // The RR command list only receives copies and balanced transitions of plane zero.
+    RrGuideBarrier(list, input, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    RrGuideBarrier(list, copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION src{input, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION dst{copy, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    RrGuideBarrier(list, copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    RrGuideBarrier(list, input, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+}
+
+static bool RrCaptureGuides(LONG frame, ID3D12GraphicsCommandList* list, const AdapterFrameDesc& desc) {
+    auto* motion = static_cast<ID3D12Resource*>(desc.motionVectors.resource);
+    auto* depth = static_cast<ID3D12Resource*>(desc.depth.resource);
+    if (!motion || !depth || motion == depth) return false;
+    auto allocator = RrRecordingAllocator(list);
+    if (!allocator) return false;
+    std::lock_guard lock(g_rrGuideMutex);
+    auto& copy = g_rrGuides[frame % kRrGuideSlots];
+    if (copy.frame >= 0) {
+        const auto recorded = RrCaptureFor(copy.frame);
+        if ((!recorded.allocatorReset && !RrFenceDone(recorded.completion.fence, recorded.completion.v)) ||
+            (copy.presentValue && !RrFenceDone(copy.presentFence.Get(), copy.presentValue))) return false;
+        if (!recorded.completion.v) {
+            static unsigned recovered = 0;
+            if (++recovered <= 12 || recovered % 300 == 0)
+                Log("OpenRR: reclaimed frame=%ld after allocator reset", copy.frame);
+        }
+    }
+    if (!RrPrepareGuide(motion, false, copy.motion) || !RrPrepareGuide(depth, true, copy.depth)) return false;
+    RrCopyGuide(list, motion, copy.motion.Get(), desc.motionVectors.state);
+    RrCopyGuide(list, depth, copy.depth.Get(), desc.depth.state);
+    copy.sourceMotion = motion;
+    copy.sourceDepth = depth;
+    copy.presentFence.Reset();
+    copy.presentValue = 0;
+    copy.frame = frame;
+    copy.motionRect = MvGuideRect(&desc);
+    copy.depthRect = DepthGuideRect(&desc);
+    MvPairRegister(frame, list, {desc.mvScaleX, desc.mvScaleY}, allocator.Get());
+    copy.allocator = std::move(allocator);
+    return true;
+}
+
 
 // =====================================================================================
 // B 形态 步骤1：把「上采样所需的输入」跨卡传给 9070 XT
@@ -4869,11 +5134,12 @@ static int BformResolveInputHdrMode() {
         if (cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)   return 1;
         if (cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)   return 0;
         if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) return 1;
-        if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM && (outHdr || apiHdr)) return 2;
+        if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM) return outHdr ? 2 : 0;
+        if (fmt != 0) return 0;
         if ((apiHdr || g_bApiAutoExpFlag.load(std::memory_order_relaxed)) && g_outpRes) {
             const DXGI_FORMAT of = g_outpRes->GetDesc().Format;
             if (of == DXGI_FORMAT_R16G16B16A16_FLOAT || of == DXGI_FORMAT_R11G11B10_FLOAT) return 1;
-            if (apiHdr && of == DXGI_FORMAT_R10G10B10A2_UNORM) return 2;
+            if (apiHdr && outHdr && of == DXGI_FORMAT_R10G10B10A2_UNORM) return 2;
         }
         return 0;
     }
@@ -5053,16 +5319,13 @@ static void BformPublishDecodeIdentity(int slot) {
 // ★ v4fix2：返回 bool（false = 本轮没有解出有效新帧：未开启 / 未就绪 / 令牌不匹配 / 资源失败）。
 static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot) {
     if (!g_bformOn || !g_bformReady || !cl || !g_upBufW) return false;
-    // ★ v4 P7：消费端令牌三字段校验（epoch + attempt + frame 下限）。不匹配 ⇒ 本槽不消费。
-    //   两个 B 分支（WorkerMain 的 NGX 准备块 / lmxxf 准备块）都从这里解码，所以单点即可覆盖，
-    //   不让"上一代/上一批次"的槽被当成新帧解出来（UI 开关那几帧最容易踩）。
+    // 消费端令牌三字段校验（epoch + attempt + frame 下限），不匹配则本槽不消费。
     if (!UiTokenValid(slot)) {
         static int tv = 0;
         if ((tv++ % 60) == 0) LogWarn("TOKEN: 槽 %d 令牌不匹配（epoch/attempt/frame）→ 本轮跳过解码，累计 %d", slot, tv);
         return false;
     }
     if (!BformBEnsure(g_worker.dev.Get())) return false;
-    // step2wm r2：一个槽只允许成功消费一次，且只在 NGX + C4 下生效（lmxxf 恢复基线：同一槽可重读）。
     // 身份走 tag->frame：valid 已是 1（UiTokenValid 刚通过），frame 在 valid 清 0 之前不会被改写。
     {
         UINT64 ready = g_slotReadyFv[slot];
@@ -5599,9 +5862,6 @@ void main(uint3 id : SV_DispatchThreadID)
     gDst[id.xy] = float4(saturate(c.rgb + e), c.a);
 }
 )";
-// ★ 2026-10-31 F8 照搬到 B 形态：三横带诊断（写进 g_bComp，出画链路不变）
-//   上 = 答案 / 中 = 残差灰阶 / 下 = 底图 + 残差，与 A 形态 TriCS 同口径
-//   绑定沿用残差合成的根签名：t0=底图(4K) t3=喂入(1080p) t4=答案  u0=输出
 static ComPtr<ID3D12RootSignature> g_bRs;
 static ComPtr<ID3D12PipelineState> g_bPso;
 static ComPtr<ID3D12DescriptorHeap> g_bHeap;
@@ -5844,11 +6104,7 @@ static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex,
     return true;
 }
 
-// ★ 2026-10-31 F8 照搬到 B 形态：三横带诊断（写进 g_bComp，出画链路完全不变）
-//   用途：肉眼判"答案 / 残差 / 底图"三者是不是同一帧 —— 底图带跑马灯时，
-//   若答案或残差来自别的相位，三条带里的黑条位置会不一致（帧错配定位方法文档同法）。
-// ---- B 形态 步骤5a：B 侧上采样（先用 Catmull-Rom 空间放大，打通链路再说画质）----
-//   1440p 合成结果 → 4K。等链路通了再换真 XeSS on B / FSR4（那有"一进程两实例"的不确定性）
+// ---- B 形态 步骤5a：B 侧上采样（Catmull-Rom 空间放大）----
 static const char* kBformUp = R"(
 Texture2D<float4>   gS : register(t0);
 SamplerState        gM : register(s0);
@@ -5869,8 +6125,7 @@ void main(uint3 id : SV_DispatchThreadID)
     [unroll] for (int yy = -1; yy <= 2; ++yy) {
         [unroll] for (int xx = -1; xx <= 2; ++xx) {
             int2 q = clamp(i + int2(xx, yy), int2(0,0), int2((int)sw - 1, (int)sh - 1));
-            // ★ 抽头与权重必须一一对应：w(-1)↔xx=-1, w(0)↔xx=0, w(1)↔xx=1, w(2)↔xx=2
-            //   曾经整体右移一格（xx=0 用 w(-1)），等价于把成品整体偏移 +1 源像素并糊掉
+            // 抽头与权重必须一一对应：w(-1)↔xx=-1, w(0)↔xx=0, w(1)↔xx=1, w(2)↔xx=2
             float wx = (xx == -1) ? (-0.5f*f.x*f.x*f.x + f.x*f.x - 0.5f*f.x)
                      : (xx == 0) ? ( 1.5f*f.x*f.x*f.x - 2.5f*f.x*f.x + 1.0f)
                      : (xx == 1) ? (-1.5f*f.x*f.x*f.x + 2.0f*f.x*f.x + 0.5f*f.x)
@@ -6185,8 +6440,7 @@ static ID3D12Resource* BformPresentSrc(int slot, bool direct4k) {
 
 // ---- B 形态 步骤6：B 侧出画（合成交换链 + DComp 视觉贴到游戏窗口上）----
 //   数据源 = g_bUp4k（B 自己上采样出来的 4K）
-//   关键：只在 worker 的 GPU 工作【完全落地之后】才拷贝+Present，
-//         避免"跨队列读写同一资源"（S1 第一次闪退就是栽在这）。
+//   关键：只在 worker 的 GPU 工作完全落地之后才拷贝+Present，避免跨队列读写同一资源。
 static bool g_bpOn = false;
 static ComPtr<IDCompositionDevice> g_bpDcomp;
 static ComPtr<IDCompositionTarget> g_bpTarget;
@@ -6232,11 +6486,15 @@ static bool BformResetWorkerResources() {
     g_bpScale.Reset(); g_bpVisual.Reset(); g_bpTarget.Reset(); g_bpDcomp.Reset();
     g_bpSc.Reset(); g_bpQ.Reset(); g_bpAl.Reset(); g_bpAl2.Reset(); g_bpCl.Reset(); g_bpCl2.Reset(); g_bpFe.Reset();
     ReleaseSRWLockExclusive(&g_ovLock);
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     VkStandaloneMenuResetB();
     g_vkBMenuFence = 0;
     g_vkBLastPresentedGate = 0;
     g_vkBLastPresentedModeEpoch = -1;
+    g_vkBLastFreshPresent.store(0, std::memory_order_release);
+    g_vkBPresentRetryAfter = 0;
+    g_vkBNextPresentSample = 0;
+    g_vkBLastOccludedPresentCount.reset();
     g_vkBComposeFence.store(0, std::memory_order_release);
 #endif
     g_bpFv = 0; g_bpAlFv[0] = g_bpAlFv[1] = 0; g_bpAi = 0;
@@ -6256,13 +6514,23 @@ static bool BformPresentInit() {
     if (g_bpReady) return true;
     if (g_bpFailed) return false;
     if (!g_worker.dev || !g_outW || !g_outH) { return false; }
-    // 自己去找窗口（以前这里是"直接放弃 → 只能靠用户按 Del 开菜单顺带取到句柄"）
     if (!ResolveGameHwnd()) { static int n = 0; if ((n++ % 300) == 0) Log("BFORM-P: 还没定位到游戏主窗口，稍后重试（无需开菜单）"); return false; }
 
-    // 用 B 的适配器
+    // 用 B 的适配器（优先从 System32\dxgi.dll 创建工厂，避免被宿主包装成 WrappedIDXGISwapChain4）
     LUID luid = g_worker.dev->GetAdapterLuid();
     ComPtr<IDXGIFactory4> fac4;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac4)))) { Log("BFORM-P: 工厂失败"); g_bpFailed = true; return false; }
+    {
+        using PFN_CreateFac1 = HRESULT(WINAPI*)(REFIID, void**);
+        PFN_CreateFac1 pCreateFac1 = nullptr;
+        wchar_t sysDxgi[MAX_PATH] = {};
+        if (GetSystemDirectoryW(sysDxgi, MAX_PATH)) {
+            wcscat_s(sysDxgi, L"\\dxgi.dll");
+            if (HMODULE sysMod = GetModuleHandleW(sysDxgi))
+                pCreateFac1 = reinterpret_cast<PFN_CreateFac1>(GetProcAddress(sysMod, "CreateDXGIFactory1"));
+        }
+        const HRESULT hrFac = pCreateFac1 ? pCreateFac1(IID_PPV_ARGS(&fac4)) : CreateDXGIFactory1(IID_PPV_ARGS(&fac4));
+        if (FAILED(hrFac)) { Log("BFORM-P: 工厂失败 0x%08X", (unsigned)hrFac); g_bpFailed = true; return false; }
+    }
     ComPtr<IDXGIAdapter1> ad;
     if (FAILED(fac4->EnumAdapterByLuid(luid, IID_PPV_ARGS(&ad))) || !ad) {
         Log("BFORM-P: 按 LUID 找不到 B 适配器"); g_bpFailed = true; return false;
@@ -6292,14 +6560,34 @@ static bool BformPresentInit() {
 
     auto trySwap = [&](DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE cs) -> bool {
         sd.Format = fmt;
-        ComPtr<IDXGISwapChain1> sc1;
-        HRESULT hr = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sd, nullptr, &sc1);
-        if (FAILED(hr) || !sc1) {
-            Log("BFORM-P: CreateSwapChainForComposition 失败 fmt=%d hr=0x%08X", (int)fmt, (unsigned)hr);
-            return false;
-        }
         ComPtr<IDXGISwapChain3> sc3;
-        if (FAILED(sc1.As(&sc3)) || !sc3) return false;
+        bool unwrappedOk = false;
+        {
+            DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
+            sdSmall.Width = 64;
+            sdSmall.Height = 64;
+            ComPtr<IDXGISwapChain1> sc1;
+            HRESULT hrSmall = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sdSmall, nullptr, &sc1);
+            if (SUCCEEDED(hrSmall) && sc1 && SUCCEEDED(sc1.As(&sc3)) && sc3) {
+                HRESULT hrRes = sc3->ResizeBuffers(sd.BufferCount, g_outW, g_outH, fmt, 0);
+                if (SUCCEEDED(hrRes)) {
+                    unwrappedOk = true;
+                    Log("BFORM-P: 合成交换链绕过包装创建 (64x64->%ux%u fmt=%d)", g_outW, g_outH, (int)fmt);
+                } else {
+                    sc3.Reset();
+                }
+            }
+        }
+        if (!sc3) {
+            ComPtr<IDXGISwapChain1> sc1;
+            HRESULT hr = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sd, nullptr, &sc1);
+            if (FAILED(hr) || !sc1) {
+                Log("BFORM-P: CreateSwapChainForComposition 失败 fmt=%d hr=0x%08X", (int)fmt, (unsigned)hr);
+                return false;
+            }
+            if (FAILED(sc1.As(&sc3)) || !sc3) return false;
+        }
+        (void)unwrappedOk;
         if (fmt != DXGI_FORMAT_B8G8R8A8_UNORM) {
             UINT sup = 0;
             HRESULT hrSup = sc3->CheckColorSpaceSupport(cs, &sup);
@@ -6382,8 +6670,14 @@ static bool BformPresentInit() {
     }
     hr = g_bpTarget->SetRoot(g_bpVisual.Get());
     if (FAILED(hr)) { Log("BFORM-P: SetRoot 失败 0x%08X", (unsigned)hr); g_bpFailed = true; return false; }
-    // ★ step1：删掉这里单独的 Commit，以及下面那帧没清屏的假黑帧 Present。
-    //   内容还没挂上，Commit/Present 都不该在 Init 里做。显示只走 ApplyOverlay。
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    // Register the empty target with DWM before the first occlusion-sensitive
+    // Present1. The swapchain content is attached only after a fresh present.
+    hr = g_bpDcomp->Commit();
+    if (FAILED(hr)) { Log("VK-B: empty DComp target commit failed hr=0x%08lx", (unsigned long)hr); g_bpFailed = true; return false; }
+#else
+    // 内容尚未挂上，显示交由 ApplyOverlay 统一触发。
+#endif
 
     g_bpReady = true;
     Log("BFORM-P: 出画就绪 | %ux%u fmt=%d（B 用自己的交换链贴到游戏窗口）", g_outW, g_outH, (int)g_bpFmt);
@@ -6400,8 +6694,7 @@ static void BformPresentRetarget() {
     const float sx = (float)cw / (float)g_outW, sy = (float)chh / (float)g_outH;
     g_bpScale->SetScaleX(sx);
     g_bpScale->SetScaleY(sy);
-    // ★ step1 返工：Commit 放进 g_ovLock。调用者（BformPresentFrame）不持有该锁，不会自锁。
-    //   只加锁，不改其他逻辑，不在这里更新 g_overlayApplied。
+    // Commit 放进 g_ovLock（调用方 BformPresentFrame 不持有该锁，不会自锁）。
     AcquireSRWLockExclusive(&g_ovLock);
     g_bpDcomp->Commit();
     ReleaseSRWLockExclusive(&g_ovLock);
@@ -6431,7 +6724,7 @@ static void BformReportPresentFailure(const char* stage, HRESULT hr) {
 
 // The present queue waits for the composition fence before reading the texture.
 static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     const UINT64 presentGate = g_vkBPresentGate.load(std::memory_order_acquire);
     const LONG modeEpoch = g_bCompStamp[slot].modeEpoch;
     const auto presentCurrent = [&] {
@@ -6440,6 +6733,9 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
                modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0);
     };
     if (!presentCurrent()) return false;
+    if (g_vkBLastPresentedGate != presentGate) ApplyOverlay();
+    const ULONGLONG attemptAt = GetTickCount64();
+    if (attemptAt < g_vkBPresentRetryAfter) return false;
 #endif
     if (!g_bpReady || g_bpSyncBroken || !composeFv) return false;
     BformPresentRetarget();
@@ -6468,7 +6764,18 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
         BformReportPresentFailure("present fence", DXGI_ERROR_DEVICE_REMOVED);
         return false;
     }
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    if (attemptAt >= g_vkBNextPresentSample) {
+        g_vkBNextPresentSample = attemptAt + 5000;
+        DXGI_FRAME_STATISTICS stats{};
+        const HRESULT statsHr = g_bpSc->GetFrameStatistics(&stats);
+        Log("VK-B: output tick=%llu game_frame=%d compose=%llu worker_done=%llu copy=%llu/%llu "
+            "accepted=%llu display_count=%u display_refresh=%u stats_hr=0x%08lx",
+            attemptAt, g_tlFrame, composeFv, g_worker.fe->GetCompletedValue(), done, g_bpFv,
+            g_vkBPresented.load(std::memory_order_relaxed), stats.PresentCount,
+            stats.PresentRefreshCount, (unsigned long)statsHr);
+    }
+    if (g_bpFv > done) return false;
     if (g_menuOpen.load(std::memory_order_acquire) && g_vkBMenuFence > done) return false;
 #endif
     int batch = g_bpAi ^ 1;
@@ -6504,7 +6811,7 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     cl->ResourceBarrier(1, &b);
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     // The shared menu texture and CPU descriptors belong to the previous menu draw until its fence completes.
     const bool menuDrawn = g_vkBMenuFence <= done && VkStandaloneMenuDrawB(cl, bb.Get());
 #endif
@@ -6513,11 +6820,10 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
         BformReportPresentFailure("close present commands", commandHr);
         return false;
     }
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (!presentCurrent()) return false;
 #endif
-    // ★ GPU 侧同步（不占 CPU）：出画队列必须等主队列把上采样算完，否则可能拷到写了一半或上一帧的画面。
-    //   以前这里完全没有同步，靠"能跑"。
+    // GPU 侧同步（不占 CPU）：出画队列必须等主队列把上采样算完，否则可能拷到写了一半或上一帧的画面。
     const UINT64 wcomp = g_worker.fe->GetCompletedValue();
     const HRESULT waitHr = wcomp == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : g_bpQ->Wait(g_worker.fe.Get(), composeFv);
     BtTrace("PRESENT_WAIT", g_tlFrame, "present",
@@ -6548,22 +6854,43 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     g_bpFv = presentFv;
     g_bpAi = batch;
     g_bpAlFv[batch] = presentFv;
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (menuDrawn) g_vkBMenuFence = presentFv;
 #endif
     if (direct4k) g_bCompStamp[slot].lastPresentFv = presentFv;
     else if (g_backendNgx) g_bUpLastPresentFv = presentFv;
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     // The copy can already be in flight. Its fence still protects the source
     // even if focus changes or DXGI declines this presentation.
     if (!presentCurrent()) return false;
     DXGI_PRESENT_PARAMETERS parameters{};
+    UINT beforePresent = g_vkBLastOccludedPresentCount.value_or(0);
+    const bool attaching = !keepalive && g_vkBLastPresentedGate != presentGate;
+    const bool counted = g_vkBLastOccludedPresentCount.has_value() ||
+        (attaching && SUCCEEDED(g_bpSc->GetLastPresentCount(&beforePresent)));
     const ULONGLONG presentStart = GetTickCount64();
-    const HRESULT hrPres = g_bpSc->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &parameters);
+    HRESULT hrPres = g_bpSc->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &parameters);
     const ULONGLONG presentMs = GetTickCount64() - presentStart;
     if (presentMs >= 25) Log("VK-B: Present1 took %llu ms (hr=0x%08lX)",
                              (unsigned long long)presentMs, (unsigned long)hrPres);
+    if (hrPres == DXGI_STATUS_OCCLUDED) {
+        // DXGI can report occlusion and still queue the frame. Track the count
+        // across these calls without polling it on the normal S_OK path.
+        UINT afterPresent = 0;
+        if (SUCCEEDED(g_bpSc->GetLastPresentCount(&afterPresent))) {
+            g_vkBLastOccludedPresentCount = afterPresent;
+            if (counted && afterPresent != beforePresent) {
+                if (attaching) Log("VK-B: first frame queued while detached, present count=%u", afterPresent);
+                hrPres = S_OK;
+            }
+        } else {
+            g_vkBLastOccludedPresentCount.reset();
+        }
+    } else {
+        g_vkBLastOccludedPresentCount.reset();
+    }
     if (hrPres == DXGI_ERROR_WAS_STILL_DRAWING || hrPres == DXGI_STATUS_OCCLUDED) {
+        g_vkBPresentRetryAfter = presentStart + presentMs + 16;
         static unsigned deferred = 0;
         if ((deferred++ % 300) == 0) Log("VK-B: Present1 deferred (hr=0x%08lX)", (unsigned long)hrPres);
         return false;
@@ -6575,10 +6902,11 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     if (hrPres == S_OK && !keepalive) {
         g_bOutputBypassed.store(false, std::memory_order_release);
     }
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (hrPres == S_OK) {
         g_vkBPresented.fetch_add(1, std::memory_order_release);
         if (!keepalive) {
+            g_vkBLastFreshPresent.store(presentStart + presentMs, std::memory_order_release);
             g_vkBLastPresentedGate = presentGate;
             g_vkBLastPresentedModeEpoch = modeEpoch;
             BformPresentShow(true);
@@ -6602,11 +6930,7 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
             LogError("B present 失败 hr=0x%08X（连续 %ld 次；连续 30 次才判硬错）", (unsigned)hrPres, (long)run);
     } else {
         InterlockedExchange(&presFailRun, 0);            // 成功：清零连续失败计数
-        // ★ P0① 修复（v4fix1）：2077 用 pColor 底图（g_baseFromPresent=0），游戏 Present 钩子
-        //   未安装，OnPresentSuccess 靠 Detour_Present 永远不会被调用。
-        //   在 B 自己的出画链 Present 实际成功处补调。
-        // ★ v4fix2：改调 OnBPresentSuccess —— 该入口带"B 出画身份"语义（只有 BformBDecode 发布的
-        //   有效新 epoch 新帧才会推进预热计数并驱动单一显示闸门），而不是"任何 Present 成功都算"。
+        // 在 B 自己的出画链 Present 成功时通知单一显示闸门。
         if (hrPres == S_OK && !keepalive) OnBPresentSuccess();
     }
 
@@ -6819,7 +7143,7 @@ static bool BuildResources(ID3D12Device* dev, ID3D12Resource* color,
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kSrvA2Dep + 1u;   // append A2 MV + Depth descriptors; legacy offsets unchanged
+    hd.NumDescriptors = kSrvRrGuides + 3u * 4u;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(g_heap.GetAddressOf())))) return false;
     g_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -7020,13 +7344,24 @@ static void HookECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lis
         Log("QUEUEHOOK[帧%d] 已观察 %ld 次提交 | 游戏队列=%p", (int)g_frame, c, g_gameQueuePtr);
 }
 
-static void InstallQueueHook() {
+static void InstallQueueHook(bool autoIfMissing = false) {
     if (g_eclInstalled || g_origECL) return;
     std::string p = ModuleDir() + "xess_proxy.queuehook.txt";
     FILE* f = nullptr;
-    if (fopen_s(&f, p.c_str(), "r") != 0 || !f) { Log("QUEUEHOOK: 未启用（没有 %s）", p.c_str()); return; }
-    char b[8] = { 0 }; size_t rd = fread(b, 1, 7, f); fclose(f);
-    if (rd == 0 || b[0] != '1') { Log("QUEUEHOOK: 未启用（文件内容不是 1）"); return; }
+    if (fopen_s(&f, p.c_str(), "r") != 0 || !f) {
+        if (!autoIfMissing || g_queueHookCfgExplicitOff) {
+            Log("QUEUEHOOK: 未启用（没有 %s）", p.c_str());
+            return;
+        }
+        Log("QUEUEHOOK: 未配置 xess_proxy.queuehook.txt，自动启用");
+    } else {
+        char b[8] = { 0 }; size_t rd = fread(b, 1, 7, f); fclose(f);
+        if (rd == 0 || b[0] != '1') {
+            if (rd > 0 && b[0] == '0') g_queueHookCfgExplicitOff = true;
+            Log("QUEUEHOOK: 未启用（文件内容不是 1）");
+            return;
+        }
+    }
     if (!g_worker.q) { Log("QUEUEHOOK: worker 队列还没建好，放弃"); return; }
 
     void** vt = *(void***)g_worker.q.Get();
@@ -7069,6 +7404,9 @@ static bool           g_presentHookInstalled  = false;
 static volatile LONG  g_bbPending = 0;              // 1 = BbHandoff 已交 T_src，等 present flush 后 compute
 static volatile PVOID g_bbTex = nullptr;            // addon 交来的 T_src 原生句柄
 static volatile LONG  g_bbFrame = -1;               // 对应帧号
+static bool g_bbRayReconstruction = false;
+static bool g_rrActive = false;
+static LONG g_rrPresentFrame = -1;  // protected by g_c4Lock; each RR frame allows one Present
 static ComPtr<ID3D12CommandAllocator>    g_bbAl[3];    // compute list 分配器（2026-11-13 方案2 C4三套轮转：单套会在上一帧没跑完时 Reset 失败 → 整帧丢弃）
 static ComPtr<ID3D12GraphicsCommandList> g_bbCl[3];    // 我们的 compute 转换 list（提交到 present 队列；2026-11-13 方案2 C4三套轮转）
 static int      g_bbAi = 0;                            // 3 套轮转指针（2026-11-13 方案2 C4三套轮转，沿用 g_xqAi 先例）
@@ -7158,7 +7496,7 @@ static bool OverlayContentLive() {
            !g_bOutputBypassed.load(std::memory_order_acquire);
 }
 static void ApplyOverlay() {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     // The Vulkan present callback publishes intent. Only the worker touches
     // the live DComp visual, except for control teardown after a verified pause.
     if (!g_vkOnWorkerThread) {
@@ -7174,7 +7512,7 @@ static void ApplyOverlay() {
     //   和心跳线程都会进来，一次晚到的 Show 能把刚生效的 Hide 覆盖掉（UI 已经打开、旧画面又冒出来）。
     //   现在整个决策与 Commit 在同一把独占锁里，且显示路径在锁内【重新校验身份】，晚到的旧回调作废。
     AcquireSRWLockExclusive(&g_ovLock);
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     const UINT64 gate = g_vkBPresentGate.load(std::memory_order_acquire);
     const bool presentAllowed = (gate & 1u) && gate == g_vkBLastPresentedGate &&
         g_vkBVisible.load(std::memory_order_acquire) &&
@@ -7267,6 +7605,7 @@ static void ClearC4State() {
     AcquireSRWLockExclusive(&g_c4Lock);
     InterlockedExchange(&g_bbPending, 0);
     g_bbFrame = -1;
+    g_rrPresentFrame = -1;
     // g_bbTex 是 addon 交来的原生句柄，本文件从未 AddRef 它
     // ⇒ 只能断引用，不能像设计伪代码那样 Release()（那会过度释放别人的资源）。
     g_bbTex = nullptr;
@@ -7736,7 +8075,8 @@ static void UiGateTick() {
     if (gap < 0) gap = 0;                                // 时间戳倒退按 0 处理
     if (!lastTick) return;                               // 还没开始调用：什么也不判
     if (g_uiAutoOn) {
-        if (st == UIG_RUNNING && gap >= (LONGLONG)g_uiOpenThrMs) UiOpenDetected();
+        if (st == UIG_RUNNING && gap >= (LONGLONG)g_uiOpenThrMs &&
+            !g_proxyInitializing.load(std::memory_order_acquire)) UiOpenDetected();
         else if (st == UIG_STOPPING) CheckDrained();
         else if (st == UIG_STOPPED && gap < (LONGLONG)g_uiOpenThrMs) UiCloseDetected();
     } else {
@@ -8091,15 +8431,48 @@ static void C4Kick(ID3D12CommandQueue* q) {
     C4KickLocked(q);
 }
 
+struct RrPackedGuides {
+    ComPtr<ID3D12Resource> motion, depth;
+};
+static RrPackedGuides g_rrPackedGuides[3];
+
+static bool RrPreparePackedGuides(RrPackedGuides& pack) {
+    if (pack.motion && pack.depth) {
+        const auto d = pack.motion->GetDesc();
+        if (d.Width == kNetW && d.Height == kNetH) return true;
+    }
+    pack.motion = MakeTex(g_dev.Get(), kNetW, kNetH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COMMON, true);
+    pack.depth = MakeTex(g_dev.Get(), kNetW, kNetH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COMMON, true);
+    return pack.motion && pack.depth;
+}
+
+static void RrPackGuide(ID3D12GraphicsCommandList* list, ID3D12DescriptorHeap* heap,
+                        UINT srcSlot, ID3D12Resource* src, DXGI_FORMAT srvFormat,
+                        ID3D12Resource* dst, ID3D12PipelineState* pso, GuideRect rect) {
+    auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += SIZE_T(srcSlot) * g_inc;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = srvFormat;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    g_dev->CreateShaderResourceView(src, &srv, cpu);
+    cpu.ptr += g_inc;
+    g_dev->CreateUnorderedAccessView(dst, nullptr, nullptr, cpu);
+    RrGuideBarrier(list, src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Barrier(list, dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    SetGuidePackPass(list, pso, srcSlot, srcSlot + 1, rect, heap);
+    Barrier(list, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    RrGuideBarrier(list, src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+}
+
 static void C4KickLocked(ID3D12CommandQueue* q) {
     // KICK 常态只留成功汇总；入口/早退详情继续通过 F6 HOTDIAG 查。
     if (!g_c4On || !q || !g_dev || !g_psoFmt8 || !g_heap) {
         C4DiagEarly(0, !g_c4On ? "c4_off" : !q ? "q_null" : !g_dev ? "dev_null" : !g_psoFmt8 ? "pso_null" : "heap_null");
         return;
     }
-    // step2wm r2：水印读回/解码/失败隐藏只在 NGX + C4 下生效。lmxxf + C4 不写水印，
-    // 走下面的基线路径：frame 用插件的 g_bbFrame，照常落槽、照常发布。
-    if (g_c4DevLost) { C4DiagEarly(14, "dev_lost"); return; }       // 2026-11-13 c4fix 阻断3：设备已移除 → C4 停用
+    if (g_c4DevLost) { C4DiagEarly(14, "dev_lost"); return; }       // 设备已移除 → C4 停用
     // 2026-11-13 c4fix 阻断3：上次 Signal(g_bbFe) 失败欠下的围栏值，先在同一队列补打；补打成功才清零。
     //   补打失败 → 本帧直接返回，不 Reset 任何 allocator（否则三套都 Signal 失败后 used=1/2/3 而完成值永远 0，
     //   C4 永久停摆；此处补打的 Signal 排在该套 list 之后（同一 FIFO 队列），到达即说明该套已跑完）。
@@ -8120,8 +8493,11 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
         g_bbSigOwed = 0; g_bbSigOwedQ = nullptr;
     }
     if (!XferEnsure()) { C4DiagEarly(1, "xfer_ensure"); return; }   // 建 g_xqFe2（共享围栏）
+    AcquireSRWLockShared(&g_c4Lock);
     ID3D12Resource* tex = (ID3D12Resource*)g_bbTex;
-    if (!tex || !g_upBuf) { C4DiagEarly(2, !tex ? "tex_null" : "upbuf_null"); return; }
+    const LONG capturedFrame = g_bbFrame;
+    const bool rayReconstruction = g_bbRayReconstruction;
+    ReleaseSRWLockShared(&g_c4Lock);
     if (!tex || !g_upBuf) { C4DiagEarly(2, !tex ? "tex_null" : "upbuf_null"); return; }
     // 2026-11-13 方案2 C4三套轮转：删除原来的"整体 busy 判定"（g_bbFv 是全局单值，上一帧没跑完就整帧跳过，
     //   就是 B 端画面冻住的原因之一）。改为先选套、只检查这一套的围栏。
@@ -8170,7 +8546,23 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     }
     if (!g_outp8Ready[ai] || !g_outp8[ai]) { C4DiagEarly(4, "outp8_not_ready"); return; }
     // ★ step2wm r2：发布时的 T 与颜色必须来自同一次采集。
-    int frame = (int)g_frame - 1;   // nowm：直接用核心帧号，不依赖水印解码
+    int frame = rayReconstruction ? capturedFrame : (int)g_frame - 1;
+    std::unique_lock rrLock(g_rrGuideMutex, std::defer_lock);
+    RrGuideFrame* rr = nullptr;
+    MvFenceRec rrCapture{};
+    if (rayReconstruction) {
+        if (frame < 0) return;
+        rrLock.lock();
+        auto& snap = g_rrGuides[frame % kRrGuideSlots];
+        rrCapture = RrCaptureFor(frame).completion;
+        if (snap.frame != frame || !rrCapture.fence || !rrCapture.v || !g_r28Mode_live() ||
+            !InterlockedCompareExchange(&g_r28MvEn, 0, 0) || !g_upMw || !g_upMh || !g_upPitchM || !g_upDw || !g_upDh || !g_upPitchD ||
+            !g_psoMvPack || !g_psoDepthPack) return;
+        const auto done = rrCapture.fence->GetCompletedValue();
+        if (done == UINT64_MAX || (done < rrCapture.v && FAILED(q->Wait(rrCapture.fence, rrCapture.v))) ||
+            !RrPreparePackedGuides(g_rrPackedGuides[ai])) return;
+        rr = &snap;
+    }
     // r28 块2：r28=2 时 slot 由 R28Claim 决定（-1 = DUP/DROP_FULL/旧epoch）；r28<2 时原式不变
     int slot;
     bool noPublish = false;
@@ -8324,15 +8716,23 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     ID3D12DescriptorHeap* hh[] = { binding.native ? binding.native.Get() : heap };
     cl->SetDescriptorHeaps(1, hh);
     SetPass(cl, g_psoFmt8.Get(), srcSlot, srcSlot, srcSlot, srcSlot, srcSlot, uavSlot, uavSlot, g_outW, g_outH);
+    if (rr) {
+        auto& pack = g_rrPackedGuides[ai];
+        const UINT descriptors = kSrvRrGuides + 4u * ai;
+        auto mvFormat = rr->motion->GetDesc().Format;
+        if (mvFormat == DXGI_FORMAT_R16G16_TYPELESS) mvFormat = DXGI_FORMAT_R16G16_FLOAT;
+        if (mvFormat == DXGI_FORMAT_R16G16B16A16_TYPELESS) mvFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        RrPackGuide(cl, hh[0], descriptors, rr->motion.Get(), mvFormat,
+                    pack.motion.Get(), g_psoMvPack.Get(), rr->motionRect);
+        RrPackGuide(cl, hh[0], descriptors + 2, rr->depth.Get(), UnwrapDepthSrvFormat(rr->depth->GetDesc().Format),
+                    pack.depth.Get(), g_psoDepthPack.Get(), rr->depthRect);
+    }
     Barrier(cl, g_outp8[ai].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);   // 2026-11-14 c4outp3
     D3D12_TEXTURE_COPY_LOCATION src{};
     src.pResource = g_outp8[ai].Get();   // 2026-11-14 c4outp3：拷贝源改用 ai 索引
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.SubresourceIndex = 0;
-    // step2wm r2（H1）：落槽的颜色必须和已解出的 T 来自同一次采集。
-    //   wmtOn 且解出了 T：源是 g_outp8Hold[ai]（录上一次读回时另存的那份），不是刚被 SetPass 覆盖的 g_outp8[ai]。
-    //   lmxxf（wmtOn=false）：源就是 g_outp8[ai]，与基线一致。
-    //   wmtOnly：本帧解不出，不碰任何槽（否则槽内容与旧面单帧号错配）。
+    // 落槽的颜色必须与当前帧号来自同一次采集；wmtOn 时使用另存的 g_outp8Hold[ai]，否则使用 g_outp8[ai]。
     if (!noPublish) {
     Barrier(cl, g_upBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dst{};
@@ -8349,9 +8749,9 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     // 在录入 MV 拷贝前用同一帧的专用 fence 排 GPU Wait；失败则只发布颜色，B 取零 MV。
     if (r28Live) { g_r28[slot].mvOk = 0; g_r28[slot].depOk = 0; }
     if (r28Live && InterlockedCompareExchange(&g_r28MvEn, 0, 0)) {
-        const MvFenceRec mv = MvFenceFor((LONG)frame);
-        bool mvReady = false;
-        if (mv.v && g_upMw && g_upMh && g_upPitchM) {
+        const MvFenceRec mv = rr ? rrCapture : MvFenceFor((LONG)frame);
+        bool mvReady = rr != nullptr;
+        if (!rr && mv.v && g_upMw && g_upMh && g_upPitchM) {
             const UINT64 done = mv.fence->GetCompletedValue();
             const HRESULT hr = (done == UINT64_MAX) ? DXGI_ERROR_DEVICE_REMOVED
                 : (done >= mv.v) ? S_OK : q->Wait(mv.fence, mv.v);
@@ -8374,15 +8774,15 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
             mvDst.PlacedFootprint.Footprint.Depth  = 1;
             mvDst.PlacedFootprint.Footprint.RowPitch = g_upPitchM;
             D3D12_TEXTURE_COPY_LOCATION mvSrc{};
-            mvSrc.pResource = g_mvHist[frame & 7].Get();
+            mvSrc.pResource = rr ? g_rrPackedGuides[ai].motion.Get() : g_mvHist[frame & 7].Get();
             mvSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             mvSrc.SubresourceIndex = 0;
-            Barrier(cl, g_mvHist[frame & 7].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Barrier(cl, mvSrc.pResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
             cl->CopyTextureRegion(&mvDst, 0, 0, 0, &mvSrc, nullptr);
-            Barrier(cl, g_mvHist[frame & 7].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            Barrier(cl, mvSrc.pResource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             g_r28[slot].guideMvScale = mv.guideMvScale;
             g_r28[slot].mvOk = 1;
-            if (g_upDw && g_upDh && g_upPitchD && g_depthHist[frame & 7]) {
+            if (g_upDw && g_upDh && g_upPitchD && (rr || g_depthHist[frame & 7])) {
                 D3D12_TEXTURE_COPY_LOCATION depDst{};
                 depDst.pResource = g_upBuf.Get();
                 depDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -8393,12 +8793,12 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
                 depDst.PlacedFootprint.Footprint.Depth  = 1;
                 depDst.PlacedFootprint.Footprint.RowPitch = g_upPitchD;
                 D3D12_TEXTURE_COPY_LOCATION depSrc{};
-                depSrc.pResource = g_depthHist[frame & 7].Get();
+                depSrc.pResource = rr ? g_rrPackedGuides[ai].depth.Get() : g_depthHist[frame & 7].Get();
                 depSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 depSrc.SubresourceIndex = 0;
-                Barrier(cl, g_depthHist[frame & 7].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                Barrier(cl, depSrc.pResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 cl->CopyTextureRegion(&depDst, 0, 0, 0, &depSrc, nullptr);
-                Barrier(cl, g_depthHist[frame & 7].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                Barrier(cl, depSrc.pResource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
                 g_r28[slot].depOk = 1;
             }
         } else {
@@ -8445,6 +8845,10 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     // 2026-11-13 c4fix 阻断3：Signal 失败时没有任何后续机制会把完成值推过 bv（若三套都失败，used=1/2/3、
     //   完成值 0，之后永远 busy、再无提交和 Signal → C4 永久停摆）。因此把 bv 记为欠账 g_bbSigOwed，
     //   下一次 C4Kick 在 busy 判断之前先在同一队列补打 Signal(g_bbFe, 欠账)，成功才清零、失败则本帧不做任何 Reset。
+    if (rr) {
+        rr->presentFence = g_bbFe;
+        rr->presentValue = bv;
+    }
     g_bbFvUsed[ai] = bv;                                     // 2026-11-13 方案2：登记本套的围栏值（选中该套时据此判 busy）
     if (FAILED(hrSigBb)) {
         if (bv > g_bbSigOwed) g_bbSigOwed = bv;              // 单调围栏：补打最大的欠账值即覆盖所有更小的
@@ -8458,6 +8862,7 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     g_slotReadyFv[slot] = v2;   // 诊断/r28<2 读；r28=2 也要写
     // 发布槽位
     UiPublishSlot((int)slot, frame, g_outp8[ai].Get(), v2, 0.0f, 0.0f);
+    if (rr) rrLock.unlock();
     if (r28Live) {
         if (FAILED(hrSigFe2)) R28Seal(slot, bv);
         else                  R28PublishReady(slot, v2);
@@ -8476,6 +8881,12 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
         if (n == 1 || (n % 300) == 0)
             Log("HOTDIAG C4OK n=%ld frame=%d slot=%d v2=%llu hrSigFe2=0x%08X",
                 n, frame, slot, (unsigned long long)v2, (unsigned)hrSigFe2);
+    }
+    if (rr && SUCCEEDED(hrSigFe2)) {
+        QueueWorkerFrame(frame, slot);
+        static unsigned rrPublishes = 0;
+        if (++rrPublishes <= 3 || g_hotDiagOn || rrPublishes % 300 == 0)
+            Log("OpenRR: C4 published frame=%d slot=%d fence=%llu", frame, slot, (unsigned long long)v2);
     }
     static unsigned cn = 0;
     if ((cn++ % 300) == 0) Log("C4-S3: 已落槽 frame=%d slot=%d 就绪围栏=%llu", frame, slot, (unsigned long long)v2);
@@ -8575,6 +8986,7 @@ extern "C" __declspec(dllexport) int AmdNrNeedFinal() {
     return 1;
 }
 extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigned frameTag) {
+    g_c4HandoffSeen.store(true, std::memory_order_release);
     // ★ v4 P13：BbHandoff 闸门（第一道）。UI 停止期间不再登记 pending，并清掉可能残留的旧 pending。
     //   返回 1 而不是 0：addon 侧把返回值当"交接是否被接受"，这里拒收只在内部生效，
     //   不能让它以为链路出错（否则 addon 会走自己的失败路径，行为反而不可控）。
@@ -8586,7 +8998,16 @@ extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigne
     }
     // v4 P13：pending 三字段的写必须在 g_c4Lock 独占下（与 ClearC4State / C4TakePending 互斥）
     AcquireSRWLockExclusive(&g_c4Lock);
-    g_bbTex = tex; g_bbFrame = (LONG)(g_frame - 1);   // nowm：与 C4KickLocked 保持一致，不用 addon 的 frameTag
+    if (g_rrActive && g_rrPresentFrame < 0) {
+        InterlockedExchange(&g_bbPending, 0);
+        ReleaseSRWLockExclusive(&g_c4Lock);
+        BformPresentShow(false);
+        return 1;
+    }
+    g_bbTex = tex;
+    g_bbRayReconstruction = g_rrActive;
+    g_bbFrame = g_rrActive ? g_rrPresentFrame : (LONG)(g_frame - 1);
+    g_rrPresentFrame = -1;
     InterlockedExchange(&g_bbPending, 1);   // S3：置 pending，等 present flush 后 C4Kick compute
     ReleaseSRWLockExclusive(&g_c4Lock);
     static int n = 0;
@@ -8692,11 +9113,42 @@ static AdapterExtent ApplyRenderExtent(RenderExtentContract& e, uint32_t nw, uin
     return {nw, nh};
 }
 
+// Auto-enable DX12 C4/r28/queuehook when their override files are absent, while preserving explicit =0 settings.
+static void ApplyMissingPipelineDefaults(bool allowC4Auto) {
+    if (allowC4Auto && !g_c4CfgExplicit && !g_c4On && !g_baseFromPresent) {
+        g_c4On = 1;
+        Log("C4-S3: 未配置 xess_proxy.c4.txt，自动启用");
+    }
+    if (g_c4On && !g_r28CfgExplicit && InterlockedCompareExchange(&g_r28Mode, 0, 0) < 2) {
+        InterlockedExchange(&g_r28Mode, 2);
+        Log("R28CFG: 未配置 xess_proxy.r28.txt，自动启用 r28=2");
+    }
+    if (!g_eclInstalled && !g_origECL && g_worker.q) {
+        InstallQueueHook(true);
+    }
+    XferEnsure();
+}
+
 extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float adapterMvScale,
                             const AdapterFrameDesc* adapterDesc) {
     using Fn = int(*)(void*, void*, const void*);
     const int okRc = adapterDesc ? adapterDesc->okCode : 0;
     const int errRc = adapterDesc ? adapterDesc->errCode : -1;
+    const bool rr = adapterDesc && adapterDesc->rayReconstruction;
+    AcquireSRWLockExclusive(&g_c4Lock);
+    const bool sourceChanged = g_rrActive != rr;
+    if (sourceChanged || rr) {
+        g_rrActive = rr;
+        g_rrPresentFrame = -1;
+        InterlockedExchange(&g_bbPending, 0);
+    }
+    ReleaseSRWLockExclusive(&g_c4Lock);
+    if (sourceChanged) {
+        R28BumpEpoch(rr ? "openrr" : "upscale");
+        std::lock_guard<std::mutex> lock(g_worker.m);
+        g_worker.hasIn = false;
+        g_worker.forceHistoryReset = true;
+    }
     // G0 探针：mode==0 时仍调用一次 GetTickCount64（数十纳秒）并做原子计数；日志只在 mode==1 由热键线程输出。
     // ★ G0 探针：入口第一处，在所有早退之前。无日志（统计交给热键线程）。
     {
@@ -8754,7 +9206,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     // CoreParams +60: latch the scene cut even if this dispatch cannot publish a worker input.
     unsigned gameReset = 0;
     if (params) memcpy(&gameReset, (const char*)params + 60, sizeof(gameReset));
-    if (gameReset) {
+    if (gameReset || (rr && !params)) {
         std::lock_guard<std::mutex> lk(g_worker.m);
         g_worker.forceHistoryReset = true;
     }
@@ -8870,6 +9322,13 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     if (gaveUp) return real ? real(ctx, cmdList, params) : errRc;
     if (!inited) {
         if (!color || !outp) return real ? real(ctx, cmdList, params) : errRc;
+        struct InitBusyGuard {
+            InitBusyGuard() { g_proxyInitializing.store(true, std::memory_order_release); }
+            ~InitBusyGuard() {
+                InterlockedExchange64(&g_g0LastTick, (LONGLONG)GetTickCount64());
+                g_proxyInitializing.store(false, std::memory_order_release);
+            }
+        } initBusyGuard;
         if (FAILED(color->GetDevice(__uuidof(ID3D12Device), (void**)g_dev.GetAddressOf())) || !g_dev) {
             gaveUp = true; return real ? real(ctx, cmdList, params) : errRc;
         }
@@ -8891,15 +9350,24 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             Log("底图来源: %s", g_baseFromPresent ? "Present 最终画面" : "pOutput 4K 渲染画面");
             if (g_baseFromPresent) InstallVtablePresentHook();
         }
-        {   // C4-S3 开关：present 队列 compute 转换 + 落槽（默认关；与旧 base 路径互斥）
+        {   // C4-S3 开关：present 队列 compute 转换 + 落槽（内置 Step2bDxgi 或 OpenRR 缺失配置时自动启用，与旧 base 路径互斥）
             std::string cp = ModuleDir() + "xess_proxy.c4.txt";
             FILE* cf = nullptr; char cb[8] = { 0 };
             if (fopen_s(&cf, cp.c_str(), "r") == 0 && cf) {
-                if (fgets(cb, sizeof(cb), cf) && cb[0] == '1') g_c4On = 1;
+                if (fgets(cb, sizeof(cb), cf) && (cb[0] == '0' || cb[0] == '1')) {
+                    g_c4CfgExplicit = true;
+                    g_c4On = (cb[0] == '1') ? 1 : 0;
+                }
                 fclose(cf);
             }
             if (g_c4On) Log("C4-S3: 已启用（xess_proxy.c4.txt=1，present 队列 compute 转换 + 落槽）");
         }
+#ifdef TWO_RADEON_NR_ASI_BUILD
+        const bool canAutoC4 = true;
+#else
+        const bool canAutoC4 = rr || g_c4HandoffSeen.load(std::memory_order_acquire);
+#endif
+        ApplyMissingPipelineDefaults(canAutoC4);
         g_bform4k = true;
         g_bformStage = 6;
         ProxyImGuiInit();
@@ -8932,8 +9400,8 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             return real ? real(ctx, cmdList, params) : errRc;
         }
         const bool chg = settingsChanged || confirmedAllocation.width != lw || confirmedAllocation.height != lh;
-        if (!chg && !contextChanged && oldRender.width &&
-            (confirmedRender.width != oldRender.width || confirmedRender.height != oldRender.height)) {
+        const bool renderChanged = confirmedRender.width != oldRender.width || confirmedRender.height != oldRender.height;
+        if (!chg && oldRender.width && (contextChanged ? rr : renderChanged)) {
             std::lock_guard<std::mutex> lk(g_worker.m);
             g_worker.forceHistoryReset = true;
         }
@@ -8981,13 +9449,17 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         }
     }
 
+    if (rr) {
+        g_bApiHdrFlag.store(adapterDesc->isHdr, std::memory_order_relaxed);
+        g_bApiAutoExpFlag.store(adapterDesc->autoExposure, std::memory_order_relaxed);
+    }
     auto tA = Clock::now();
     if ((g_frame % 60) == 0) {
         if (!g_gameHwnd) ResolveGameHwnd();           // ★ 不依赖菜单：主动定位游戏主窗口（B 出画要用）
-        // ★ 第 1 步·只观察：尝试截获游戏队列指针（需 xess_proxy.queuehook.txt = 1）
+        // ★ 第 1 步·只观察：尝试截获游戏队列指针（缺 xess_proxy.queuehook.txt 时自动启用，=0 显式关闭）
         {
             static bool qhTried = false;
-            if (!qhTried && g_worker.q) { qhTried = true; InstallQueueHook(); }
+            if (!qhTried && g_worker.q) { qhTried = true; InstallQueueHook(true); }
         }
         if (g_bformOn && g_bformReady && BformResolveInputHdrMode() != g_bHdrMode) {
             const int wantHdr = BformResolveInputHdrMode();
@@ -9030,7 +9502,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         }
     }
     ID3D12DescriptorHeap* heaps[] = { g_heap.Get() };
-    cl->SetDescriptorHeaps(1, heaps);
+    if (!rr) cl->SetDescriptorHeaps(1, heaps);
 
     {   // ★ D5 增强：派发间隔（纯观测）——游戏停帧 / 切 UI 时这里会出现 >200ms 的空档
         static ULONGLONG prevDispatch = 0, lastGapLog = 0;
@@ -9047,6 +9519,27 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     }
     const int N = g_frame++;
     g_frameNow = (int)N;   // Present 钩子用它给画面副本编号
+    if (rr) {
+        static bool rrAutoConfigured = false;
+        if (!rrAutoConfigured) {
+            rrAutoConfigured = true;
+            ApplyMissingPipelineDefaults(true);
+        }
+        const bool captured = g_c4On && C4GateAllows() && g_r28Mode_live() &&
+            InterlockedCompareExchange(&g_r28MvEn, 0, 0) &&
+            RrCaptureGuides(N, cl, *adapterDesc);
+        const int rc = real ? real(ctx, cmdList, params) : errRc;
+        if (captured && rc == okRc) {
+            AcquireSRWLockExclusive(&g_c4Lock);
+            g_rrPresentFrame = N;
+            ReleaseSRWLockExclusive(&g_c4Lock);
+            if (N % 300 == 0 || sourceChanged) Log("OpenRR: captured DX12 guides frame=%d", N);
+        } else {
+            std::lock_guard<std::mutex> lock(g_worker.m);
+            g_worker.forceHistoryReset = true;
+        }
+        return rc;
+    }
     if (g_baseFromPresent == 1) DoPendingGrab();
     int rc = errRc;
     bool didNativeUpscale = false;
@@ -9307,6 +9800,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             after_convert:;
                 if (didPackDep) Barrier(cl, g_depthPacked.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             }
+            Barrier(cl, g_mvPacked.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         } else {
             if (!g_bform4k) BformCopy(cl, color, mvRes, depRes, jx, jy, colorState, mvState, depState, guideMvScale);
         }
@@ -9335,14 +9829,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     }
 
 
-    {
-        std::lock_guard<std::mutex> lk(g_worker.m);
-        g_worker.inIndex = N % K;
-        g_worker.inFrame = N;
-        g_worker.f9Dispatch = N;
-        g_worker.hasIn = true;
-        g_worker.cv.notify_one();
-    }
+    QueueWorkerFrame(N, N % K);
 
     if ((g_frame % 300) == 0) BwPollFile();
     BwTick();
@@ -9383,6 +9870,22 @@ static HWND FindGameWindowOnce() {
     EnumWindows(FindWndProc, (LPARAM)&c);
     return c.best;
 }
+static void SafeGetWindowTextA(HWND h, char* out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!h) return;
+    if (GetWindowThreadProcessId(h, nullptr) == GetCurrentThreadId()) {
+        GetWindowTextA(h, out, cap);
+        return;
+    }
+    // Cross-thread GetWindowText sends WM_GETTEXT synchronously; avoid deadlocking
+    // the render thread if the window thread is waiting on us during NR init.
+    DWORD_PTR res = 0;
+    if (!SendMessageTimeoutA(h, WM_GETTEXT, (WPARAM)cap, (LPARAM)out,
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &res)) {
+        _snprintf_s(out, (size_t)cap, _TRUNCATE, "(busy)");
+    }
+}
 // 只定位句柄、不装 WndProc：B 形态出画需要它，但装 WndProc（吞键鼠）只在开菜单时才需要。
 // 以前两者绑在一起、且唯一入口是 Del → 不开菜单 B 就没有窗口可用。
 static HWND ResolveGameHwnd() {
@@ -9395,7 +9898,7 @@ static HWND ResolveGameHwnd() {
     if (cw < 640 || ch < 360) return nullptr;   // 太小的窗口（启动器/提示框）不是主渲染窗口
     g_gameHwnd = h;
     char cls[128] = { 0 }, ttl[256] = { 0 };
-    GetClassNameA(h, cls, 128); GetWindowTextA(h, ttl, 256);
+    GetClassNameA(h, cls, 128); SafeGetWindowTextA(h, ttl, 256);
     Log("WND: 已定位游戏主窗口 类=%s 标题=%s 客户区=%ldx%ld（不依赖菜单）", cls, ttl, cw, ch);
     return g_gameHwnd;
 }
@@ -9719,7 +10222,7 @@ static void ProbeSwapChainHdr(IDXGISwapChain* sc) {
                 SUCCEEDED(out.As(&out6)) && out6 && SUCCEEDED(out6->GetDesc1(&od1)) &&
                 od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
                 outHdr = 1u;
-                g_scWindowsWhiteNits.store(CoGpuQueryWindowsSdrWhiteByDevice(od1.DeviceName), std::memory_order_relaxed);
+                g_scWindowsWhiteNits.store(TwoRadeonNrQueryWindowsSdrWhiteByDevice(od1.DeviceName), std::memory_order_relaxed);
             } else {
                 g_scWindowsWhiteNits.store(0.0f, std::memory_order_relaxed);
             }
@@ -9913,14 +10416,14 @@ static void EnsureWndHook() {
     if (g_gameHwnd && !g_origWndProc) {
         g_origWndProc = (WNDPROC)SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)ProxyWndProc);
         char cls2[128] = { 0 }, ttl2[256] = { 0 };
-        GetClassNameA(g_gameHwnd, cls2, 128); GetWindowTextA(g_gameHwnd, ttl2, 256);
+        GetClassNameA(g_gameHwnd, cls2, 128); SafeGetWindowTextA(g_gameHwnd, ttl2, 256);
         RECT rr{}; GetClientRect(g_gameHwnd, &rr);
         Log("ImGui: hook 窗口 类=%s 标题=%s 客户区=%dx%d 原过程=%p", cls2, ttl2, (int)(rr.right-rr.left), (int)(rr.bottom-rr.top), (void*)g_origWndProc);
     }
 }
 static LRESULT CALLBACK ProxyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (g_menuOpen) {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
         if (m == WM_MOUSEWHEEL) g_vkMenuWheel.fetch_add(GET_WHEEL_DELTA_WPARAM(w), std::memory_order_relaxed);
         // Foreground is checked here too, including when Present is suspended on Alt+Tab.
         if (m == WM_KILLFOCUS || (m == WM_ACTIVATEAPP && !w)) g_menuOpen.store(false);
@@ -9992,7 +10495,7 @@ static DXGI_FORMAT ImGuiUnwrapRtvFmt(DXGI_FORMAT fmt) {
 }
 
 static bool EnsureImguiOffscreenTarget(UINT w, UINT h) {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     const auto& g_dev = g_worker.dev;
 #endif
     if (!g_dev || w == 0 || h == 0) return false;
@@ -10016,7 +10519,7 @@ static bool EnsureImguiOffscreenTarget(UINT w, UINT h) {
     rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     g_dev->CreateRenderTargetView(g_imguiTex.Get(), &rtvd, g_imguiRtvHeap->GetCPUDescriptorHandleForHeapStart());
 
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     UINT srvInc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 #else
     UINT srvInc = g_inc ? g_inc : g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -10033,7 +10536,7 @@ static bool EnsureImguiOffscreenTarget(UINT w, UINT h) {
 }
 
 static bool EnsureImguiComposePso(DXGI_FORMAT rtvFmt) {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     const auto& g_dev = g_worker.dev;
 #endif
     if (!g_dev) return false;
@@ -10089,7 +10592,7 @@ static bool EnsureImguiComposePso(DXGI_FORMAT rtvFmt) {
 }
 
 static void ImGuiComposeParams(DXGI_FORMAT rtvFmt, UINT& outMode, float& outScale) {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     const int outputHdr = g_bOutHdrMode.load(std::memory_order_relaxed);
     outMode = outputHdr == 2 ? 3u : outputHdr == 1 ? 2u : 0u;
     outScale = outputHdr == 2 ? 203.0f / 10000.0f : outputHdr == 1 ? 203.0f / 80.0f : 1.0f;
@@ -10113,7 +10616,7 @@ static void ImGuiComposeParams(DXGI_FORMAT rtvFmt, UINT& outMode, float& outScal
 
 static void DrawImguiOffscreenAndComposite(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt,
                                            D3D12_RESOURCE_STATES outputState) {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     const auto& g_dev = g_worker.dev;
 #endif
     const auto desc = rt->GetDesc();
@@ -10122,7 +10625,7 @@ static void DrawImguiOffscreenAndComposite(ID3D12GraphicsCommandList* cl, ID3D12
     if (!EnsureImguiOffscreenTarget(w, h) || !EnsureImguiComposePso(rtvFmt)) return;
 
     UINT rtvInc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     UINT srvInc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 #else
     UINT srvInc = g_inc ? g_inc : g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -10165,9 +10668,11 @@ static void DrawImguiOffscreenAndComposite(ID3D12GraphicsCommandList* cl, ID3D12
     cl->DrawInstanced(3, 1, 0, 0);
     Barrier(cl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, outputState);
 
-#ifndef COGPU_VULKAN_WORKER
-    ID3D12DescriptorHeap* hs[] = { g_heap.Get() };
-    cl->SetDescriptorHeaps(1, hs);
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+    if (g_heap) {
+        ID3D12DescriptorHeap* hs[] = { g_heap.Get() };
+        cl->SetDescriptorHeaps(1, hs);
+    }
 #endif
 }
 
@@ -10198,14 +10703,14 @@ static bool AddMenuChineseFont(ImGuiIO& io) {
     return false;
 }
 
-static void FormatCoGpuMenuTitle(char* out, size_t cap) {
-    const std::string keyName = CoGpuKeyName(g_hotkeys.menuVk.load(std::memory_order_relaxed));
-    snprintf(out, cap, "跨卡 NR 参数（%s 开关 · 鼠标操作 · 悬停看说明）###CoGpuNrMenuWindow",
+static void FormatTwoRadeonNrMenuTitle(char* out, size_t cap) {
+    const std::string keyName = TwoRadeonNrKeyName(g_hotkeys.menuVk.load(std::memory_order_relaxed));
+    snprintf(out, cap, "跨卡 NR 参数（%s 开关 · 鼠标操作 · 悬停看说明）###TwoRadeonNrMenuWindow",
              keyName.c_str());
 }
 
 static bool ProxyImGuiInit() {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     const auto& g_dev = g_worker.dev;
 #endif
     if (g_imguiInited || g_imguiFail) return g_imguiInited;
@@ -10282,8 +10787,10 @@ static const OptiPluginApi kLegacyMenuApi = [] {
     return api;
 }();
 
-static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible,
-                           D3D12_RESOURCE_STATES outputState) {
+static std::mutex g_imguiMtx;
+
+static void ProxyImGuiDrawUnlocked(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible,
+                                   D3D12_RESOURCE_STATES outputState) {
     if (!g_imguiInited || g_imguiFail || !rt) return;
     g_menuVisible = g_menuOpen;
     if (!g_menuVisible) { return; }
@@ -10325,10 +10832,10 @@ static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bo
         ImGui::SetNextWindowPos(ImVec2(80, 80), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize(ImVec2(900, 780), ImGuiCond_FirstUseEver);
         char winTitle[160];
-        FormatCoGpuMenuTitle(winTitle, sizeof(winTitle));
+        FormatTwoRadeonNrMenuTitle(winTitle, sizeof(winTitle));
         ImGui::Begin(winTitle, &g_menuVisible,
                      ImGuiWindowFlags_NoCollapse);   // 允许拖动(NoMove 未设)与缩放
-        DrawCoGpuOptiMenu(&kLegacyMenuApi, nullptr, nullptr, nullptr);
+        DrawTwoRadeonNrOptiMenu(&kLegacyMenuApi, nullptr, nullptr, nullptr);
         ImGui::Separator();
         float us = (float)g_uiScale;
         if (ImGui::SliderFloat("界面缩放", &us, 0.6f, 2.5f, "%.2f")) g_uiScale = us;
@@ -10344,6 +10851,35 @@ static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bo
         g_imguiFail = true;
         Log("ImGui: 绘制异常（已禁用）");
     }
+}
+
+static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible,
+                           D3D12_RESOURCE_STATES outputState) {
+    std::lock_guard<std::mutex> lk(g_imguiMtx);
+    ProxyImGuiDrawUnlocked(cl, rt, wmEligible, outputState);
+}
+
+extern "C" __declspec(dllexport) void AmdNrDrawMenuOnPresent(void* clRaw, void* bbRaw) {
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+    if (!clRaw || !bbRaw || !g_rrActive || !g_menuOpen || !g_imguiInited || g_imguiFail) return;
+    auto* cl = static_cast<ID3D12GraphicsCommandList*>(clRaw);
+    auto* bb = static_cast<ID3D12Resource*>(bbRaw);
+    ID3D12Device* bbDev = nullptr;
+    if (!g_dev || FAILED(bb->GetDevice(IID_PPV_ARGS(&bbDev))) || bbDev != g_dev.Get()) {
+        if (bbDev) bbDev->Release();
+        return;
+    }
+    bbDev->Release();
+    static bool onceLogged = false;
+    if (!onceLogged) {
+        onceLogged = true;
+        Log("OpenRR: 独立菜单已启用 Present 后缓冲合成");
+    }
+    ProxyImGuiDraw(cl, bb, false, D3D12_RESOURCE_STATE_PRESENT);
+#else
+    (void)clRaw;
+    (void)bbRaw;
+#endif
 }
 static DWORD WINAPI HotkeyThread(LPVOID) {
     bool p10 = false;
@@ -10375,6 +10911,8 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
     int prevMenuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
     int prevNrVk   = g_hotkeys.nrVk.load(std::memory_order_relaxed);
     bool pDel = false;
+    bool previousPlus = false;
+    ULONGLONG captureStarted = 0;
     while (true) {
         UiGateTick();   // ★ v4 P21：心跳主循环（UI 打开 → STOPPING → 排空 → STOPPED → 关闭 → STARTING；含 P22 热更新）
         // ★ 2077 每帧都会 ClipCursor 把光标锁回画面中心：菜单开着时必须每 tick 清一次，
@@ -10411,7 +10949,7 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
                 while (ShowCursor(FALSE) >= 0) {}
                 RestoreCursorClipAfterMenuClose(g_gameHwnd);
             }
-            Log("*** %s: 参数菜单 %s ***", CoGpuKeyName(menuVk).c_str(), g_menuOpen ? "开" : "关");
+            Log("*** %s: 参数菜单 %s ***", TwoRadeonNrKeyName(menuVk).c_str(), g_menuOpen ? "开" : "关");
         }
         pDel = dDel;
         prevMenuVk = menuVk;
@@ -10420,6 +10958,23 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
         bool dF9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
         F9Id::Tick(dF9 && !pF9);
         pF9 = dF9;
+
+        const bool plus = NrInputCapture::PlusDown((GetAsyncKeyState(VK_ADD) & 0x8000) != 0,
+            (GetAsyncKeyState(VK_OEM_PLUS) & 0x8000) != 0, (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+        const auto captureNow = GetTickCount64();
+        if (captureStarted && captureNow - captureStarted >= NrInputCapture::kDurationMs) {
+            Log("NR-CAPTURE: 10-second window ended");
+            captureStarted = 0;
+        }
+        if (plus && !previousPlus && !captureBusy) {
+            DWORD foregroundPid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &foregroundPid);
+            if (foregroundPid == GetCurrentProcessId() && g_inputCaptureWindow.Start(captureNow)) {
+                captureStarted = captureNow;
+                Log("NR-CAPTURE: + started 10 seconds, outputs in dlssnr-amd-capture");
+            }
+        }
+        previousPlus = plus;
 
         const bool d10 = (nrVk > 0) && ((GetAsyncKeyState(nrVk) & 0x8000) != 0);
         // ★ v4 P23：开关 NR 走模式矩阵（特性未启用时内部退回旧行为：只切 g_nrOn）
@@ -10542,7 +11097,7 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
 }
 
 BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID lpvReserved) {
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = mod;
         DisableThreadLibraryCalls(mod);
@@ -10588,7 +11143,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID lpvReserved) {
     return TRUE;
 }
 
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
 #include "vulkan/vulkan_menu.inl"
 #include "vulkan/vulkan_b_worker.inl"
 #endif

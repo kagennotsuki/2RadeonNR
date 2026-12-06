@@ -6,11 +6,11 @@ static bool BeginMenuSection(const OptiPluginApi* api, const char* title, bool d
     return true;
 }
 
-static void DrawCoGpuProcessingMenu(const OptiPluginApi* api, bool nrActive) {
+static void DrawTwoRadeonNrProcessingMenu(const OptiPluginApi* api, bool nrActive) {
     if (!BeginMenuSection(api, "NR 处理方式", true)) return;
     auto processing = CurrentProcessing();
     int32_t processingChoice = int(processing.mode);
-    const char* processingItems[] = {"CoGPU 现行处理", "wilsjo2 (社区版)", "RenoDX (电影 / HDR 版)"};
+    const char* processingItems[] = {"2RadeonNR 现行处理", "wilsjo2 (社区版)", "RenoDX (电影 / HDR 版)"};
     bool processingEdited = api->Combo &&
         api->Combo("处理方式", &processingChoice, processingItems, 3, nullptr);
     if (processingEdited) processing.mode = static_cast<NrProcessing::Mode>(processingChoice);
@@ -20,9 +20,9 @@ static void DrawCoGpuProcessingMenu(const OptiPluginApi* api, bool nrActive) {
         const bool running = (processingLive & kProcessingRunning) != 0 && nrActive;
         if (!NgxBackendHasProcessing()) api->TextDisabled("等待支持双处理方式的无头核心");
         else if (processingLive & kProcessingHdr) {
-            if (!NgxBackendHasHdrProcessing()) api->TextDisabled("当前核心不支持 HDR 双处理，HDR 正在使用 CoGPU 现行处理");
+            if (!NgxBackendHasHdrProcessing()) api->TextDisabled("当前核心不支持 HDR 双处理，HDR 正在使用 2RadeonNR 现行处理");
             else if (sameMode && running) api->TextDisabled("HDR 处理已输出");
-            else if ((processingLive & 3u) == 0u) api->TextDisabled("HDR 回退 CoGPU 现行处理（等待原始 HDR 合约）");
+            else if ((processingLive & 3u) == 0u) api->TextDisabled("HDR 回退 2RadeonNR 现行处理（等待原始 HDR 合约）");
             else api->TextDisabled("已选择，等待 HDR 处理帧");
         } else if (sameMode && running)
             api->TextDisabled("SDR 处理已输出");
@@ -79,7 +79,7 @@ static void DrawCoGpuProcessingMenu(const OptiPluginApi* api, bool nrActive) {
                     continue;
                 }
                 float value = processing.values[i];
-                // ImGui's hidden suffix avoids collisions with the existing CoGPU controls.
+                // ImGui's hidden suffix avoids collisions with the existing 2RadeonNR controls.
                 const std::string label = std::string(key.label) + "##processing." + key.name;
                 bool changed = false;
                 if (key.kind == NrProcessing::kBool && api->Checkbox) {
@@ -109,7 +109,7 @@ static void DrawCoGpuProcessingMenu(const OptiPluginApi* api, bool nrActive) {
     if (processingEdited) SetProcessing(processing);
 }
 
-static void DrawCoGpuHotkeyMenu(const OptiPluginApi* api) {
+static void DrawTwoRadeonNrHotkeyMenu(const OptiPluginApi* api) {
     if (!BeginMenuSection(api, "快捷键设置 (单键绑定)", false)) return;
     if (api->TextDisabled) {
         api->TextDisabled("不支持组合键；点击按键按钮后按新按键修改（Esc 取消 · Backspace 解绑 · 改动可随「保存设置」持久化）");
@@ -122,24 +122,24 @@ static void DrawCoGpuHotkeyMenu(const OptiPluginApi* api) {
         std::atomic<int>* target;
         int defVk;
     };
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
     constexpr bool kMenuIsVulkan = true;
 #else
     constexpr bool kMenuIsVulkan = false;
 #endif
     const HotkeySlot slots[] = {
-        {0, "独立菜单快捷键", "hk_menu", &g_hotkeys.menuVk, CoGpuDefaultMenuHotkey(kMenuIsVulkan)},
-        {1, "开关 NR 快捷键", "hk_nr", &g_hotkeys.nrVk, CoGpuDefaultNrHotkey(kMenuIsVulkan)},
+        {0, "独立菜单快捷键", "hk_menu", &g_hotkeys.menuVk, TwoRadeonNrDefaultMenuHotkey(kMenuIsVulkan)},
+        {1, "开关 NR 快捷键", "hk_nr", &g_hotkeys.nrVk, TwoRadeonNrDefaultNrHotkey(kMenuIsVulkan)},
     };
     if (g_hotkeys.capturingSlot >= 0) {
         int vk = 0;
         const int waitingSlot = g_hotkeys.capturingSlot;
         if (g_hotkeys.PollCapture(vk) && vk != VK_ESCAPE) {
-            const int normalized = (vk == VK_BACK) ? 0 : CoGpuNormalizeHotkey(vk);
+            const int normalized = (vk == VK_BACK) ? 0 : TwoRadeonNrNormalizeHotkey(vk);
             for (const auto& s : slots) {
                 if (s.id == waitingSlot) {
                     s.target->store(normalized, std::memory_order_release);
-                    Log("菜单(快捷键): %s -> %s", s.label, CoGpuKeyName(normalized).c_str());
+                    Log("菜单(快捷键): %s -> %s", s.label, TwoRadeonNrKeyName(normalized).c_str());
                     break;
                 }
             }
@@ -154,7 +154,7 @@ static void DrawCoGpuHotkeyMenu(const OptiPluginApi* api) {
         if (waiting) {
             btnLabel = "请按任意键...##bind_" + std::string(s.keyTag);
         } else {
-            btnLabel = CoGpuKeyName(s.target->load(std::memory_order_relaxed)) + " (修改)##bind_" + s.keyTag;
+            btnLabel = TwoRadeonNrKeyName(s.target->load(std::memory_order_relaxed)) + " (修改)##bind_" + s.keyTag;
         }
         if (api->Button && api->Button(btnLabel.c_str())) {
             if (waiting) g_hotkeys.CancelCapture();
@@ -168,7 +168,7 @@ static void DrawCoGpuHotkeyMenu(const OptiPluginApi* api) {
         if (api->Button && api->Button(resetLabel.c_str())) {
             if (waiting) g_hotkeys.CancelCapture();
             s.target->store(s.defVk, std::memory_order_release);
-            Log("菜单(快捷键): %s 恢复默认 -> %s", s.label, CoGpuKeyName(s.defVk).c_str());
+            Log("菜单(快捷键): %s 恢复默认 -> %s", s.label, TwoRadeonNrKeyName(s.defVk).c_str());
         }
     }
 
@@ -180,7 +180,7 @@ static void DrawCoGpuHotkeyMenu(const OptiPluginApi* api) {
     }
 }
 
-static void DrawCoGpuOptiMenu(const OptiPluginApi* api, const char* statusText,
+static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* statusText,
                              int* ioNrOn, int* ioRestartRequested) {
     if (!api) return;
     EnsureStartupSavedParamsLoaded();
@@ -197,12 +197,12 @@ static void DrawCoGpuOptiMenu(const OptiPluginApi* api, const char* statusText,
     };
 
     const bool nrActive = ioNrOn ? (*ioNrOn != 0) : g_nrOn;
-    if (BeginMenuSection(api, "运行状态 (CoGPU NR)", true)) {
+    if (BeginMenuSection(api, "运行状态 (2RadeonNR)", true)) {
         if (statusText && statusText[0] && api->Text) api->Text(statusText);
         if (api->TextDisabled) {
             const std::string hkSummary = "当前快捷键：" +
-                CoGpuKeyName(g_hotkeys.nrVk.load(std::memory_order_relaxed)) + " 开关 NR，" +
-                CoGpuKeyName(g_hotkeys.menuVk.load(std::memory_order_relaxed)) + " 开关独立面板";
+                TwoRadeonNrKeyName(g_hotkeys.nrVk.load(std::memory_order_relaxed)) + " 开关 NR，" +
+                TwoRadeonNrKeyName(g_hotkeys.menuVk.load(std::memory_order_relaxed)) + " 开关独立面板";
             api->TextDisabled(hkSummary.c_str());
         }
 
@@ -214,12 +214,12 @@ static void DrawCoGpuOptiMenu(const OptiPluginApi* api, const char* statusText,
         bool nrCheck = nrActive;
         if (api->Checkbox && api->Checkbox("启用 Neural Radiance (NR 总开关)", &nrCheck)) {
             if (ioNrOn) *ioNrOn = nrCheck ? 1 : 0;
-#ifndef COGPU_VULKAN_WORKER
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
             if (nrCheck != g_nrOn) UiGateHotkeyToggle();
 #endif
         }
 
-#ifdef COGPU_VULKAN_WORKER
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
         bool keepOverlay = g_keepBOverlayUnfocused.load(std::memory_order_relaxed);
         if (api->Checkbox && api->Checkbox("失焦时保留覆盖层", &keepOverlay))
             g_keepBOverlayUnfocused.store(keepOverlay, std::memory_order_relaxed);
@@ -264,7 +264,7 @@ static void DrawCoGpuOptiMenu(const OptiPluginApi* api, const char* statusText,
         }
     }
 
-    DrawCoGpuHotkeyMenu(api);
+    DrawTwoRadeonNrHotkeyMenu(api);
 
     if (g_backendNgx && BeginMenuSection(api, NgxBackendHas010() ? "0.1.0-hotfix 网络模型与显存" : "0.0.9 网络模型与显存", true)) {
         DrawNrNetworkMenu(
@@ -279,7 +279,7 @@ static void DrawCoGpuOptiMenu(const OptiPluginApi* api, const char* statusText,
             [api](const char* label) { return api->Button && api->Button(label); });
     }
 
-    DrawCoGpuProcessingMenu(api, nrActive);
+    DrawTwoRadeonNrProcessingMenu(api, nrActive);
 
     if (BeginMenuSection(api, "NR 网络控制与推理分辨率", true)) {
         bool ctrlOn = g_nrCtrlOn;

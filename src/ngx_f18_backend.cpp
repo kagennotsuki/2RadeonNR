@@ -6,7 +6,7 @@
 //   3) expose the answer texture for the caller to copy out
 // The core (slot ring / cross-card / compose / present / diagnostics) is untouched.
 //
-// Everything here comes from measurement (2026-10-30, see the handoff doc section 9):
+// Measured invariants for dlssnr_core.dll NGX feature 18:
 //   * the parameter block MUST come from GetCapabilityParameters() (not AllocateParameters)
 //   * CreationNodeMask / VisibilityNodeMask = 1 at create time
 //   * every subrect is written each frame (including OutputSubrect width/height)
@@ -15,8 +15,7 @@
 //     device is removed (0x887A0001) -- measured, and proved by A/B
 //   * the answer must NOT be read right after Evaluate in the same list (garbage); the caller
 //     copies it in a later submission -- measured
-//   * depth is not fed: the network takes no depth; dlssnr_core reads it only for the motion-vector
-//     lookup when Motion Without Depth=0 (default 1)
+//   * depth is optional and passed when available for motion-vector lookup
 //
 #include <windows.h>
 #include <d3d12.h>
@@ -56,14 +55,24 @@ static void NgxLog(const char* fmt, ...) {
     }
     ReleaseSRWLockExclusive(&g_ngxLogLock);
 }
+static std::string NormalizeStorageDir(std::string dir) {
+    if (dir.size() > 11) {
+        const char* tail = dir.c_str() + (dir.size() - 11);
+        if (_stricmp(tail, "\\_storage_\\") == 0 || _stricmp(tail, "/_storage_/") == 0 ||
+            _stricmp(tail, "\\_storage_/") == 0 || _stricmp(tail, "/_storage_\\") == 0) {
+            dir.resize(dir.size() - 10);
+        }
+    }
+    return dir;
+}
 static std::string ExeDir() {
     char p[MAX_PATH] = { 0 };
     GetModuleFileNameA(nullptr, p, MAX_PATH);
     char* s = strrchr(p, '\\'); if (s) s[1] = 0;
-    return std::string(p);
+    return NormalizeStorageDir(std::string(p));
 }
 static std::string NgxDir() {
-#ifdef COGPU_ASI_BUILD
+#ifdef TWO_RADEON_NR_ASI_BUILD
     return ExeDir();
 #else
     char p[MAX_PATH] = { 0 };
@@ -72,7 +81,7 @@ static std::string NgxDir() {
                        (LPCSTR)&NgxDir, &self);
     GetModuleFileNameA(self, p, MAX_PATH);
     char* s = strrchr(p, '\\'); if (s) s[1] = 0;
-    return std::string(p);
+    return NormalizeStorageDir(std::string(p));
 #endif
 }
 static void NgxLogOpen() {
@@ -111,7 +120,7 @@ typedef int (*PFN_Create)(ID3D12GraphicsCommandList*, int, void*, void**);
 typedef int (*PFN_Eval)(ID3D12GraphicsCommandList*, const void*, const void*, void*);
 typedef int (*PFN_Release)(void*);
 typedef int (*PFN_Shutdown1)(ID3D12Device*);
-using PFN_CoreStatus = int (*)(CoGpuNrStatus*);
+using PFN_CoreStatus = int (*)(TwoRadeonNrStatus*);
 using PFN_CoreProduced = unsigned (*)();
 static std::atomic<PFN_CoreStatus> g_coreStatus{nullptr};
 using PFN_CoreProcessing = void (*)(const NrProcessing::Frame*);
@@ -243,7 +252,7 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev) {
     g_nb.Eval = (PFN_Eval)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_EvaluateFeature");
     g_nb.Release = (PFN_Release)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_ReleaseFeature");
     g_nb.Shutdown1 = (PFN_Shutdown1)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_Shutdown1");
-    g_nb.Produced = reinterpret_cast<PFN_CoreProduced>(GetProcAddress(g_nb.mod, "CoGpuNrProducedOutputV1"));
+    g_nb.Produced = reinterpret_cast<PFN_CoreProduced>(GetProcAddress(g_nb.mod, "TwoRadeonNrProducedOutputV1"));
     if (!g_nb.Init || !g_nb.GetCap || !g_nb.Create || !g_nb.Eval) {
         NgxLog("!! missing exports Init=%p GetCap=%p Create=%p Eval=%p",
                (void*)g_nb.Init, (void*)g_nb.GetCap, (void*)g_nb.Create, (void*)g_nb.Eval);
@@ -261,11 +270,11 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev) {
     if (!g_nb.params) return false;
     g_coreHasProduced.store(g_nb.Produced != nullptr, std::memory_order_release);
     g_coreStatus.store(reinterpret_cast<PFN_CoreStatus>(
-        GetProcAddress(g_nb.mod, "CoGpuNrGetStatusV1")), std::memory_order_release);
+        GetProcAddress(g_nb.mod, "TwoRadeonNrGetStatusV1")), std::memory_order_release);
     g_coreProcessing.store(reinterpret_cast<PFN_CoreProcessing>(
-        GetProcAddress(g_nb.mod, "CoGpuNrSetProcessingV1")), std::memory_order_release);
+        GetProcAddress(g_nb.mod, "TwoRadeonNrSetProcessingV1")), std::memory_order_release);
     g_coreHdr.store(reinterpret_cast<PFN_CoreHdr>(
-        GetProcAddress(g_nb.mod, "CoGpuNrSetHdrV1")), std::memory_order_release);
+        GetProcAddress(g_nb.mod, "TwoRadeonNrSetHdrV1")), std::memory_order_release);
     g_nb.ok = true;
     return true;
 }
@@ -350,9 +359,9 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
     NbSetU(P, "DLSSNR.DepthInverted", depthInverted ? 1u : 0u);
     NbSetU(P, "DLSSNR.Reset", useReset ? 1u : 0u);
     if (NgxBackendHas010()) {
-        NbSetU(P, "DLSSNR.CoGpu.PreHistory", g_nb.preHistory ? 1u : 0u);
-        NbSetF(P, "DLSSNR.CoGpu.PostHistory", g_nb.postHistory);
-        NbSetU(P, "DLSSNR.CoGpu.NewNoiseEveryFrame", g_nb.newNoise ? 1u : 0u);
+        NbSetU(P, "DLSSNR.2RadeonNR.PreHistory", g_nb.preHistory ? 1u : 0u);
+        NbSetF(P, "DLSSNR.2RadeonNR.PostHistory", g_nb.postHistory);
+        NbSetU(P, "DLSSNR.2RadeonNR.NewNoiseEveryFrame", g_nb.newNoise ? 1u : 0u);
     }
     // colour / output: whole allocation (origin must be zero)
     NbSetU(P, "DLSSNR.ColorSubrectBaseX", 0u);
@@ -431,7 +440,7 @@ bool NgxBackendHasHdrProcessing() {
 bool NgxBackendHas010() { return g_coreStatus.load(std::memory_order_acquire) != nullptr; }
 bool NgxBackendHasOutputStatus() { return g_coreHasProduced.load(std::memory_order_acquire); }
 bool NgxBackendProducedOutput() { return !g_nb.Produced || g_nb.Produced() != 0; }
-bool NgxBackendGetCoreStatus(CoGpuNrStatus& status) {
+bool NgxBackendGetCoreStatus(TwoRadeonNrStatus& status) {
     const auto query = g_coreStatus.load(std::memory_order_acquire);
     status.size = sizeof(status);
     return query && query(&status) != 0;

@@ -5,11 +5,11 @@
 #include <cstdint>
 #include "ffx_api_min.h"
 
-struct CoGpuVkPresentCallbacks;
-struct CoGpuVulkanRuntimeParams;
+struct TwoRadeonNrVkPresentCallbacks;
+struct TwoRadeonNrVulkanRuntimeParams;
 struct ffxDispatchDescUpscale;
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 
 using LogLine = void (*)(const char* message);
 
@@ -23,7 +23,7 @@ struct DispatchRestoreState {
 
 HRESULT CreateInteropDevices(VkInstance instance, VkPhysicalDevice physical,
                              ID3D12Device** render, ID3D12Device** worker, LogLine log);
-const CoGpuVkPresentCallbacks* PresentCallbacks(LogLine log);
+const TwoRadeonNrVkPresentCallbacks* PresentCallbacks(LogLine log);
 
 void ReportDevice(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDeviceProcAddr deviceProc,
                   LogLine log);
@@ -37,4 +37,4 @@ void DrawPluginTabHost(const void* optiApi, void* optiPlugin);
 void GetRuntimeStatus(bool& outNrEnabled, bool& outBReady,
                       uint64_t& outPresented, uint64_t& outFfxDispatches);
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

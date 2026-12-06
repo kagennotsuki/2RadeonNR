@@ -22,6 +22,7 @@ struct AdapterFrameDesc {
     void* contextToken = nullptr;
     void* commandList = nullptr;
     bool hasUnsupportedExt = false;
+    bool rayReconstruction = false;
     AdapterResource color;
     AdapterResource motionVectors;
     AdapterResource depth;

@@ -1,4 +1,4 @@
-# Build the Vulkan-only CoGPU worker with the baseline D3D12 compute and UI code.
+# Build the Vulkan-only 2RadeonNR worker with the baseline D3D12 compute and UI code.
 param(
     [string]$Out = (Join-Path $PSScriptRoot '..\out\vulkan-worker'),
     [string]$VulkanInclude = $(if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Include' })
@@ -44,13 +44,13 @@ $cppSrcs = @(
 $cl = @(
     'cl /nologo /LD /O2 /Ob2 /MT /GR /EHsc /std:c++20 /utf-8',
     '/DWIN32 /D_WINDOWS /DNDEBUG /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN',
-    '/DCOGPU_VULKAN_WORKER /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release" /DIMGUI_IMPL_VULKAN_NO_PROTOTYPES',
+    '/DTWO_RADEON_NR_VULKAN_WORKER /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release" /DIMGUI_IMPL_VULKAN_NO_PROTOTYPES',
     ($incs -join ' '),
     ($cppSrcs -join ' '),
     "/Fo`"$Out\\`" /Fd`"$Out\vc.pdb`"",
     '/link',
-    "/IMPLIB:`"$Out\cogpu_vulkan_worker.lib`"",
-    "/OUT:`"$Out\cogpu_vulkan_worker.dll`"",
+    "/IMPLIB:`"$Out\2radeonnr_vulkan_worker.lib`"",
+    "/OUT:`"$Out\2radeonnr_vulkan_worker.dll`"",
     '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib dxcore.lib dcomp.lib d3d11.lib d3dcompiler.lib',
     'kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib'
 ) -join ' '
@@ -58,5 +58,5 @@ $cl = @(
 $cmd = "`"$vcvars`" >nul 2>&1 && cd /d `"$src`" && $cl"
 & cmd.exe /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "compile failed exit=$LASTEXITCODE" }
-$dll = Join-Path $Out 'cogpu_vulkan_worker.dll'
+$dll = Join-Path $Out '2radeonnr_vulkan_worker.dll'
 Write-Host "[build-vulkan-worker] OK $((Get-Item $dll).Length) bytes -> $dll"

@@ -4,7 +4,7 @@
 #include <cstdint>
 
 // Optional entry returned by a registered OptiScaler Vulkan FFX provider.
-struct CoGpuVkPresentInfo {
+struct TwoRadeonNrVkPresentInfo {
     uint32_t size;
     VkPhysicalDevice physical;
     VkDevice device;
@@ -22,9 +22,9 @@ struct CoGpuVkPresentInfo {
     uint32_t menuAllowed;
 };
 
-struct CoGpuVkPresentCallbacks {
+struct TwoRadeonNrVkPresentCallbacks {
     uint32_t size;
-    VkSemaphore (*capture)(const CoGpuVkPresentInfo*);
+    VkSemaphore (*capture)(const TwoRadeonNrVkPresentInfo*);
     void (*result)(VkSwapchainKHR, VkResult);
     void (*release)(VkDevice, VkSwapchainKHR);
     // Optional (v2): intercept queue submissions containing tracked ffxDispatch command buffers.
@@ -35,4 +35,4 @@ struct CoGpuVkPresentCallbacks {
     void (*releaseMenu)(VkDevice device, VkSwapchainKHR swapchain);
 };
 
-using CoGpuGetVkPresentCallbacks = const CoGpuVkPresentCallbacks* (*)();
+using TwoRadeonNrGetVkPresentCallbacks = const TwoRadeonNrVkPresentCallbacks* (*)();

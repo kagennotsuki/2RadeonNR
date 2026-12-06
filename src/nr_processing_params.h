@@ -130,7 +130,7 @@ struct Frame {
 
 inline constexpr std::uint32_t kFormB = 1u;
 
-// Optional HDR frame contract passed alongside Frame via CoGpuNrSetHdrV1.
+// Optional HDR frame contract passed alongside Frame via TwoRadeonNrSetHdrV1.
 inline constexpr std::uint32_t kHdrVersion = 1u;
 inline constexpr std::uint32_t kHdrIsHdr = 1u << 0;
 inline constexpr std::uint32_t kHdrAutoExposure = 1u << 1;

@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace CoGpuVk {
+namespace TwoRadeonNrVk {
 
 struct PresentCopyCommands {
     PFN_vkCmdPipelineBarrier barrier{};
@@ -41,4 +41,4 @@ struct PresentCopySync {
 VkResult SubmitPresentCopy(PFN_vkQueueSubmit submit, VkQueue queue, VkCommandBuffer commandBuffer,
                            const VkPresentInfoKHR& presentInfo, const PresentCopySync& sync);
 
-} // namespace CoGpuVk
+} // namespace TwoRadeonNrVk

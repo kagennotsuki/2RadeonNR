@@ -1,6 +1,7 @@
 #include "ffx_api_min.h"
 #include "optiscaler_plugin.h"
 #include "vulkan_b_worker.h"
+#include "vulkan_fault_trace.h"
 #include "vulkan_interop.h"
 #include "vulkan_present_host.h"
 
@@ -15,7 +16,7 @@
 
 namespace {
 
-constexpr char providerName[] = "CoGPU Vulkan";
+constexpr char providerName[] = "2RadeonNR Vulkan";
 constexpr ffxStructType_t backendVkV2 = 0x01000003u;
 
 struct VulkanBackend {
@@ -68,19 +69,19 @@ void LoadBackend() {
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(&backendLoad), &self)) {
-        Log(OptiLog_Error, "[CoGPU Vulkan] cannot locate the plugin module");
+        Log(OptiLog_Error, "[2RadeonNR Vulkan] cannot locate the plugin module");
         return;
     }
 
     wchar_t moduleName[32768];
     const DWORD length = GetModuleFileNameW(self, moduleName, ARRAYSIZE(moduleName));
     if (length == 0 || length == ARRAYSIZE(moduleName)) {
-        Log(OptiLog_Error, "[CoGPU Vulkan] cannot resolve the plugin path");
+        Log(OptiLog_Error, "[2RadeonNR Vulkan] cannot resolve the plugin path");
         return;
     }
 
     const auto optiDir = std::filesystem::path(moduleName).parent_path().parent_path();
-    auto path = optiDir / L"amd_fidelityfx_upscaler_vk_cogpu.dll";
+    auto path = optiDir / L"amd_fidelityfx_upscaler_vk_2radeonnr.dll";
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         path = optiDir / L"amd_fidelityfx_upscaler_vk.dll";
     }
@@ -89,7 +90,7 @@ void LoadBackend() {
     if (!module) {
         char message[160];
         std::snprintf(message, sizeof(message),
-                      "[CoGPU Vulkan] load amd_fidelityfx_upscaler_vk.dll failed, Win32=%lu",
+                      "[2RadeonNR Vulkan] load amd_fidelityfx_upscaler_vk.dll failed, Win32=%lu",
                       GetLastError());
         Log(OptiLog_Error, message);
         return;
@@ -105,11 +106,11 @@ void LoadBackend() {
     };
     if (!exports.create || !exports.destroy || !exports.configure || !exports.query || !exports.dispatch) {
         FreeLibrary(module);
-        Log(OptiLog_Error, "[CoGPU Vulkan] incomplete Vulkan FidelityFX exports");
+        Log(OptiLog_Error, "[2RadeonNR Vulkan] incomplete Vulkan FidelityFX exports");
         return;
     }
     ffx = exports;
-    Log(OptiLog_Info, "[CoGPU Vulkan] SDK Vulkan upscaler resolved");
+    Log(OptiLog_Info, "[2RadeonNR Vulkan] SDK Vulkan upscaler resolved");
 }
 
 const VulkanBackend* FindVulkanBackend(const ffxApiHeader* header) {
@@ -125,7 +126,7 @@ ffxReturnCode_t Create(ffxContext* context, ffxCreateContextDescHeader* desc,
                        const ffxAllocationCallbacks* callbacks) {
     const auto result = ffx.create(context, desc, callbacks);
     char message[256];
-    std::snprintf(message, sizeof(message), "[CoGPU Vulkan] ffxCreateContext result=%u", result);
+    std::snprintf(message, sizeof(message), "[2RadeonNR Vulkan] ffxCreateContext result=%u", result);
     Log(result == FFX_API_RETURN_OK ? OptiLog_Info : OptiLog_Error, message);
     if (result != FFX_API_RETURN_OK || !context || !*context) {
         return result;
@@ -144,24 +145,24 @@ ffxReturnCode_t Create(ffxContext* context, ffxCreateContextDescHeader* desc,
     version.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     const auto versionResult = ffx.query(context, &version.header);
     std::snprintf(message, sizeof(message),
-                  "[CoGPU Vulkan] active provider query=%u id=%llx name=%s",
+                  "[2RadeonNR Vulkan] active provider query=%u id=%llx name=%s",
                   versionResult, static_cast<unsigned long long>(version.versionId),
                   version.versionName ? version.versionName : "(unknown)");
     Log(OptiLog_Info, message);
 
     if (const auto* backend = FindVulkanBackend(desc)) {
-        CoGpuVk::ReportDevice(backend->physicalDevice, backend->device, backend->getDeviceProcAddr, LogInfoLine);
-        CoGpuVk::OnFfxCreate(*context, backend->physicalDevice, backend->device, backend->getDeviceProcAddr,
+        TwoRadeonNrVk::ReportDevice(backend->physicalDevice, backend->device, backend->getDeviceProcAddr, LogInfoLine);
+        TwoRadeonNrVk::OnFfxCreate(*context, backend->physicalDevice, backend->device, backend->getDeviceProcAddr,
                              createFlags, LogInfoLine);
     } else {
-        Log(OptiLog_Warn, "[CoGPU Vulkan] Vulkan V2 device descriptor absent");
+        Log(OptiLog_Warn, "[2RadeonNR Vulkan] Vulkan V2 device descriptor absent");
     }
     return result;
 }
 
 ffxReturnCode_t Destroy(ffxContext* context, const ffxAllocationCallbacks* callbacks) {
     if (context && *context) {
-        CoGpuVk::OnFfxDestroy(*context);
+        TwoRadeonNrVk::OnFfxDestroy(*context);
         std::lock_guard lock(contextMutex);
         contextFlags.erase(*context);
     }
@@ -171,16 +172,22 @@ ffxReturnCode_t Destroy(ffxContext* context, const ffxAllocationCallbacks* callb
 ffxReturnCode_t Dispatch(ffxContext* context, const ffxDispatchDescHeader* desc) {
     if (desc && desc->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE && context && *context) {
         ffxDispatchDescUpscale localDesc = *reinterpret_cast<const ffxDispatchDescUpscale*>(desc);
-        CoGpuVk::DispatchRestoreState restore{};
-        const auto action = CoGpuVk::BeforeFfxDispatch(*context, localDesc, restore);
+        TwoRadeonNrVk::DispatchRestoreState restore{};
+        const auto action = TwoRadeonNrVk::BeforeFfxDispatch(*context, localDesc, restore);
         const ffxReturnCode_t result = ffx.dispatch(context, desc);
-        CoGpuVk::AfterFfxDispatch(*context, localDesc, restore, result);
+        TwoRadeonNrVk::AfterFfxDispatch(*context, localDesc, restore, result);
 
         const uint64_t frame = dispatchCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        TwoRadeonNrVk::TraceVulkanFault(TwoRadeonNrVk::VulkanFaultEvent::UpscaleRecord,
+                                 {TwoRadeonNrVk::TraceId(localDesc.commandList), TwoRadeonNrVk::TraceId(*context),
+                                  frame, result, TwoRadeonNrVk::TraceId(localDesc.color.resource),
+                                  TwoRadeonNrVk::TraceId(localDesc.output.resource), static_cast<uint64_t>(action),
+                                  TwoRadeonNrVk::TraceId(localDesc.motionVectors.resource),
+                                  TwoRadeonNrVk::TraceId(localDesc.depth.resource)});
         if (frame <= 3 || frame % 300 == 0) {
             char message[320];
             std::snprintf(message, sizeof(message),
-                          "[CoGPU Vulkan] ffxDispatch frame=%llu result=%u render=%ux%u output=%ux%u "
+                          "[2RadeonNR Vulkan] ffxDispatch frame=%llu result=%u render=%ux%u output=%ux%u "
                           "format=%u/%u mv=%s depth=%s reset=%u action=%d",
                           static_cast<unsigned long long>(frame), result, localDesc.renderSize.width,
                           localDesc.renderSize.height, localDesc.upscaleSize.width, localDesc.upscaleSize.height,
@@ -199,8 +206,8 @@ HMODULE GetFfxBackendModule() {
     return ffx.module;
 }
 
-const CoGpuVkPresentCallbacks* GetPresentCallbacks() {
-    return CoGpuVk::PresentCallbacks(LogInfoLine);
+const TwoRadeonNrVkPresentCallbacks* GetPresentCallbacks() {
+    return TwoRadeonNrVk::PresentCallbacks(LogInfoLine);
 }
 
 void* Resolve(void*, const char* name) {
@@ -223,13 +230,13 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, O
     hostApi = api;
     hostPlugin = plugin;
     if (!api || !OPTI_API_HAS(api, RegisterProvider) || !api->RegisterProvider) {
-        Log(OptiLog_Error, "[CoGPU Vulkan] OptiScaler does not offer the provider API");
+        Log(OptiLog_Error, "[2RadeonNR Vulkan] OptiScaler does not offer the provider API");
         return false;
     }
 
     const bool registered = api->RegisterProvider(plugin, providerName, OptiProvider_FfxVk, Resolve, nullptr);
     Log(registered ? OptiLog_Info : OptiLog_Error,
-        registered ? "[CoGPU Vulkan] registered Vulkan FidelityFX provider"
-                   : "[CoGPU Vulkan] host rejected Vulkan FidelityFX provider registration");
+        registered ? "[2RadeonNR Vulkan] registered Vulkan FidelityFX provider"
+                   : "[2RadeonNR Vulkan] host rejected Vulkan FidelityFX provider registration");
     return registered;
 }

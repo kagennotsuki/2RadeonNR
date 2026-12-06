@@ -21,7 +21,7 @@
 - **RDNA3（RX 7000 系）`20261204-ultra-new` 模型优化**：解锁 RX 7000 系 Silver 与 Small 全套优化档位并新增 **实验版超级性能（`Layers = 4`）**，默认开启 `NR_TCHAIN=1`，修复 `block62` / `block63` 注意力位置偏置导致的全屏噪点（RDNA4 / RX 9000 系保持原版逐字节不变）。
 - **RE 引擎 / REFramework 原生插件支持（RE9 实机验证）**：新增 `prebuilt/reframework/plugins/2radeonnr.dll`，统一剥离 `_storage_` 镜像路径、修复 `Worker::~Worker()` 退出崩溃，并新增 B 形态 64×64→目标分辨率 DComp 合成交换链绕过 OpenNR OptiScaler 包装及 SDR `R10G10B10A2_UNORM` `hdrMode=0` 修正。
 - **DX12 + OpenRR 路线稳定性修复（赛博朋克 2077 实机验证）**：256 MB 单一共享堆 `HeapPool` 解决 `CreateSharedHandle` 失败、`SafeGetWindowTextA` + `g_proxyInitializing` 修复 F10 菜单死锁、OpenRR `Present` 阶段调用 `AmdNrDrawMenuOnPresent` 绘制独立菜单、缺失 `c4/r28/queuehook` 自动默认启用 `C4-S3` / `r28=2` / `QUEUEHOOK`。
-- **全量更名 `2RadeonNR`**：二进制文件（`2radeonnr.asi`、`2radeonnr.dll`、`2radeonnr_vk.asi`、`2radeonnr_vulkan_worker.dll`、`dlssnr_core.dll`、`amd_fidelityfx_upscaler_dx12.dll`）、导出符号与配置全量完成迁移。
+- **全量更名 `2RadeonNR`**：二进制文件（`2radeonnr.asi`、`2radeonnr.dll`、`2radeonnr_vk.asi`、`2radeonnr_vulkan_worker.dll`、`dlssnr_core.dll`）、导出符号与配置全量完成迁移（旧版 FFX 独立代理已弃用）。
 
 ---
 
@@ -39,7 +39,7 @@
 ## 核心特性 / Features
 
 - **DX12 + RE 引擎 + Vulkan 三路线原生支持**：
-  - **DX12 路线**：OptiScaler ASI 插件 (`OptiScaler/plugins/2radeonnr.asi`) + 备选独立 FFX 代理 (`amd_fidelityfx_upscaler_dx12.dll`)；
+  - **DX12 路线**：OptiScaler ASI 插件 (`OptiScaler/plugins/2radeonnr.asi`)（旧版 FFX 独立代理已弃用）；
   - **RE 引擎 / REFramework 路线**：`reframework/plugins/2radeonnr.dll`（导出 `reframework_plugin_initialize`）+ `OpenNR`（`OptiScaler 0.7.1-opennr` + `OpenNrRrRuntime.dll`）或 `RedOtter`；
   - **Vulkan 路线**：OptiScaler Vulkan Provider (`OptiScaler/plugins/2radeonnr_vk.asi`) + 独立 Worker (`2radeonnr_vulkan_worker.dll`)，支持 DXCore / Vulkan LUID 双卡选卡，内置 Unity Vulkan 引擎的 `MV / Depth / Jitter` Y 轴垂直翻转修复与失焦覆盖层保留开关。
 - **纯神经卡 DComp 直出架构**：
@@ -66,10 +66,10 @@
 │   └── stage1_dlssnr_core/      # DLSSNR-AMD 0.1.0-hotfix 无头 dlssnr_core.dll 构建与资产脚本
 ├── installer/                   # C# WinForms 离线安装器源码与 Build-Installer.ps1 分包构建脚本
 ├── third_party/                 # Dear ImGui v1.90.9 (MIT)、MinHook、OptiScaler Plugin SDK、Vulkan 许可
-├── scripts/                     # 一键编译脚本（DX12 ASI / FFX 代理 / Vulkan Provider & Worker / SPIR-V / RDNA3 同步）
+├── scripts/                     # 一键编译脚本（DX12 ASI / Vulkan Provider & Worker / SPIR-V / RDNA3 同步；含已弃用 FFX 代理旧脚本）
 ├── configs/                     # xess_proxy.* 开关配置与 dlssnr-amd.ini
 ├── assets/                      # RDNA3 ultra-new 同步说明（二进制资产通过 Release 分包分发）
-├── prebuilt/                    # 已编译成品（DX12 ASI / REFramework DLL / FFX 代理 / Vulkan / dlssnr_core.dll）
+├── prebuilt/                    # 已编译成品（DX12 ASI / REFramework DLL / Vulkan / dlssnr_core.dll；standalone_ffx_proxy 已弃用）
 ├── verification/                # SHA256 指纹清单 (fingerprints.tsv) 与双卡互操作探针
 ├── LICENSE                      # PolyForm Noncommercial 1.0.0 + 上游项目 MIT 协作回馈授权
 └── THIRD_PARTY_NOTICES.md       # 第三方组件与上游致谢声明
@@ -118,7 +118,7 @@
    [FrameGen]
    Enabled = false
    ```
-   *(若未使用 OptiScaler，可仅用 `prebuilt/standalone_ffx_proxy/amd_fidelityfx_upscaler_dx12.dll` 配合 `dlssnr_core.dll` 替换支持 FSR 3.1+ 的外置 DLL，勿与 ASI 混用。)*
+   *(注：旧版 FFX 独立代理 `amd_fidelityfx_upscaler_dx12.dll` 路线已弃用，DX12 请统一使用 OptiScaler + `2radeonnr.asi`。)*
 
 #### 2. RE 引擎 / REFramework 游戏（如 RE9）
 
@@ -159,9 +159,6 @@
 # DX12 OptiScaler ASI / REFramework DLL
 powershell -ExecutionPolicy Bypass -File .\scripts\build_2radeonnr_asi.ps1
 
-# DX12 独立 FFX 代理 DLL
-powershell -ExecutionPolicy Bypass -File .\scripts\build_ffx_proxy.ps1
-
 # Vulkan SPIR-V 着色器 + Provider + Worker
 python .\scripts\build_vk_shaders.py
 powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_provider.ps1 -VulkanInclude <VulkanHeadersInclude>
@@ -181,9 +178,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 | `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `1,262,592` | `067230BA9FDC1B81A9C767B8B81C80ED851A6A2777E0276FD32C441327D14CE9` |
 | `prebuilt/reframework/plugins/2radeonnr.dll` | `1,262,592` | `067230BA9FDC1B81A9C767B8B81C80ED851A6A2777E0276FD32C441327D14CE9` |
 | `prebuilt/dlssnr_core.dll` | `6,514,582` | `46D8DCA6A667725FBA5E7F1E7A426944FEE645E84C51DFAE497DDDB1847088B8` |
-| `prebuilt/standalone_ffx_proxy/amd_fidelityfx_upscaler_dx12.dll` | `1,210,368` | `6ECBD9A887D313A071266A4C44CAF1A9F956FF4DA5D9B01388A560424A2B696B` |
 | `prebuilt/vulkan/2radeonnr_vk.asi` | `281,600` | `AB5E7282C91992DAC852DD78D1267E2181A03BCD258B8F559453836921690F30` |
 | `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `1,259,520` | `49C1E92D9DAE89AF8C23C6C3F0381033946C105B7CD28943AA4E8E2009317630` |
+| `prebuilt/standalone_ffx_proxy/amd_fidelityfx_upscaler_dx12.dll` *(已弃用，仅作历史清理指纹)* | `1,210,368` | `6ECBD9A887D313A071266A4C44CAF1A9F956FF4DA5D9B01388A560424A2B696B` |
 
 ---
 

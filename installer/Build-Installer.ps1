@@ -219,9 +219,9 @@ $mappings = @(
     @('OptiScaler\plugins\2radeonnr.asi', 'prebuilt/OptiScaler/plugins/2radeonnr.asi'),
     @('reframework\plugins\2radeonnr.dll', (Join-Path $TwoRadeonNrBuild 'dx12-asi/2radeonnr.dll')),
     @('OptiScaler\plugins\2radeonnr_vk.asi', 'prebuilt/vulkan/2radeonnr_vk.asi', (Join-Path $TwoRadeonNrBuild 'vulkan-provider/2radeonnr_vk.asi')),
-    @('2radeonnr_vulkan_worker.dll', 'prebuilt/vulkan/2radeonnr_vulkan_worker.dll'),
-    @('amd_fidelityfx_upscaler_dx12.dll', 'prebuilt/standalone_ffx_proxy/amd_fidelityfx_upscaler_dx12.dll')
+    @('2radeonnr_vulkan_worker.dll', 'prebuilt/vulkan/2radeonnr_vulkan_worker.dll')
 )
+Add-Legacy 'amd_fidelityfx_upscaler_dx12.dll' '6ECBD9A887D313A071266A4C44CAF1A9F956FF4DA5D9B01388A560424A2B696B'
 foreach ($mapping in $mappings) {
     foreach ($file in ($mapping | Select-Object -Skip 1)) {
         if (-not [IO.Path]::IsPathRooted($file)) { $file = Join-Path $repo $file }

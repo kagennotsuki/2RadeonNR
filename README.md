@@ -66,10 +66,10 @@
 │   └── stage1_dlssnr_core/      # DLSSNR-AMD 0.1.0-hotfix 无头 dlssnr_core.dll 构建与资产脚本
 ├── installer/                   # C# WinForms 离线安装器源码与 Build-Installer.ps1 分包构建脚本
 ├── third_party/                 # Dear ImGui v1.90.9 (MIT)、MinHook、OptiScaler Plugin SDK、Vulkan 许可
-├── scripts/                     # 一键编译脚本（DX12 ASI / Vulkan Provider & Worker / SPIR-V / RDNA3 同步；含已弃用 FFX 代理旧脚本）
+├── scripts/                     # 一键编译脚本（DX12 ASI / Vulkan Provider & Worker / SPIR-V / RDNA3 同步）
 ├── configs/                     # xess_proxy.* 开关配置与 dlssnr-amd.ini
 ├── assets/                      # RDNA3 ultra-new 同步说明（二进制资产通过 Release 分包分发）
-├── prebuilt/                    # 已编译成品（DX12 ASI / REFramework DLL / Vulkan / dlssnr_core.dll；standalone_ffx_proxy 已弃用）
+├── prebuilt/                    # 已编译成品（DX12 ASI / REFramework DLL / Vulkan / dlssnr_core.dll）
 ├── verification/                # SHA256 指纹清单 (fingerprints.tsv) 与双卡互操作探针
 ├── LICENSE                      # PolyForm Noncommercial 1.0.0 + 上游项目 MIT 协作回馈授权
 └── THIRD_PARTY_NOTICES.md       # 第三方组件与上游致谢声明
@@ -175,12 +175,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `1,262,592` | `067230BA9FDC1B81A9C767B8B81C80ED851A6A2777E0276FD32C441327D14CE9` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `1,262,592` | `067230BA9FDC1B81A9C767B8B81C80ED851A6A2777E0276FD32C441327D14CE9` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `1,262,592` | `B8072918552ED6164BAECA0A07773FB4EDE9E026BFABE0F55E6BC83D72E20D99` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `1,262,592` | `B8072918552ED6164BAECA0A07773FB4EDE9E026BFABE0F55E6BC83D72E20D99` |
 | `prebuilt/dlssnr_core.dll` | `6,514,582` | `46D8DCA6A667725FBA5E7F1E7A426944FEE645E84C51DFAE497DDDB1847088B8` |
 | `prebuilt/vulkan/2radeonnr_vk.asi` | `281,600` | `AB5E7282C91992DAC852DD78D1267E2181A03BCD258B8F559453836921690F30` |
 | `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `1,259,520` | `49C1E92D9DAE89AF8C23C6C3F0381033946C105B7CD28943AA4E8E2009317630` |
-| `prebuilt/standalone_ffx_proxy/amd_fidelityfx_upscaler_dx12.dll` *(已弃用，仅作历史清理指纹)* | `1,210,368` | `6ECBD9A887D313A071266A4C44CAF1A9F956FF4DA5D9B01388A560424A2B696B` |
 
 ---
 

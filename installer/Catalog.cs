@@ -279,7 +279,10 @@ namespace RadeonInstaller
             report.SmallRestrictedBy3108 = smallBlockedByDll && IsSmallModel(Model) &&
                 RequiredWeights().Any(r => ResolveWeightSource(game, weightSource, r) == null);
 
-            foreach (string rel in RequiredWeights())
+            var targetWeights = new List<string>(report.DllSupportsSmall ? AllWeightFiles() : RequiredWeights());
+            var seen = new HashSet<string>(targetWeights, StringComparer.OrdinalIgnoreCase);
+
+            foreach (string rel in targetWeights)
             {
                 string existingBin = ResolveWeightSource(game, weightSource, rel, extraDirs);
                 if (existingBin != null)
@@ -300,7 +303,37 @@ namespace RadeonInstaller
                 }
                 report.MissingItems.Add(rel);
             }
+
+            if (report.MissingItems.Count == 0 && !report.SmallRestrictedBy3108)
+            {
+                foreach (string bonusRel in AllWeightFiles())
+                {
+                    if (!seen.Add(bonusRel)) continue;
+                    string bonusBin = ResolveWeightSource(game, weightSource, bonusRel, extraDirs);
+                    if (bonusBin != null && !Paths.Same(bonusBin, Paths.Under(Path.Combine(game.Root, "dlssnr-amd"), bonusRel)))
+                    {
+                        report.DirectImports[bonusRel] = bonusBin;
+                        if (extraDirs != null && extraDirs.Any(d => !string.IsNullOrEmpty(d) &&
+                            bonusBin.StartsWith(d.TrimEnd('\\', '/') + @"\", StringComparison.OrdinalIgnoreCase)))
+                            report.UsedPackageCache = true;
+                    }
+                }
+            }
             return report;
+        }
+
+        public static IReadOnlyList<string> AllWeightFiles()
+        {
+            return new[]
+            {
+                "CC_SILVER_AARDWOLD.bin",
+                Silver + ".bin",
+                Silver + "_INT4.bin",
+                "CC_SMALL_FP8.bin",
+                Small + ".bin",
+                Small + "_INT4.bin",
+                Small + "_INT4_SINK.bin"
+            };
         }
 
         static bool CanGenerateFromSource(Game game, string weightSource, string rel, WeightReport report, string[] extraDirs)
@@ -363,20 +396,11 @@ namespace RadeonInstaller
 
         public IReadOnlyList<string> RequiredWeights()
         {
-            var files = new List<string> { Model + ".bin" };
-            if (Model == Small && Level >= 2)
-            {
-                files.Add(Model + "_INT4.bin");
-                if (Level >= 3) files.Add(Model + "_INT4_SINK.bin");
-            }
-            if (Model == Silver && Level >= 1) files.Add(Model + "_INT4.bin");
-            if (Optimized && Level == 4)
-            {
-                files.Add(@"aco\rdna3\width128.bin");
-                files.Add(@"aco\rdna3\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\block62.layer0.layer.attn_pos_bias.bin");
-                files.Add(@"aco\rdna3\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\block63.layer0.layer.attn_pos_bias.bin");
-            }
-            return files;
+            if (Model == Silver)
+                return new[] { "CC_SILVER_AARDWOLD.bin", Silver + ".bin", Silver + "_INT4.bin" };
+            if (Model == Small)
+                return new[] { Small + ".bin", Small + "_INT4.bin", Small + "_INT4_SINK.bin" };
+            return new[] { Model + ".bin" };
         }
 
         public static string ResolveWeightSource(Game game, string weightSource, string relative, params string[] extraDirs)

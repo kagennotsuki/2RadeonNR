@@ -22,9 +22,9 @@ Windows x64 · 2026-12-07
 勾选「安装 跨卡 NR」后，安装器将严格校验权重来源，未提供匹配权重时禁止安装跨卡 NR：
 - 支持两种提供方式：
   1. 点击「选 DLL…」直接选择 NVIDIA 官方权重文件 nvngx_dlssnr.dll：
-     · 310.8.0 版本（约 158 MB）：仅包含并**仅允许使用 Silver 模型**（Silver 优化 / Silver 标准）；若选择 Small 模型将被强制拦截。
-     · 310.9.16 版本（约 254 MB）：同时包含并**允许使用 Silver 与 Small 全部模型**。
-     · 安装器会调用包内 payload\redotter\modeltools\（dlssnr_extract_model.exe、.delta 差分与 dlssnr-int4-weights.exe）离线提取并量化生成游戏所需的 .bin 文件，并自动留存在安装器自身目录的 dlssnr-amd\ 下（若安装器所在目录只读则回退至 %LOCALAPPDATA%\2RadeonNR\Installer\model-cache\）；后续为其他游戏安装同模型时无需再次选择或重复提取。
+     · 310.8.0 版本（约 158 MB）：仅包含并**仅允许使用 Silver 模型**（一并生成并部署 CC_SILVER_AARDWOLD.bin、_OPTIMIZED.bin 与 _INT4.bin，解锁全 Silver 档位）；若选择 Small 模型将被强制拦截。
+     · 310.9.16 版本（约 254 MB）：支持 Silver 与 Small 全部模型，安装时自动**一并生成并部署 Silver + Small 两套全部 7 个权重文件**（无需在安装时预先二选一，进游戏后可自由互切全部模型与档位）。
+     · 安装器会调用包内 payload\redotter\modeltools\（dlssnr_extract_model.exe、.delta 差分与 dlssnr-int4-weights.exe）离线提取并量化生成 .bin 文件，并自动留存在安装器自身目录的 dlssnr-amd\ 下（若安装器所在目录只读则回退至 %LOCALAPPDATA%\2RadeonNR\Installer\model-cache\）；后续为其他游戏安装同模型时无需再次选择或重复提取。
   2. 点击「选目录…」直接选择已提取过 .bin 权重的 dlssnr-amd\（或上级）文件夹，安装时自动校验并导入所需权重。
 - 如暂不提供权重、只想先使用 OptiScaler 或 OpenRR，取消勾选「安装 跨卡 NR」即可。
 - 选用 RX 7000 系「实验版超级性能 (7000系)」时，除上述权重外还需准备 dlssnr-amd\aco\rdna3\width128.bin 与 block62/63.layer0.layer.attn_pos_bias.bin。

@@ -317,6 +317,8 @@ namespace RadeonInstaller
                 Paths.Same(relative, Settings.StartName) || Paths.Same(relative, "openrr-amd.ini") ||
                 Paths.Same(relative, "xess_proxy.saved.ini") || Paths.Same(relative, "xess_proxy.gpu.txt") ||
                 Paths.Same(relative, "xess_proxy.log.txt") || Paths.Same(relative, "xess_proxy.backend.txt") ||
+                (relative.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase) &&
+                 relative.EndsWith("pipeline.cache", StringComparison.OrdinalIgnoreCase)) ||
                 OldCogpuTexts.Any(t => Paths.Same(relative, t));
         }
 

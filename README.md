@@ -16,7 +16,7 @@
   - 按「Part 1 跨卡 NR 与安装器 / Part 2 DX12 与 Vulkan（RedOtter）/ Part 3 RE 引擎（OpenNR）」拆分为 3 个可合并解压至同一目录的压缩包；
   - 将 **OptiScaler（支持显式选择 RedOtter vs OpenNR）**、**OpenRR**、**跨卡 NR** 拆分为三个相互独立的勾选层；
   - **OpenRR 强前置检查**：安装 OpenRR 前强制要求本机提供 `nvngx_dlssd.dll (>= 310.9.1)`，RE 引擎目录替换前自动备份并在卸载/关闭时还原；
-  - **跨卡 NR 硬性权重检查与安装器目录缓存**：未提供权重时禁止安装跨卡 NR；支持已有 `CC_*.bin` 目录或选择 `nvngx_dlssnr.dll` 自动离线提取与量化生成（**`310.8.0` 仅允许使用 Silver 模型**，**`310.9.16` 允许使用 Silver 与 Small 模型**）；提取后的 `CC_*.bin` 自动留存安装器同级目录 `dlssnr-amd\`，后续安装无需重复提取；
+  - **跨卡 NR 硬性权重检查与安装器目录缓存**：未提供权重时禁止安装跨卡 NR；支持已有 `CC_*.bin` 目录或选择 `nvngx_dlssnr.dll` 自动离线提取与量化生成（**`310.8.0` 仅允许使用 Silver 模型**并部署全 Silver 档位权重；**`310.9.16` 自动一并提取并部署 Silver + Small 两套全部 7 个权重**，进游戏可自由互切）；安装包已完整内置 Silver/Small 优化档位目录与 RDNA3 偏置资源，提取后的 `CC_*.bin` 会留存在安装器同级目录 `dlssnr-amd\`，后续安装无需重复提取；
   - 自动检测并清理旧版 `cogpu_*` 遗留，顶部展示免费声明与作者/仓库，内部按来源严格隔离 `payload/` 与 `Licenses/`。
 - **RDNA3（RX 7000 系）`20261204-ultra-new` 模型优化**：解锁 RX 7000 系 Silver 与 Small 全套优化档位并新增 **实验版超级性能（`Layers = 4`）**，默认开启 `NR_TCHAIN=1`，修复 `block62` / `block63` 注意力位置偏置导致的全屏噪点（RDNA4 / RX 9000 系保持原版逐字节不变）。
 - **RE 引擎 / REFramework 原生插件支持（RE9 实机验证）**：新增 `prebuilt/reframework/plugins/2radeonnr.dll`，统一剥离 `_storage_` 镜像路径、修复 `Worker::~Worker()` 退出崩溃，并新增 B 形态 64×64→目标分辨率 DComp 合成交换链绕过 OpenNR OptiScaler 包装及 SDR `R10G10B10A2_UNORM` `hdrMode=0` 修正。

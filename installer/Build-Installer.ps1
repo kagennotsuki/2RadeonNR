@@ -181,9 +181,10 @@ Add-Local (Join-Path $repo 'configs\xess_proxy.gpu.txt') 'xess_proxy.gpu.txt' 'n
 Add-Local (Join-Path $RuntimeAssets 'LICENSE-DLSSNR-AMD.txt') 'LICENSE-DLSSNR-AMD.txt' 'nr' '2radeonnr'
 
 $runtime = (Resolve-Path -LiteralPath (Join-Path $RuntimeAssets 'dlssnr-amd')).Path
-foreach ($folder in @('aco','shaders','lang')) {
-    foreach ($asset in (Get-ChildItem -LiteralPath (Join-Path $runtime $folder) -Recurse -File)) {
-        if ($asset.Extension -in '.spv','.nra','.nrp','.iu4','.txt') {
+foreach ($folderDir in (Get-ChildItem -LiteralPath $runtime -Directory | Where-Object { $_.Name -ne 'aco-cache' })) {
+    foreach ($asset in (Get-ChildItem -LiteralPath $folderDir.FullName -Recurse -File)) {
+        if ($asset.Name -like 'CC_*.bin') { continue }
+        if ($asset.Extension -in '.spv','.nra','.nrp','.iu4','.txt','.bin','.cache') {
             $path = $asset.FullName.Substring($runtime.Length + 1)
             Add-Local $asset.FullName ("dlssnr-amd\$path") 'nr' '2radeonnr'
         }
@@ -333,7 +334,7 @@ $originDoc = @'
 - **`vulkan\`**：`2radeonnr_vulkan_worker.dll`、`OptiScaler\plugins\2radeonnr_vk.asi` 与 `OptiScaler\amd_fidelityfx_upscaler_vk_2radeonnr.dll`。
 - **`dx12\`**：`OptiScaler\plugins\2radeonnr.asi`（普通 DX12 插件）。
 - **`reframework\`**：`reframework\plugins\2radeonnr.dll`（RE 引擎 REFramework 原生插件）。
-- **`nr\` 与 `nrini\`**：`dlssnr_core.dll`、`dlssnr-amd.ini`、`xess_proxy.gpu.txt`、`dlssnr-amd\` 下的 `.spv`/`.nra`/`.nrp`/`.iu4`/`.txt` 资产与 `LICENSE-DLSSNR-AMD.txt`（共享核心上游为 `mochizuki0323` `DLSSNR-AMD 0.1.0-hotfix`）。
+- **`nr\` 与 `nrini\`**：`dlssnr_core.dll`、`dlssnr-amd.ini`、`xess_proxy.gpu.txt`、`dlssnr-amd\` 下的全套档位资产目录（含 `CC_SILVER_AARDWOLD_OPTIMIZED*`、`CC_SMALL_FP8_OPTIMIZED*`、`aco\`、`shaders\`、`lang\` 及 RDNA3 偏置文件）与 `LICENSE-DLSSNR-AMD.txt`（共享核心上游为 `mochizuki0323` `DLSSNR-AMD 0.1.0-hotfix`）。
 
 ## 4. `Licenses\` 与署名说明
 - `Licenses\RedOtter\`：来源于 RedOtter（原 TheAutomatic，OptiScaler `10.0.0-dev` 与 DX12 `openrr-amd`）。
@@ -345,7 +346,7 @@ $originDoc = @'
 $excluded = Get-ChildItem -LiteralPath $out -Recurse -File | Where-Object {
     $_.Name -match '^nvngx_dlss(?:nr|d|g)?\.dll$' -or
     $_.Extension -in '.safetensors','.onnx','.pt' -or
-    ($_.Extension -in '.bin','.delta' -and $_.FullName -notlike '*\payload\redotter\modeltools\*') -or
+    ($_.Extension -eq '.delta' -and $_.FullName -notlike '*\payload\redotter\modeltools\*') -or
     ($_.Extension -eq '.bin' -and $_.Name -match '^CC_')
 }
 if ($excluded) { throw ('Weight files leaked into archive: ' + ($excluded.Name -join ', ')) }

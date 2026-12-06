@@ -45,6 +45,7 @@ namespace RadeonInstaller
                     Directory.CreateDirectory(Path.GetDirectoryName(wp));
                     File.WriteAllText(wp, "seed weight " + wName);
                 }
+                File.WriteAllText(Path.Combine(weightSeed, "CC_SILVER_AARDWOLD.bin"), "seed silver orig");
                 string silverSeed = Path.Combine(weightSeed, Settings.Silver + ".bin");
                 File.WriteAllText(silverSeed, "seed silver");
                 File.WriteAllText(Path.Combine(weightSeed, Settings.Silver + "_INT4.bin"), "seed silver int4");
@@ -223,9 +224,13 @@ namespace RadeonInstaller
                 WeightReport wr3108Small = new Settings { Model = Settings.Small, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3108);
                 WeightReport wr3108Silver = new Settings { Model = Settings.Silver, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3108);
                 WeightReport wr3109Small = new Settings { Model = Settings.Small, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3109);
+                WeightReport wr3109Silver = new Settings { Model = Settings.Silver, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3109);
                 Assert(wr3108Small.SmallRestrictedBy3108 && !wr3108Small.Ready, "310.8.0 权重禁止 Small 模型");
-                Assert(!wr3108Silver.SmallRestrictedBy3108 && wr3108Silver.Ready, "310.8.0 权重允许 Silver 模型");
-                Assert(wr3109Small.DllSupportsSmall && wr3109Small.Ready, "310.9.16 权重允许 Small 模型");
+                Assert(!wr3108Silver.SmallRestrictedBy3108 && wr3108Silver.Ready &&
+                       wr3108Silver.GeneratedItems.Count == 3 &&
+                       !wr3108Silver.GeneratedItems.Any(i => i.StartsWith("CC_SMALL")), "310.8.0 权重仅生成 Silver 3 个权重");
+                Assert(wr3109Small.DllSupportsSmall && wr3109Small.Ready && wr3109Small.GeneratedItems.Count == 7, "310.9.16 权重一并生成 Silver+Small 全部 7 个权重");
+                Assert(wr3109Silver.DllSupportsSmall && wr3109Silver.Ready && wr3109Silver.GeneratedItems.Count == 7, "310.9.16 选 Silver 时同样生成全部 7 个权重");
 
                 string silverOnlySeed = Path.Combine(output, "silver-only-seed");
                 Directory.CreateDirectory(silverOnlySeed);
@@ -260,9 +265,18 @@ namespace RadeonInstaller
                 byte[] patched = File.ReadAllBytes(synOut);
                 Assert(patched.Skip(patched.Length - 4).SequenceEqual(new byte[] { 0x11, 0x22, 0x33, 0x44 }), "NRXDIFF1 差分合成校验");
 
+                Assert(package.Files.Any(f => f.Target == @"dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED-ultra\settings.txt") &&
+                       package.Files.Any(f => f.Target == @"dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED-balanced\settings.txt") &&
+                       package.Files.Any(f => f.Target == @"dlssnr-amd\CC_SILVER_AARDWOLD_OPTIMIZED-performance\settings.txt") &&
+                       package.Files.Any(f => f.Target == @"dlssnr-amd\CC_SMALL_FP8_OPTIMIZED-performance\shaders\vit-kv-pool.txt") &&
+                       package.Files.Any(f => f.Target == @"dlssnr-amd\CC_SMALL_FP8_OPTIMIZED-ultra\settings.txt") &&
+                       package.Files.Any(f => f.Target == @"dlssnr-amd\aco\rdna3\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\width128.bin") &&
+                       package.Files.Any(f => f.Target == @"dlssnr-amd\aco\rdna3\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\block62.layer0.layer.attn_pos_bias.bin"),
+                       "离线包附带 Silver/Small 全档位资产与 RDNA3 实验版偏置");
+
                 var expSettings = new Settings { Model = Settings.Silver, Level = 4 };
-                string expMissing = expSettings.MissingWeights(dx);
-                Assert(expMissing.Contains("width128.bin") && expMissing.Contains("block62.layer0.layer.attn_pos_bias.bin"), "实验版缺 RDNA3 增量权重提示");
+                string expMissing = expSettings.MissingWeights(cleanDx);
+                Assert(expMissing.Contains("CC_SILVER_AARDWOLD.bin") && expMissing.Contains("CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin"), "Silver 缺权重时完整提示基础与 INT4 权重");
 
                 installer.Install(vk, optOptiOnly, installer.Plan(vk, optOptiOnly, new Settings()), report);
                 var legacyIni = new Ini(File.ReadAllText(Path.Combine(vk.Root, Installer.OptiIni)));

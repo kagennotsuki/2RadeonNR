@@ -469,7 +469,11 @@ namespace RadeonInstaller
                                 "。\r\n请点击「选 DLL…」选择 nvngx_dlssnr.dll（310.8.0 仅支持 Silver / 310.9.16 支持 Silver 与 Small），或「选目录…」选择已提取的 dlssnr-amd\\；暂不提供请取消勾选「安装 跨卡 NR」。");
                         else if (wr.GeneratedItems.Count > 0)
                             notes.Add(wr.SourceDll != null
-                                ? "跨卡 NR 已就绪：检测到 nvngx_dlssnr.dll (" + wr.DllVersion + "，" + (wr.DllSupportsSmall ? "支持 Silver 与 Small" : "仅支持 Silver") + ")，安装时将提取生成所选权重并留存至安装器 dlssnr-amd\\（后续免重复提取）。"
+                                ? "跨卡 NR 已就绪：检测到 nvngx_dlssnr.dll (" + wr.DllVersion + "，" +
+                                  (wr.DllSupportsSmall
+                                      ? "支持 Silver 与 Small，安装时将一并生成并部署两套全部权重以便游戏内自由切换"
+                                      : "仅支持 Silver") +
+                                  ")，并留存至安装器 dlssnr-amd\\（后续免重复提取）。"
                                 : "跨卡 NR 已就绪：检测到基础权重，安装时将生成校验所选档位权重并留存至安装器 dlssnr-amd\\。");
                         else
                             notes.Add(wr.UsedPackageCache

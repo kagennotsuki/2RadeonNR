@@ -69,6 +69,7 @@ namespace RadeonInstaller
         readonly ComboBox model;
         readonly ComboBox level = Combo("默认档位");
         readonly CheckBox optOpti = new CheckBox { Text = "OptiScaler（必选基础）", Checked = true, Enabled = false, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
+        readonly CheckBox optPatcher = new CheckBox { Text = "安装 OptiPatcher", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
         readonly CheckBox optOpenRr = new CheckBox { Text = "安装 OpenRR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
         readonly CheckBox optNr = new CheckBox { Text = "安装 跨卡 NR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
         readonly TextBox dlssdPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "OpenRR DLSSD 文件" };
@@ -201,7 +202,7 @@ namespace RadeonInstaller
             choices.Dock = DockStyle.Fill;
             choices.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            var routePanel = Flow(optOpti, optOpenRr, optNr);
+            var routePanel = Flow(optOpti, optPatcher, optOpenRr, optNr);
             routePanel.Margin = new Padding(0);
             var dlssdPanel = Table(2);
             dlssdPanel.AutoSize = true;
@@ -286,6 +287,7 @@ namespace RadeonInstaller
             games.SelectedIndexChanged += (sender, args) => { if (!refreshing) SelectGame(); };
             gameRoute.SelectedIndexChanged += (sender, args) => { if (!refreshing) ApplyRouteChoice(); };
             proxySelect.SelectedIndexChanged += (sender, args) => { if (!refreshing) ApplyProxyChoice(); };
+            optPatcher.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
             optOpenRr.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
             optNr.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
             optiSource.SelectedIndexChanged += (sender, args) => { if (!refreshing) UpdateState(); };
@@ -410,6 +412,7 @@ namespace RadeonInstaller
             bool nr = optNr.Checked;
             return new InstallOptions {
                 OptiSource = isVulkan && nr ? "redotter" : (optiSource.SelectedIndex == 1 ? "opennr" : "redotter"),
+                OptiPatcher = optPatcher.Checked,
                 OpenRr = !isVulkan && optOpenRr.Checked,
                 CrossGpuNr = nr,
                 WeightSource = weightPath.Text,
@@ -431,6 +434,7 @@ namespace RadeonInstaller
             removeCustom.Enabled = !busy && game != null;
             games.Enabled = !busy;
             gameRoute.Enabled = proxySelect.Enabled = !busy && hasGame;
+            optPatcher.Enabled = !busy && hasGame;
             optOpenRr.Enabled = !busy && hasGame;
             optOpenRr.Text = isVulkan ? "安装 OpenRR（Vulkan 暂不适用）" : "安装 OpenRR";
             optNr.Enabled = !busy && hasGame;
@@ -480,7 +484,9 @@ namespace RadeonInstaller
                     weightsReady = true;
                     notes.Add(installOpenRr
                         ? "跨卡 NR：未勾选（无需 NR 权重）。"
-                        : "当前仅安装 OptiScaler（无需 OpenRR DLSSD 与 NR 权重）。");
+                        : (optPatcher.Checked
+                            ? "当前安装 OptiScaler + OptiPatcher（无需 OpenRR DLSSD 与 NR 权重）。"
+                            : "当前仅安装 OptiScaler（无需 OpenRR DLSSD 与 NR 权重）。"));
                 }
                 else
                 {
@@ -539,12 +545,14 @@ namespace RadeonInstaller
                 string mode = "";
                 string modeId = null;
                 string optiId = null;
+                bool? patcherInstalled = null;
                 try
                 {
                     installer.ApplySavedProfile(game);
                     mode = installer.InstalledMode(game);
                     modeId = installer.InstalledModeId(game);
                     optiId = installer.InstalledOptiSource(game);
+                    patcherInstalled = installer.InstalledOptiPatcher(game);
                     SetSettings(Settings.Read(game));
                 }
                 catch (Exception ex) { mode = ex.Message; SetSettings(new Settings()); }
@@ -555,6 +563,7 @@ namespace RadeonInstaller
                 int pIdx = proxySelect.FindStringExact(proxyName);
                 if (pIdx < 0) { proxySelect.Items.Add(proxyName); pIdx = proxySelect.Items.Count - 1; }
                 proxySelect.SelectedIndex = pIdx;
+                optPatcher.Checked = modeId != null ? (patcherInstalled ?? false) : true;
                 if (modeId == "full") { optOpenRr.Checked = !isVulkan; optNr.Checked = true; }
                 else if (modeId == "nr") { optOpenRr.Checked = false; optNr.Checked = true; }
                 else if (modeId == "openrr") { optOpenRr.Checked = !isVulkan; optNr.Checked = false; }
@@ -823,7 +832,10 @@ namespace RadeonInstaller
             {
                 Preview plan = await Task.Run(() => installer.Plan(game, options, config));
                 string optiLabel = options.IsOpenNr ? "OpenNR" : (game.Api == "Vulkan" && options.CrossGpuNr ? "2RadeonNR Vulkan + RedOtter" : "RedOtter");
-                string modeText = "OptiScaler (" + optiLabel + ")" + (options.OpenRr ? " + OpenRR" : "") + (options.CrossGpuNr ? " + 跨卡 NR" : "");
+                string modeText = "OptiScaler (" + optiLabel + ")" +
+                    (options.OptiPatcher ? " + OptiPatcher" : "") +
+                    (options.OpenRr ? " + OpenRR" : "") +
+                    (options.CrossGpuNr ? " + 跨卡 NR" : "");
                 string lines = modeText + "\r\n" + plan.Summary + "\r\n" + game.Root + "\r\n";
                 if (options.CrossGpuNr)
                 {

@@ -557,6 +557,7 @@ namespace RadeonInstaller
     sealed class InstallOptions
     {
         public string OptiSource = "redotter";
+        public bool OptiPatcher;
         public bool OpenRr;
         public bool CrossGpuNr;
         public string WeightSource;

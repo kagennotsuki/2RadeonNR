@@ -9,7 +9,9 @@ Windows x64 · 2026-12-07
    - OptiScaler（基础）+ OptiScaler 版本选择（RE 引擎选 OpenNR，其他游戏选 RedOtter）：
      · RedOtter（非 RE 引擎推荐）：使用 RedOtter（原 TheAutomatic）主线 OptiScaler 10.0.0-dev；搭配 OpenRR 时使用内置 openrr-amd.asi（不覆盖根目录 nvngx_dlssd.dll）。
      · OpenNR（RE 引擎推荐）：使用 OpenNR 0.7.1-opennr 分支；搭配 OpenRR 时使用 OpenNrRrRuntime.dll + opennr-rr\ + 根目录 nvngx_dlssd.dll（替换前自动备份原版并在卸载/切换时还原）；RE 引擎自动附带 praydog REFramework（dinput8.dll）。
-     · 仅选基础且不勾选以下两项时，按所选版本仅安装 OptiScaler。
+     · 仅选基础且不勾选以下各项时，按所选版本仅安装 OptiScaler。
+   - 安装 OptiPatcher（可选，默认勾选）：
+     · 随 OptiScaler 在 OptiScaler\plugins\ 部署 OptiPatcher.asi，并自动启用 LoadAsiPlugins=true，用于在支持的游戏内解锁原生 DLSS / DLSS-FG 选项。
    - 安装 OpenRR（仅 DX12 / RE 引擎适用，Vulkan 自动禁用）：
      · 随上面所选的 RedOtter 或 OpenNR 路线分别部署对应的 OpenRR 运行时；
      · OpenRR 运行库校验：安装 OpenRR 前强制检查 nvngx_dlssd.dll（要求 310.9.1 或更高版本；离线包不内置 NVIDIA DLL）。若游戏目录已包含 310.9.1+ 版本将自动复用；否则必须通过「选 DLSSD…」提供 nvngx_dlssd.dll，安装器会在安装时放入对应位置。

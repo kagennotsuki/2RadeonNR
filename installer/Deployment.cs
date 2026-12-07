@@ -29,7 +29,8 @@ namespace RadeonInstaller
             if (pkg == null || pkg.Files == null || pkg.Legacy == null ||
                 !pkg.Files.Any(f => f.Group == "host") || !pkg.Files.Any(f => f.Group == "vkhost") ||
                 !pkg.Files.Any(f => f.Group == "rehost") || !pkg.Files.Any(f => f.Group == "dxopenrr") ||
-                !pkg.Files.Any(f => f.Group == "reopenrr") || !pkg.Files.Any(f => f.Group == "dx12") ||
+                !pkg.Files.Any(f => f.Group == "reopenrr") || !pkg.Files.Any(f => f.Group == "optipatcher") ||
+                !pkg.Files.Any(f => f.Group == "dx12") ||
                 !pkg.Files.Any(f => f.Group == "reframework") || !pkg.Files.Any(f => f.Group == "vulkan"))
                 throw new IOException("离线包清单不完整。请重新解压完整安装包。");
             return pkg;
@@ -41,6 +42,7 @@ namespace RadeonInstaller
         public string Executable;
         public string Mode;
         public string OptiSource;
+        public bool? OptiPatcher;
         public string Api;
         public bool? IsReframework;
         public string Proxy;
@@ -158,6 +160,7 @@ namespace RadeonInstaller
     sealed class Installer
     {
         public const string OptiIni = "OptiScaler.ini";
+        public const string OptiPatcherTarget = @"OptiScaler\plugins\OptiPatcher.asi";
         const string SingleCard = @"OptiScaler\plugins\dlssnr-amd.asi";
         const string SingleCardRuntime = "MochizukiNrRuntime.dll";
         static readonly string[] OldCogpuBins = {
@@ -275,6 +278,14 @@ namespace RadeonInstaller
             return record.Files.Count == 0 ? null : record.OptiSource;
         }
 
+        public bool? InstalledOptiPatcher(Game game)
+        {
+            if (game == null || !game.Supported) return null;
+            Record record = Open(game);
+            if (record.Files.Count == 0) return null;
+            return record.OptiPatcher ?? record.Files.ContainsKey(OptiPatcherTarget);
+        }
+
         public void ApplySavedProfile(Game game)
         {
             if (game == null || !game.Supported) return;
@@ -292,11 +303,13 @@ namespace RadeonInstaller
             if (record.Files.Count == 0) return "";
             string srcTag = string.IsNullOrEmpty(record.OptiSource) ? ""
                 : string.Equals(record.OptiSource, "opennr", StringComparison.OrdinalIgnoreCase) ? " [OpenNR]" : " [RedOtter]";
+            bool hasPatcher = record.OptiPatcher ?? record.Files.ContainsKey(OptiPatcherTarget);
             string label = record.Mode == "full" ? "已管理 · OptiScaler + OpenRR + 跨卡 NR" :
                    record.Mode == "nr" ? "已管理 · OptiScaler + 跨卡 NR" :
                    record.Mode == "openrr" ? "已管理 · OptiScaler + OpenRR" :
                    record.Mode == "opti" ? "已管理 · 仅 OptiScaler" :
                    record.Mode == "partial" ? "安装未完成 · 可重试" : "已接管";
+            if (hasPatcher && record.Mode != "partial") label += " + OptiPatcher";
             return label + srcTag;
         }
 
@@ -369,7 +382,7 @@ namespace RadeonInstaller
 
         void FindLegacy(Game game, Record record, Preview plan)
         {
-            bool opti = record.Files.Keys.Any(f => Proxies.Contains(f, StringComparer.OrdinalIgnoreCase));
+            bool opti = record.Files.Keys.Any(f => Proxies.Contains(f, StringComparer.OrdinalIgnoreCase) || Paths.Same(f, OptiPatcherTarget));
             bool nr = record.Files.Keys.Any(f => Paths.Same(f, "dlssnr_core.dll") ||
                 f.EndsWith(".asi", StringComparison.OrdinalIgnoreCase) && nrFiles.Contains(f));
             foreach (string name in known.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
@@ -382,7 +395,7 @@ namespace RadeonInstaller
                 bool proxy = Proxies.Contains(name, StringComparer.OrdinalIgnoreCase);
                 if (!(KnownHash(name, hash) || proxy && VerifiedOptiProxy(target))) continue;
                 plan.Legacy[name] = hash;
-                opti |= proxy;
+                opti |= proxy || Paths.Same(name, OptiPatcherTarget);
                 nr |= nrFiles.Contains(name) && (name.EndsWith(".asi", StringComparison.OrdinalIgnoreCase) ||
                     Paths.Same(name, "dlssnr_core.dll") || Paths.Same(name, SingleCardRuntime));
             }
@@ -446,6 +459,7 @@ namespace RadeonInstaller
             if (vulkan && options.CrossGpuNr && options.IsOpenNr)
                 throw new IOException("Vulkan 跨卡 NR 必须使用 2RadeonNR Vulkan 宿主，请将 OptiScaler 版本选为 RedOtter。");
             bool reEngine = !vulkan && game.IsReframework;
+            bool installOptiPatcher = options.OptiPatcher;
             bool installOpenRr = !vulkan && options.OpenRr;
             bool installNr = options.CrossGpuNr;
             bool useOpenNr = !(vulkan && installNr) && options.IsOpenNr;
@@ -504,7 +518,11 @@ namespace RadeonInstaller
             foreach (Payload file in package.Files)
             {
                 bool include;
-                if (vulkan && installNr)
+                if (file.Group == "optipatcher")
+                {
+                    include = installOptiPatcher;
+                }
+                else if (vulkan && installNr)
                 {
                     include = file.Group == "vkhost" || file.Group == "base" || file.Group == "vkbase" ||
                         file.Group == "vulkan" || file.Group == "nr";
@@ -591,7 +609,7 @@ namespace RadeonInstaller
                     {
                         if (Paths.Same(opti.Get("Upscalers", "Dx12Upscaler"), "opennr-rr"))
                             opti.Set("Upscalers", "Dx12Upscaler", "auto");
-                        if (!File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
+                        if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
                     }
                 }
             }
@@ -607,7 +625,7 @@ namespace RadeonInstaller
                     string vkUp = opti.Get("Upscalers", "VulkanUpscaler");
                     if (Paths.Same(vkUp, "2RadeonNR Vulkan") || Paths.Same(vkUp, "CoGPU Vulkan"))
                         opti.Set("Upscalers", "VulkanUpscaler", "auto");
-                    if (!File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
+                    if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
                 }
             }
             else if (installOpenRr || installNr)
@@ -624,8 +642,9 @@ namespace RadeonInstaller
             {
                 if (Paths.Same(opti.Get("Upscalers", "Dx12Upscaler"), "opennr-rr"))
                     opti.Set("Upscalers", "Dx12Upscaler", "auto");
-                if (!File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
+                if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
             }
+            if (installOptiPatcher) opti.Set("Plugins", "LoadAsiPlugins", "true");
             AddText(game, record, plan, targets, OptiIni, opti.ToString());
             if (installNr)
             {
@@ -638,6 +657,7 @@ namespace RadeonInstaller
             foreach (string file in record.Files.Keys.Concat(plan.Legacy.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 bool cleanable = record.Files.ContainsKey(file) || nrFiles.Contains(file) ||
+                    Paths.Same(file, OptiPatcherTarget) ||
                     file.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase) ||
                     file.StartsWith(@"openrr-amd\", StringComparison.OrdinalIgnoreCase) ||
                     file.StartsWith(@"opennr-rr\", StringComparison.OrdinalIgnoreCase) ||
@@ -771,6 +791,7 @@ namespace RadeonInstaller
             if (!options.CrossGpuNr) CleanupGameWeightArtifacts(game, false);
             record.Mode = options.ModeId;
             record.OptiSource = game.Api == "Vulkan" && options.CrossGpuNr ? "redotter" : (options.IsOpenNr ? "opennr" : "redotter");
+            record.OptiPatcher = options.OptiPatcher;
             record.Api = game.Api;
             record.IsReframework = game.IsReframework;
             record.Proxy = game.Proxy;

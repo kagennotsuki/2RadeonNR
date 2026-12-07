@@ -876,7 +876,8 @@ static thread_local int         g_tlDecodeWaitEnqueued = -1;  // -1=unknown / 0=
 
 // ============ G0 探针：UIGate 观察全局状态（只读，无日志输出于此） ============
 static volatile LONGLONG  g_g0LastTick  = 0;      // 上次 ProxyExecute 调用 tick（只走 InterlockedExchange64）
-static std::atomic<bool>  g_proxyInitializing{false}; // 首次 BuildResources/WorkerInit 期间暂停 UI 空档误判
+static std::atomic<int>   g_uiGateBusyDepth{0}; // 首次 Init / 首次菜单 shader 编译期间暂停 UI 空档误判
+static inline bool IsUiGateBusy() { return g_uiGateBusyDepth.load(std::memory_order_acquire) > 0; }
 static volatile LONGLONG  g_g0Seq       = 0;      // 调用序列号（InterlockedIncrement64；读侧不读清）
 static volatile LONGLONG  g_g0MaxIv     = 0;      // 本秒最大间隔 ms（入口 CAS 原子 max；热键线程读清）
 static volatile LONGLONG  g_g0Count     = 0;      // 本秒调用计数（热键线程读清）
@@ -7253,35 +7254,75 @@ static BOOL WINAPI HookGks(PBYTE st) {
     if (g_menuOpen && st) memset(st, 0, 256);
     return r;
 }
-static bool PatchIATIn(HMODULE base, const char* dllName, const char* fnName, void* hook, void** orig) {
-    if (!base) return false;
-    auto dos = (IMAGE_DOS_HEADER*)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    auto nt = (IMAGE_NT_HEADERS*)((BYTE*)base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return false;
-    auto imp = (IMAGE_IMPORT_DESCRIPTOR*)((BYTE*)base + dir.VirtualAddress);
-    for (; imp->Name; ++imp) {
-        const char* dll = (const char*)((BYTE*)base + imp->Name);
-        if (_stricmp(dll, dllName) != 0) continue;
-        if (!imp->OriginalFirstThunk) continue;
-        auto thunk = (IMAGE_THUNK_DATA*)((BYTE*)base + imp->FirstThunk);
-        auto nameT = (IMAGE_THUNK_DATA*)((BYTE*)base + imp->OriginalFirstThunk);
-        for (; thunk->u1.Function; ++thunk, ++nameT) {
-            if (nameT->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
-            auto hint = (IMAGE_IMPORT_BY_NAME*)((BYTE*)base + nameT->u1.AddressOfData);
-            if (strcmp((const char*)hint->Name, fnName) != 0) continue;
-            DWORD oldProt = 0;
-            if (!VirtualProtect(&thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt)) return false;
-            if (orig && !*orig) *orig = (void*)thunk->u1.Function;
-            thunk->u1.Function = (ULONG_PTR)hook;
-            VirtualProtect(&thunk->u1.Function, sizeof(void*), oldProt, &oldProt);
-            return true;
+static inline bool IatRvaInBounds(ULONGLONG rva, SIZE_T sz, DWORD imgSz) {
+    return rva > 0 && rva < (ULONGLONG)imgSz && sz <= (SIZE_T)(imgSz - (DWORD)rva);
+}
+
+// Bounds-checked, SEH-guarded IAT entry patcher; skips descriptors without an ILT (OriginalFirstThunk)
+// so runtime-resolved 64-bit FirstThunk pointers are never dereferenced as RVAs.
+static bool PatchIatEntryUnpinned(HMODULE base, const char* dllName, const char* fnName, void* hook, void** orig) {
+    __try {
+        auto* dos = (const IMAGE_DOS_HEADER*)base;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+        if (dos->e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER) || (DWORD)dos->e_lfanew > 0x100000u) return false;
+        auto* nt = (const IMAGE_NT_HEADERS*)((const BYTE*)base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+        if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+        if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) return false;
+        const DWORD imgSize = nt->OptionalHeader.SizeOfImage;
+        if ((DWORD)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS) > imgSize) return false;
+        const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!IatRvaInBounds(dir.VirtualAddress, sizeof(IMAGE_IMPORT_DESCRIPTOR), imgSize)) return false;
+
+        const size_t fnLen = strlen(fnName);
+        auto* imp = (const IMAGE_IMPORT_DESCRIPTOR*)((const BYTE*)base + dir.VirtualAddress);
+        for (DWORD idx = 0;
+             (ULONGLONG)(idx + 1) * sizeof(IMAGE_IMPORT_DESCRIPTOR) <= (ULONGLONG)(imgSize - dir.VirtualAddress);
+             ++idx, ++imp) {
+            if (!imp->Name) break;
+            if (!IatRvaInBounds(imp->Name, 2, imgSize)) continue;
+            const char* dll = (const char*)((const BYTE*)base + imp->Name);
+            if (_stricmp(dll, dllName) != 0) continue;
+            if (!IatRvaInBounds(imp->OriginalFirstThunk, sizeof(IMAGE_THUNK_DATA), imgSize)) continue;
+            if (!IatRvaInBounds(imp->FirstThunk, sizeof(IMAGE_THUNK_DATA), imgSize)) continue;
+
+            auto* nameT = (const IMAGE_THUNK_DATA*)((const BYTE*)base + imp->OriginalFirstThunk);
+            auto* ft    = (IMAGE_THUNK_DATA*)((BYTE*)base + imp->FirstThunk);
+            for (DWORD ti = 0;
+                 IatRvaInBounds(imp->OriginalFirstThunk + (ULONGLONG)ti * sizeof(IMAGE_THUNK_DATA), sizeof(IMAGE_THUNK_DATA), imgSize) &&
+                 IatRvaInBounds(imp->FirstThunk + (ULONGLONG)ti * sizeof(IMAGE_THUNK_DATA), sizeof(IMAGE_THUNK_DATA), imgSize);
+                 ++ti, ++nameT, ++ft) {
+                const ULONGLONG ilt = nameT->u1.AddressOfData;
+                if (!ilt || !ft->u1.Function) break;
+                if (IMAGE_SNAP_BY_ORDINAL(ilt)) continue;
+                if (!IatRvaInBounds(ilt, sizeof(WORD) + fnLen + 1, imgSize)) continue;
+                auto* hint = (const IMAGE_IMPORT_BY_NAME*)((const BYTE*)base + (DWORD)ilt);
+                if (strncmp((const char*)hint->Name, fnName, fnLen + 1) != 0) continue;
+                if ((void*)ft->u1.Function == hook) return true;
+                DWORD oldProt = 0;
+                if (!VirtualProtect(&ft->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt)) return false;
+                if (orig && !*orig) *orig = (void*)ft->u1.Function;
+                InterlockedExchangePointer((PVOID*)&ft->u1.Function, hook);
+                VirtualProtect(&ft->u1.Function, sizeof(void*), oldProt, &oldProt);
+                return true;
+            }
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
     return false;
 }
+
+static bool PatchIatEntry(HMODULE base, const char* dllName, const char* fnName, void* hook, void** orig) {
+    if (!base || !dllName || !fnName || !hook) return false;
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)base, &pinned) || !pinned)
+        return false;
+    const bool ok = PatchIatEntryUnpinned(pinned, dllName, fnName, hook, orig);
+    FreeLibrary(pinned);
+    return ok;
+}
+
 static void PatchInputIAT() {
     static bool done = false;
     if (done) return;
@@ -7296,9 +7337,9 @@ static void PatchInputIAT() {
                 nMod++;
                 HMODULE mb = (HMODULE)me.modBaseAddr;
                 if (mb == g_self) continue;   // 不能 hook 自己：我们要用原始状态读鼠标/Del
-                if (PatchIATIn(mb, "USER32.dll", "GetAsyncKeyState", (void*)HookGaks, (void**)&g_origGaks)) nGaks++;
-                if (PatchIATIn(mb, "USER32.dll", "GetKeyboardState", (void*)HookGks, (void**)&g_origGks)) nGks++;
-                if (PatchIATIn(mb, "USER32.dll", "GetRawInputData", (void*)HookGrid, (void**)&g_origGrid)) nGrid++;
+                if (PatchIatEntry(mb, "USER32.dll", "GetAsyncKeyState", (void*)HookGaks, (void**)&g_origGaks)) nGaks++;
+                if (PatchIatEntry(mb, "USER32.dll", "GetKeyboardState", (void*)HookGks, (void**)&g_origGks)) nGks++;
+                if (PatchIatEntry(mb, "USER32.dll", "GetRawInputData", (void*)HookGrid, (void**)&g_origGrid)) nGrid++;
             } while (Module32NextW(snap, &me));
         }
         CloseHandle(snap);
@@ -8066,6 +8107,24 @@ static void UiGateInit(LONG mode, LONG thrMs) {
         LogInfo("UI Gate v4 未启用（xess_proxy.uigate.txt 指定 mode=0）→ 直通，不自动卸载冻结覆盖层");
     }
 }
+// Pauses UI-gate gap/stall detection across one-time init & first-frame menu shader compile.
+struct UiGateBusyGuard {
+    bool active;
+    explicit UiGateBusyGuard(bool enable = true) : active(enable) {
+        if (active) g_uiGateBusyDepth.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~UiGateBusyGuard() {
+        if (!active) return;
+        const LONGLONG now = (LONGLONG)GetTickCount64();
+        InterlockedExchange64(&g_g0LastTick, now);
+        if (InterlockedCompareExchange64(&g_bPresTick, 0, 0) > 0)
+            InterlockedExchange64(&g_bPresTick, now);
+        g_uiGateBusyDepth.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    UiGateBusyGuard(const UiGateBusyGuard&) = delete;
+    UiGateBusyGuard& operator=(const UiGateBusyGuard&) = delete;
+};
+
 static void UiGateTick() {
     const ULONGLONG now = GetTickCount64();
     {   // P22：配置热更新（1 秒一次；特性关着也要读 —— 否则运行中把文件建出来永远不会生效）
@@ -8079,12 +8138,12 @@ static void UiGateTick() {
     if (gap < 0) gap = 0;                                // 时间戳倒退按 0 处理
     if (!lastTick) return;                               // 还没开始调用：什么也不判
     if (g_uiAutoOn) {
-        if ((st == UIG_RUNNING || st == UIG_STARTING) && gap >= (LONGLONG)g_uiOpenThrMs &&
-            !g_proxyInitializing.load(std::memory_order_acquire)) UiOpenDetected();
+        const bool busy = IsUiGateBusy();
+        if ((st == UIG_RUNNING || st == UIG_STARTING) && gap >= (LONGLONG)g_uiOpenThrMs && !busy) UiOpenDetected();
         else if (st == UIG_STOPPING) CheckDrained();
         else if (st == UIG_STOPPED && gap < (LONGLONG)g_uiOpenThrMs) UiCloseDetected();
 
-        if (!g_proxyInitializing.load(std::memory_order_acquire) &&
+        if (!busy &&
             InterlockedCompareExchange(&g_overlayApplied, 0, 0) == 1) {
             const LONGLONG presTick = InterlockedCompareExchange64(&g_bPresTick, 0, 0);
             if (presTick > 0 && (LONGLONG)now > presTick && ((LONGLONG)now - presTick) >= 750) {
@@ -9341,13 +9400,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     if (gaveUp) return real ? real(ctx, cmdList, params) : errRc;
     if (!inited) {
         if (!color || !outp) return real ? real(ctx, cmdList, params) : errRc;
-        struct InitBusyGuard {
-            InitBusyGuard() { g_proxyInitializing.store(true, std::memory_order_release); }
-            ~InitBusyGuard() {
-                InterlockedExchange64(&g_g0LastTick, (LONGLONG)GetTickCount64());
-                g_proxyInitializing.store(false, std::memory_order_release);
-            }
-        } initBusyGuard;
+        UiGateBusyGuard initBusyGuard;
         if (FAILED(color->GetDevice(__uuidof(ID3D12Device), (void**)g_dev.GetAddressOf())) || !g_dev) {
             gaveUp = true; return real ? real(ctx, cmdList, params) : errRc;
         }
@@ -10023,38 +10076,8 @@ static BOOL WINAPI HookSetCursorPos(int x, int y) {
     return g_origSetCursorPos ? g_origSetCursorPos(x, y) : TRUE;
 }
 
-static bool PatchIatOne(HMODULE mod, const char* dllName, const char* fnName, void* newFn, void** oldFn) {
-    if (!mod || !newFn) return false;
-    auto* dos = (IMAGE_DOS_HEADER*)mod;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    auto* nt = (IMAGE_NT_HEADERS*)((BYTE*)mod + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return false;
-    auto* imp = (IMAGE_IMPORT_DESCRIPTOR*)((BYTE*)mod + dir.VirtualAddress);
-    for (; imp->Name; ++imp) {
-        const char* dll = (const char*)((BYTE*)mod + imp->Name);
-        if (_stricmp(dll, dllName) != 0) continue;
-        auto* oft = (IMAGE_THUNK_DATA*)((BYTE*)mod + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
-        auto* ft  = (IMAGE_THUNK_DATA*)((BYTE*)mod + imp->FirstThunk);
-        for (; oft->u1.AddressOfData; ++oft, ++ft) {
-            if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) continue;
-            auto* ibn = (IMAGE_IMPORT_BY_NAME*)((BYTE*)mod + oft->u1.AddressOfData);
-            if (strcmp((const char*)ibn->Name, fnName) != 0) continue;
-            DWORD old = 0;
-            if (VirtualProtect(&ft->u1.Function, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
-                if (oldFn) *oldFn = (void*)ft->u1.Function;
-                ft->u1.Function = (ULONG_PTR)newFn;
-                VirtualProtect(&ft->u1.Function, sizeof(void*), old, &old);
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 // ================= 进程内 Present 钩子（取最终画面：tonemap + UI 之后）=================
-//   复用本文件已有的 PatchIatOne：IAT 钩住 dxgi 的建交换链函数 → 拿到交换链 → 钩 vtable Present
+//   复用本文件已有的 PatchIatEntry：IAT 钩住 dxgi 的建交换链函数 → 拿到交换链 → 钩 vtable Present
 static const int SLOT_Present = 8, SLOT_Present1 = 22, SLOT_SetColorSpace1 = 38;
 static void** g_pSCOrig = nullptr;      // 原 Present 表
 static void** g_pSCNew  = nullptr;      // 我们的表
@@ -10397,8 +10420,8 @@ static void EnsurePresentHook() {
     if (done) return;
     done = true;
     HMODULE main = GetModuleHandleW(nullptr);
-    const bool a = PatchIatOne(main, "dxgi.dll", "CreateDXGIFactory1", (void*)Hook_CreateDXGIFactory1, (void**)&g_origCF1);
-    const bool b = PatchIatOne(main, "dxgi.dll", "CreateDXGIFactory2", (void*)Hook_CreateDXGIFactory2, (void**)&g_origCF2);
+    const bool a = PatchIatEntry(main, "dxgi.dll", "CreateDXGIFactory1", (void*)Hook_CreateDXGIFactory1, (void**)&g_origCF1);
+    const bool b = PatchIatEntry(main, "dxgi.dll", "CreateDXGIFactory2", (void*)Hook_CreateDXGIFactory2, (void**)&g_origCF2);
     Log("Present hook: CreateDXGIFactory1=%d CreateDXGIFactory2=%d", (int)a, (int)b);
 }
 static void EnsureCursorHook() {
@@ -10415,15 +10438,15 @@ static void EnsureCursorHook() {
                 nMod++;
                 HMODULE mb = (HMODULE)me.modBaseAddr;
                 if (mb == g_self) continue;
-                if (PatchIatOne(mb, "USER32.dll", "ClipCursor",   (void*)HookClipCursor,   (void**)&g_origClipCursor)) nClip++;
-                if (PatchIatOne(mb, "USER32.dll", "SetCursorPos", (void*)HookSetCursorPos, (void**)&g_origSetCursorPos)) nPos++;
+                if (PatchIatEntry(mb, "USER32.dll", "ClipCursor",   (void*)HookClipCursor,   (void**)&g_origClipCursor)) nClip++;
+                if (PatchIatEntry(mb, "USER32.dll", "SetCursorPos", (void*)HookSetCursorPos, (void**)&g_origSetCursorPos)) nPos++;
             } while (Module32NextW(snap, &me));
         }
         CloseHandle(snap);
     } else {
         HMODULE main = GetModuleHandleW(nullptr);
-        if (PatchIatOne(main, "USER32.dll", "ClipCursor",   (void*)HookClipCursor,   (void**)&g_origClipCursor)) nClip++;
-        if (PatchIatOne(main, "USER32.dll", "SetCursorPos", (void*)HookSetCursorPos, (void**)&g_origSetCursorPos)) nPos++;
+        if (PatchIatEntry(main, "USER32.dll", "ClipCursor",   (void*)HookClipCursor,   (void**)&g_origClipCursor)) nClip++;
+        if (PatchIatEntry(main, "USER32.dll", "SetCursorPos", (void*)HookSetCursorPos, (void**)&g_origSetCursorPos)) nPos++;
     }
     Log("光标钩子: 模块 %d 个 | ClipCursor=%d SetCursorPos=%d（菜单开着时拦截游戏裁剪，关闭时恢复）",
         nMod, nClip, nPos);
@@ -10758,7 +10781,8 @@ static bool ProxyImGuiInit() {
 
         if (!ImGui_ImplDX12_Init(g_dev.Get(), 4, DXGI_FORMAT_R8G8B8A8_UNORM, g_imguiSrvHeap.Get(),
                                  g_imguiSrvHeap->GetCPUDescriptorHandleForHeapStart(),
-                                 g_imguiSrvHeap->GetGPUDescriptorHandleForHeapStart())) {
+                                 g_imguiSrvHeap->GetGPUDescriptorHandleForHeapStart()) ||
+            !ImGui_ImplDX12_CreateDeviceObjects()) {
             g_imguiFail = true; Log("ImGui: 后端初始化失败（已禁用）"); return false;
         }
         ImGui::StyleColorsDark();
@@ -10874,6 +10898,8 @@ static void ProxyImGuiDrawUnlocked(ID3D12GraphicsCommandList* cl, ID3D12Resource
 
 static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible,
                            D3D12_RESOURCE_STATES outputState) {
+    const bool needWarmup = g_menuOpen && g_imguiInited && !g_imguiFail && (!g_imguiComposePso || !g_imguiTex);
+    UiGateBusyGuard menuWarmupGuard(needWarmup);
     std::lock_guard<std::mutex> lk(g_imguiMtx);
     ProxyImGuiDrawUnlocked(cl, rt, wmEligible, outputState);
 }

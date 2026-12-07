@@ -103,7 +103,17 @@ namespace RadeonInstaller
 
                     installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
                     Assert(File.Exists(proxy) && !File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
-                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "干净目录仅装 OptiScaler");
+                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")) &&
+                           !File.Exists(Path.Combine(game.Root, Installer.OptiPatcherTarget)), "干净目录仅装 OptiScaler");
+                    var optOptiPatcher = new InstallOptions { OptiPatcher = true, OpenRr = false, CrossGpuNr = false };
+                    installer.Install(game, optOptiPatcher, installer.Plan(game, optOptiPatcher, new Settings()), report);
+                    Assert(File.Exists(Path.Combine(game.Root, Installer.OptiPatcherTarget)) &&
+                           new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni))).Get("Plugins", "LoadAsiPlugins") == "true" &&
+                           installer.InstalledOptiPatcher(game) == true &&
+                           installer.InstalledMode(game).Contains("OptiPatcher"), game.Api + " 选装 OptiPatcher 并开启 LoadAsiPlugins");
+                    installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
+                    Assert(!File.Exists(Path.Combine(game.Root, Installer.OptiPatcherTarget)) &&
+                           installer.InstalledOptiPatcher(game) == false, game.Api + " 取消 OptiPatcher 后清理 OptiPatcher.asi");
                     Assert(installer.Uninstall(game, report) == 0, "卸载新装的仅 OptiScaler");
 
                     if (!vulkan)
@@ -209,13 +219,15 @@ namespace RadeonInstaller
                 Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")) &&
                        !File.Exists(Path.Combine(re9.Root, "dlssnr_core.dll")) &&
                        !File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 选 OpenNR 独立安装 OpenRR");
-                var re9Full = new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood };
+                var re9Full = new InstallOptions { OptiSource = "opennr", OptiPatcher = true, OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood };
                 installer.Install(re9, re9Full, installer.Plan(re9, re9Full, new Settings()), report);
                 Assert(File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 部署 REFramework 插件");
                 Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")), "RE9 部署 OpenNR OpenRR 与 REFramework");
+                Assert(File.Exists(Path.Combine(re9.Root, Installer.OptiPatcherTarget)), "RE9 可同时部署 OptiPatcher.asi");
                 Assert(!File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "RE9 不双装 OptiScaler ASI");
                 var re9Ini = new Ini(File.ReadAllText(Path.Combine(re9.Root, Installer.OptiIni)));
-                Assert(re9Ini.Get("Upscalers", "Dx12Upscaler") == "opennr-rr" && re9Ini.Get("OpenNR-RR", "Enabled") == "true" && re9Ini.Get("NR", "Enabled") == "false", "RE9 OpenRR 配置");
+                Assert(re9Ini.Get("Upscalers", "Dx12Upscaler") == "opennr-rr" && re9Ini.Get("OpenNR-RR", "Enabled") == "true" && re9Ini.Get("NR", "Enabled") == "false" &&
+                       re9Ini.Get("Plugins", "LoadAsiPlugins") == "true", "RE9 OpenRR + OptiPatcher 配置");
                 installer.Install(re9, optOptiOnly, installer.Plan(re9, optOptiOnly, new Settings()), report);
                 Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
                        !File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) &&
@@ -229,6 +241,7 @@ namespace RadeonInstaller
                 installer.Install(dx, dxOpenNr, installer.Plan(dx, dxOpenNr, new Settings()), report);
                 Assert(File.Exists(Path.Combine(dx.Root, dx.Proxy)) && !File.Exists(Path.Combine(dx.Root, "dinput8.dll")), "普通 DX12 选 OpenNR 不误装 REFramework dinput8.dll");
                 Assert(installer.Uninstall(dx, report) == 0, "卸载普通 DX12 OpenNR 测试");
+                Assert(package.Files.Any(f => f.Group == "optipatcher" && f.Target == Installer.OptiPatcherTarget), "离线包附带 OptiPatcher.asi");
                 Assert(File.Exists(Path.Combine(packageRoot, "来源目录说明.md")), "离线包附带来源目录说明");
                 Assert(package.Files.Any(f => f.Group == "modeltools" && f.Target == "dlssnr_extract_model.exe") &&
                        package.Files.Any(f => f.Group == "modeltools" && f.Target == "dlssnr-int4-weights.exe") &&

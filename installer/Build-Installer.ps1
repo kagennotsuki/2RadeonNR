@@ -105,6 +105,19 @@ foreach ($vkLib in @('amd_fidelityfx_framegeneration_vk.dll','amd_fidelityfx_loa
 }
 # RedOtter 内置 DX12 OpenRR (openrr-amd.asi + openrr-amd.ini + openrr-amd/*；nvngx_dlssd.dll 由游戏目录或用户提供)
 Add-Local (Join-Path $RedOtterDir 'OptiScaler\plugins\openrr-amd.asi') 'OptiScaler\plugins\openrr-amd.asi' 'dxopenrr' 'redotter'
+# OptiPatcher (DLSS 伪装增强 / 原生 ASI 插件，优先选取 updates\ 中更新版本并保留双版本历史指纹)
+$optiPatcherCandidates = @(
+    (Join-Path $RedOtterDir 'updates\OptiPatcher.asi'),
+    (Join-Path $RedOtterDir 'OptiScaler\plugins\OptiPatcher.asi')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+$optiPatcherSrc = $optiPatcherCandidates |
+    Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending |
+    Select-Object -First 1
+if (-not $optiPatcherSrc) { throw "Required OptiPatcher.asi missing under $RedOtterDir" }
+Add-Local $optiPatcherSrc 'OptiScaler\plugins\OptiPatcher.asi' 'optipatcher' 'redotter'
+foreach ($cand in $optiPatcherCandidates) {
+    Add-Legacy 'OptiScaler\plugins\OptiPatcher.asi' (Get-FileHash -LiteralPath $cand).Hash
+}
 Add-Local (Join-Path $RedOtterDir 'openrr-amd.ini') 'openrr-amd.ini' 'dxopenrr' 'redotter'
 $redOtterRrDir = (Resolve-Path -LiteralPath (Join-Path $RedOtterDir 'openrr-amd')).Path
 foreach ($rrFile in (Get-ChildItem -LiteralPath $redOtterRrDir -Recurse -File)) {
@@ -317,6 +330,7 @@ $originDoc = @'
 - **`optiini\`**：`OptiScaler.ini` —— RedOtter 配套默认配置文件。
 - **`base\`**：`OptiScaler\` 下的 DX12 依赖库（`D3D12Core.dll`、`amd_fidelityfx_*_dx12.dll`、`dlssg_to_fsr3_amd_is_better.dll`、`libxell.dll`、`libxess*.dll`）。
 - **`vkbase\`**：`OptiScaler\` 下的 Vulkan 依赖库（`amd_fidelityfx_*_vk.dll`）。
+- **`optipatcher\`**：`OptiScaler\plugins\OptiPatcher.asi`（来自 `optiscaler/OptiPatcher`，GPL-3.0，安装器内可按需勾选；启用时自动配置 `LoadAsiPlugins=true` 以在支持游戏中解锁原生 DLSS/DLSS-FG 选项）。
 - **`dxopenrr\`**：**普通 DX12 游戏完整安装附带的 OpenRR 组件**（ASI 插件形态）：
   - `OptiScaler\plugins\openrr-amd.asi`
   - `openrr-amd.ini`（默认启用并配合 `CoexistSplit = auto` 与 `2radeonnr.asi` 共存）

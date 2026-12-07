@@ -4,8 +4,8 @@ Windows x64 · 2026-12-07
 
 安装与组件自由组合
 1. 把下载的压缩包（共三块，按需解压合并到同一个普通文件夹：Part 1 跨卡 NR 与安装器、Part 2 DX12/Vulkan RedOtter、Part 3 RE 引擎 OpenNR）解压后双击 2RadeonNR-Installer.exe。
-2. 关闭游戏，选择扫描结果或点击「手动选游戏」，定位游戏主程序（Cyberpunk2077.exe、Endfield.exe 或 re9.exe）。
-3. 安装方式已拆分为三个独立层，可按需自由勾选组合：
+2. 关闭游戏，选择扫描结果或点击「手动选游戏」，导入任意需要部署的游戏主程序（.exe；当前已关闭适配名单限制，不限于 2077 / 终末地 / RE9）。导入列表会持久化保存，选中不需要的条目可点击「移除选中」从列表删除（不会删除游戏本身文件）。
+3. 可通过「游戏接口」与「代理」自由设定目标游戏形态（DX12 常规游戏默认 dxgi.dll / RE 引擎默认 dxgi.dll + REFramework / Vulkan 默认 d3d12.dll），以下三层组件选项全部放开、按需自由勾选组合：
    - OptiScaler（基础）+ OptiScaler 版本选择（RE 引擎选 OpenNR，其他游戏选 RedOtter）：
      · RedOtter（非 RE 引擎推荐）：使用 RedOtter（原 TheAutomatic）主线 OptiScaler 10.0.0-dev；搭配 OpenRR 时使用内置 openrr-amd.asi（不覆盖根目录 nvngx_dlssd.dll）。
      · OpenNR（RE 引擎推荐）：使用 OpenNR 0.7.1-opennr 分支；搭配 OpenRR 时使用 OpenNrRrRuntime.dll + opennr-rr\ + 根目录 nvngx_dlssd.dll（替换前自动备份原版并在卸载/切换时还原）；RE 引擎自动附带 praydog REFramework（dinput8.dll）。
@@ -34,6 +34,12 @@ Windows x64 · 2026-12-07
 - payload\redotter\：RedOtter（原 TheAutomatic，2.3.0-alpha1）提供的主线 OptiScaler 10.0.0-dev、DX12 内置 OpenRR（openrr-amd）、Vulkan FFX/XeSS 依赖库及 modeltools\ 权重转换工具。
 - payload\opennr\：OpenNR（zmodelerlover/OpenNR-Installer 1.0.1 与 MatheusFerreiraS/OpenNR-OptiScaler 0.7.1-opennr）提供的 RE 引擎版 OptiScaler、OpenRR 0.1.8 运行时与 praydog REFramework（dinput8.dll）。
 - payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix）的跨卡 NR 插件、Vulkan Host/Worker 与共享核心 dlssnr_core.dll。
+
+快捷键说明（进游戏后）
+- 通用：Insert 打开 OptiScaler 菜单；Ctrl + F11 循环切换 NR 模型。
+- DX12 / RE 引擎：Del 打开 2RadeonNR 独立参数面板；End 开启 / 关闭 NR（面板内均可单键重绑，随「保存设置」写入 xess_proxy.saved.ini）。
+- Vulkan：End 打开 2RadeonNR 独立参数面板；Page Down 开启 / 关闭 NR（面板内均可单键重绑）。
+- 默认内置 UI 自动直通：打开游戏内 UI/菜单期间自动隐藏 DComp 覆盖层并走原生直通，关闭 UI 后自动恢复 NR 画面。
 
 接管与卸载
 「接管旧安装」会辨认 OptiScaler、OpenNR、旧版 CoGPU（cogpu_*）与 2RadeonNR 文件。

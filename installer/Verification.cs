@@ -50,8 +50,22 @@ namespace RadeonInstaller
                 File.WriteAllText(silverSeed, "seed silver");
                 File.WriteAllText(Path.Combine(weightSeed, Settings.Silver + "_INT4.bin"), "seed silver int4");
 
-                Assert(!Game.FromExe(FakeGame(exeRoot, "Unknown.exe").Executable).Supported, "未知游戏识别");
+                Game unknown = FakeGame(Path.Combine(exeRoot, "UnknownGame"), "Unknown.exe");
+                Assert(unknown.Supported && unknown.Id == "custom" && unknown.Api == "DX12" && unknown.Proxy == "dxgi.dll" && !unknown.IsReframework, "未知游戏默认按 DX12 放行支持");
                 Assert(dx.Supported && vk.Supported && re9.Supported && re9.IsReframework && dx.Api == "DX12" && vk.Api == "Vulkan", "图形 API 与 REFramework 识别");
+
+                installer.Install(unknown, new InstallOptions { OpenRr = true, CrossGpuNr = true, WeightSource = Path.GetDirectoryName(weightSeed), DlssdSource = dlssdGood },
+                    installer.Plan(unknown, new InstallOptions { OpenRr = true, CrossGpuNr = true, WeightSource = Path.GetDirectoryName(weightSeed), DlssdSource = dlssdGood }, new Settings()), report);
+                Assert(File.Exists(Path.Combine(unknown.Root, "dxgi.dll")) && File.Exists(Path.Combine(unknown.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "任意未知 exe 可安装 DX12 组合");
+                unknown.Api = "Vulkan"; unknown.Proxy = "d3d12.dll";
+                var unknownVkPlan = installer.Plan(unknown, new InstallOptions { OpenRr = false, CrossGpuNr = true, WeightSource = Path.GetDirectoryName(weightSeed) }, new Settings());
+                installer.Install(unknown, new InstallOptions { OpenRr = false, CrossGpuNr = true, WeightSource = Path.GetDirectoryName(weightSeed) }, unknownVkPlan, report);
+                Assert(File.Exists(Path.Combine(unknown.Root, "d3d12.dll")) && !File.Exists(Path.Combine(unknown.Root, "dxgi.dll")) &&
+                       File.Exists(Path.Combine(unknown.Root, "OptiScaler", "plugins", "2radeonnr_vk.asi")), "未知 exe 可切换 Vulkan 与 d3d12.dll 代理并清理旧代理");
+                Game unknownReloaded = Game.FromExe(unknown.Executable);
+                installer.ApplySavedProfile(unknownReloaded);
+                Assert(unknownReloaded.Api == "Vulkan" && unknownReloaded.Proxy == "d3d12.dll", "自定义接口与代理写入管理记录并在重读时恢复");
+                Assert(installer.Uninstall(unknownReloaded, report) == 0 && !File.Exists(Path.Combine(unknown.Root, "d3d12.dll")), "卸载未知 exe 自定义游戏");
                 foreach (Game game in new[] { dx, vk })
                 {
                     bool vulkan = game.Api == "Vulkan";
@@ -297,7 +311,28 @@ namespace RadeonInstaller
                 Assert(conflictAsi.Conflicts.Contains(@"OptiScaler\plugins\cogpu_nr.asi"), "未收录旧 cogpu_nr.asi 拦截冲突防双插件");
                 File.Delete(legacyAsiPath);
 
-                CaptureLayout(installer, packageRoot, output, dx, 960, 660, 1F, "layout-normal");
+                string uiData = Path.Combine(output, "ui-custom-test");
+                Directory.CreateDirectory(uiData);
+                using (var win1 = new SetupWindow(installer, packageRoot, uiData, true))
+                {
+                    CreateControls(win1);
+                    win1.AddCustomGameForTest(Game.FromExe(unknown.Executable));
+                    Assert(win1.CustomCountForTest == 1 && win1.GameCountForTest == 1 && win1.CurrentGameForTest != null, "导入任意游戏后添加到列表并选中");
+                }
+                using (var win2 = new SetupWindow(installer, packageRoot, uiData, true))
+                {
+                    CreateControls(win2);
+                    Assert(win2.CustomCountForTest == 1, "重启窗口自动加载已保存的导入游戏");
+                    win2.AddCustomGameForTest(Game.FromExe(unknown.Executable));
+                    win2.RemoveSelectedForTest();
+                    Assert(win2.CustomCountForTest == 0 && win2.GameCountForTest == 0, "点击移除选中后清理列表与导入持久化记录");
+                }
+                using (var win3 = new SetupWindow(installer, packageRoot, uiData, true))
+                {
+                    Assert(win3.CustomCountForTest == 0, "移除导入后重启不再复现");
+                }
+
+                CaptureLayout(installer, packageRoot, output, unknown, 960, 660, 1F, "layout-normal");
                 CaptureLayout(installer, packageRoot, output, vk, 738, 488, 1F, "layout-compact");
                 CaptureLayout(installer, packageRoot, output, vk, 1120, 810, 1.5F, "layout-150");
                 log.Add("三种窗口布局完成边界与重叠检查。150% 为控件缩放模拟。");

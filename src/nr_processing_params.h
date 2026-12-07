@@ -106,7 +106,7 @@ inline float Clamp(const Key& key, float value) {
 }
 
 struct Profile {
-    Mode mode = Current;
+    Mode mode = RenoDx;
     std::array<float, std::size(keys)> values{};
     constexpr Profile() {
         for (std::size_t i = 0; i < values.size(); ++i) values[i] = keys[i].def;

@@ -31,7 +31,6 @@ $incs = @(
 
 $cppSrcs = @(
     (Join-Path $src 'ffx_core_reuse.cpp'),
-    (Join-Path $src 'ffx_adapter_on_core.cpp'),
     (Join-Path $src 'ngx_f18_backend.cpp'),
     (Join-Path $imgui 'imgui.cpp'),
     (Join-Path $imgui 'imgui_draw.cpp'),

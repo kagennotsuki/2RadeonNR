@@ -223,6 +223,11 @@ $mappings = @(
     @('2radeonnr_vulkan_worker.dll', 'prebuilt/vulkan/2radeonnr_vulkan_worker.dll')
 )
 Add-Legacy 'amd_fidelityfx_upscaler_dx12.dll' '6ECBD9A887D313A071266A4C44CAF1A9F956FF4DA5D9B01388A560424A2B696B'
+Add-Legacy 'OptiScaler\plugins\2radeonnr.asi' 'B8072918552ED6164BAECA0A07773FB4EDE9E026BFABE0F55E6BC83D72E20D99'
+Add-Legacy 'OptiScaler\plugins\2radeonnr.asi' 'A48E700BFA76473D03E9B6BC5946BAB432B0F99FE4AB34A7FBF110B7BBDA0003'
+Add-Legacy 'reframework\plugins\2radeonnr.dll' 'B8072918552ED6164BAECA0A07773FB4EDE9E026BFABE0F55E6BC83D72E20D99'
+Add-Legacy 'reframework\plugins\2radeonnr.dll' 'A48E700BFA76473D03E9B6BC5946BAB432B0F99FE4AB34A7FBF110B7BBDA0003'
+Add-Legacy '2radeonnr_vulkan_worker.dll' '49C1E92D9DAE89AF8C23C6C3F0381033946C105B7CD28943AA4E8E2009317630'
 foreach ($mapping in $mappings) {
     foreach ($file in ($mapping | Select-Object -Skip 1)) {
         if (-not [IO.Path]::IsPathRooted($file)) { $file = Join-Path $repo $file }

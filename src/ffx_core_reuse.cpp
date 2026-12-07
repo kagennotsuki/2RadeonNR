@@ -556,11 +556,11 @@ static bool IniSetValue(const char* section, const char* key, const std::string&
     return true;
 }
 
-static bool  g_ppOn = true;
-static bool  g_ppInverse = true;
+static bool  g_ppOn = false;
+static bool  g_ppInverse = false;
 static int   g_ppExpMode = 1;       // 0 off / 1 auto / 2 fixed
 static float g_ppBias = 0.0f;
-static int   g_ppCurve = 3;         // 0 none /1 neutral /2 reinhard /3 filmic /4 gt /5 aces /6 agx
+static int   g_ppCurve = 6;         // 0 none /1 neutral /2 reinhard /3 filmic /4 gt /5 aces /6 agx
 static float g_ppContrast = 1.0f;
 static float g_ppSat = 1.0f;
 static bool  g_ppLoaded = false;
@@ -1356,7 +1356,7 @@ static void BformPresentShow(bool show);
 //     ① 原子发布：整个 UiGateStatePacket 由 SRWLOCK 保护（独占写 / 共享读），不分步 CAS；
 //     ② 租约配对：游戏线程每帧 +1，UiGateAutoLeave 析构时 -1（RAII 覆盖所有 return 路径）；
 //     ③ 令牌完整：BformSlotTag 的 epoch + attempt + frame 三字段都校验。
-//   默认直通：xess_proxy.uigate.txt 不存在或 mode=0 时 g_uiFeatureOn=0。
+//   默认开启 UI 自动直通：xess_proxy.uigate.txt 不存在时按 mode=2；显式设 mode=0 可关闭状态机。
 // =====================================================================================
 enum UiGateState {
     UIG_OFF = 0,    // 功能关闭（NR 不走我们的链，直通 real()）
@@ -1391,8 +1391,8 @@ static std::atomic<bool> g_bOutputBypassed{false};
 static volatile LONG g_uiFeatureOn  = 0;     // 0=未启用（旧行为） / 1=启用状态机
 static volatile LONG g_uiAutoOn     = 0;     // 1=真的改行为（mode 2）
 static volatile LONG g_uiModeCfg    = 0;     // 热更新读到的 mode（0/1/2）
-static volatile LONG g_uiOpenThrMs    = 150;  // UI 打开判定阈值（ProxyExecute 调用间隔）
-static volatile LONG g_uiResumeCoolMs = 2000; // STOPPED → STARTING 冷却（设计 §5.3：2 秒）
+static volatile LONG g_uiOpenThrMs    = 200;  // UI 打开判定阈值（ProxyExecute 调用间隔）
+static volatile LONG g_uiResumeCoolMs = 300;  // STOPPED → STARTING 冷却（ms；避免短切闪屏同时快速恢复）
 static volatile LONG g_uiDrainWarnMs  = 3000; // 排空告警/边界等待上限（设计 §5.2：3 秒）
 static volatile LONG g_uiPrimeFrames  = 4;    // 预热帧数（设计 §5.3：4 帧）
 
@@ -3077,8 +3077,8 @@ static Params FactoryParams() {
     p.nrIntensity = 1.0f; p.nrTone = 1.0f; p.nrStruct = 1.0f; p.nrSkin = -1.0f; p.nrGrade = 2.0f;
     p.nrStyle = 0; p.nrAutoMask = false; p.nrCtrlOn = true;
     p.mirrorOn = false;
-    p.ppOn = true; p.ppInverse = true; p.ppExpMode = 1; p.ppBias = 0.0f;
-    p.ppCurve = 3; p.ppContrast = 1.0f; p.ppSat = 1.0f;
+    p.ppOn = false; p.ppInverse = false; p.ppExpMode = 1; p.ppBias = 0.0f;
+    p.ppCurve = 6; p.ppContrast = 1.0f; p.ppSat = 1.0f;
     p.nrScaleMode = 0;
     p.diagLogOn = true;
     p.hdrOverride = 0; p.hdrCurve = 0; p.hdrExpSource = 0;
@@ -7675,28 +7675,32 @@ static bool UiGateAllowsNr() {
     return !(st == UIG_OFF || st == UIG_STOPPING || st == UIG_STOPPED);
 }
 
-// ---------------- B2/P8：RUNNING → STOPPING ----------------
+// ---------------- B2/P8：RUNNING / STARTING → STOPPING ----------------
 static void UiOpenDetected() {
     AcquireSRWLockExclusive(&g_uiStateLock);
-    if (g_uiState.state != UIG_RUNNING) {               // 不在 RUNNING，忽略
+    const LONG prevSt = g_uiState.state;
+    if (prevSt != UIG_RUNNING && prevSt != UIG_STARTING) {   // 不在运行/预热态，忽略
         ReleaseSRWLockExclusive(&g_uiStateLock);
         return;
     }
     g_uiState.state = UIG_STOPPING;
     g_uiState.epoch++;
+    g_uiState.primeLeft = 0;
     g_uiState.timestamp = GetTickCount64();
     // inFlight 不改：等自然归零（设计 §5.1 步骤 2）
     const UINT ep = g_uiState.epoch;
     ReleaseSRWLockExclusive(&g_uiStateLock);
     InterlockedExchange(&g_c4Enabled, 0);               // P13：停止期间关 C4（BbHandoff / C4Kick 双重闸门）
-    LogInfo("UI opened, state RUNNING -> STOPPING, epoch=%u", ep);
+    LogInfo("UI opened, state %s -> STOPPING, epoch=%u",
+            prevSt == UIG_STARTING ? "STARTING" : "RUNNING", ep);
     // ★ P0② 修复（v4fix1）：原版只置 STOPPING 不 HideOverlay，导致 UI 已打开但旧 B 画面仍盖住菜单。
     //   进 STOPPING 即立即 desired=0：DComp SetContent(nullptr)+Commit 同步卸载，确认成功才 applied=0。
     //   ApplyOverlay 内 Commit 失败不更新 applied → 下次心跳自动重试（设计 §11 B8）。
     // ★ v4fix2：同时【撤销显示 pending】并让本代不再武装 —— 否则一个已在途的 show 会在
     //   UI 打开后把旧画面重新贴上来（"UI 已开、菜单被旧画面盖住"的另一条路径）。
-    OverlayGateCancel("UI 打开：立即取消 pending 显示");
+    OverlayGateCancel("UI 打开：立即取消 pending 显示并切回直通");
     InterlockedExchange(&g_uiPrimeLastSeq, -1);
+    InterlockedExchange(&g_ovGateShownEpoch, -1);
     HideOverlay();
 }
 
@@ -8009,7 +8013,7 @@ static void UiGateReloadConfig() {
     if (mv < 0) return;                                 // 文件不在/读失败：保持当前配置
     const LONG newMode = (mv == 1 || mv == 2) ? (LONG)mv : 0;
     if (tv >= 50 && tv <= 5000) InterlockedExchange(&g_uiOpenThrMs, (LONG)tv);
-    if (cool >= 500 && cool <= 10000) InterlockedExchange(&g_uiResumeCoolMs, (LONG)cool);
+    if (cool >= 0 && cool <= 10000) InterlockedExchange(&g_uiResumeCoolMs, (LONG)cool);
     if (newMode == g_uiModeCfg && (newMode >= 1) == (g_uiFeatureOn != 0)) return;   // 没变化
     LogInfo("配置热更新: mode=%ld（0=关 1=观察 2=自动）阈值=%ldms 冷却=%ldms",
             (long)newMode, (long)g_uiOpenThrMs, (long)g_uiResumeCoolMs);
@@ -8059,7 +8063,7 @@ static void UiGateInit(LONG mode, LONG thrMs) {
         LogInfo("UI Gate v4 启用：mode=%ld（1=观察 2=自动）阈值=%ldms 冷却=%ldms 预热=%ld帧",
                 (long)mode, (long)g_uiOpenThrMs, (long)g_uiResumeCoolMs, (long)g_uiPrimeFrames);
     } else {
-        LogInfo("UI Gate v4 未启用（xess_proxy.uigate.txt 不存在或 mode=0）→ 完全直通，行为与旧版一致");
+        LogInfo("UI Gate v4 未启用（xess_proxy.uigate.txt 指定 mode=0）→ 直通，不自动卸载冻结覆盖层");
     }
 }
 static void UiGateTick() {
@@ -8075,10 +8079,22 @@ static void UiGateTick() {
     if (gap < 0) gap = 0;                                // 时间戳倒退按 0 处理
     if (!lastTick) return;                               // 还没开始调用：什么也不判
     if (g_uiAutoOn) {
-        if (st == UIG_RUNNING && gap >= (LONGLONG)g_uiOpenThrMs &&
+        if ((st == UIG_RUNNING || st == UIG_STARTING) && gap >= (LONGLONG)g_uiOpenThrMs &&
             !g_proxyInitializing.load(std::memory_order_acquire)) UiOpenDetected();
         else if (st == UIG_STOPPING) CheckDrained();
         else if (st == UIG_STOPPED && gap < (LONGLONG)g_uiOpenThrMs) UiCloseDetected();
+
+        if (!g_proxyInitializing.load(std::memory_order_acquire) &&
+            InterlockedCompareExchange(&g_overlayApplied, 0, 0) == 1) {
+            const LONGLONG presTick = InterlockedCompareExchange64(&g_bPresTick, 0, 0);
+            if (presTick > 0 && (LONGLONG)now > presTick && ((LONGLONG)now - presTick) >= 750) {
+                OverlayGateCancel("B 叠加层停滞 >= 750ms，切回直通");
+                InterlockedExchange(&g_ovGateShownEpoch, -1);
+                HideOverlay();
+                LogInfo("B 叠加层超过 %lld ms 未刷新 → 已卸载切回直通（恢复出画后自动重新挂载）",
+                        (long long)((LONGLONG)now - presTick));
+            }
+        }
     } else {
         // OBSERVE：只记日志，不改行为（设计 §2.1）
         static bool obsGap = false;
@@ -8115,10 +8131,11 @@ static void UiGateTick() {
     OverlayGateTick();
 }
 static void UiGateHotkeyToggle() {
-    if (!g_uiFeatureOn) {                                // 特性未启用：保持旧行为（F10 只切 NR）
-        R28BumpEpoch("f10");                             // r28 块2（NEW-HIT4）：先 bump 再切状态，B 不能消费旧票
+    const std::string nrKeyName = TwoRadeonNrKeyName(g_hotkeys.nrVk.load(std::memory_order_relaxed));
+    if (!g_uiFeatureOn) {                                // 特性未启用：保持旧行为（快捷键只切 NR）
+        R28BumpEpoch("nr_toggle");                       // r28 块2（NEW-HIT4）：先 bump 再切状态，B 不能消费旧票
         g_nrOn = !g_nrOn;
-        Log("*** F10: NR %s ***", g_nrOn ? "开" : "关");
+        Log("*** %s: NR %s ***", nrKeyName.c_str(), g_nrOn ? "开" : "关");
         return;
     }
 
@@ -8134,7 +8151,7 @@ static void UiGateHotkeyToggle() {
         const UINT ep = g_uiState.epoch;
         ReleaseSRWLockExclusive(&g_uiStateLock);
         InterlockedExchange(&g_c4Enabled, 1);
-        LogInfo("*** F10: UI Gate OFF -> RUNNING（epoch=%u）***", ep);
+        LogInfo("*** %s: UI Gate OFF -> RUNNING（epoch=%u）***", nrKeyName.c_str(), ep);
     } else {
         g_nrOn = false;
         g_uiState.state = UIG_OFF;
@@ -8143,9 +8160,9 @@ static void UiGateHotkeyToggle() {
         ReleaseSRWLockExclusive(&g_uiStateLock);
         InterlockedExchange(&g_c4Enabled, 0);
         ClearC4State();
-        OverlayGateCancel("F10 关 NR");        // ★ v4fix2：撤销显示 pending
+        OverlayGateCancel("快捷键关 NR");        // ★ v4fix2：撤销显示 pending
         HideOverlay();
-        LogInfo("*** F10: UI Gate -> OFF（NR 关，C4 已清，覆盖层已卸）***");
+        LogInfo("*** %s: UI Gate -> OFF（NR 关，C4 已清，覆盖层已卸）***", nrKeyName.c_str());
     }
 }
 
@@ -8957,17 +8974,19 @@ static bool ProxyImGuiInit();
 // 可选：游戏目录放 xess_proxy.nrstart.txt，内容 0 → 初始不接管 NR（进场景后按 F10 再开）
 static bool g_nrStartChecked = false;
 static void NrStartFromFile() {
-    if (g_nrStartChecked) return;
-    g_nrStartChecked = true;
-    std::string p = ModuleDir() + "xess_proxy.nrstart.txt";
-    FILE* f = nullptr; char b[8] = { 0 };
-    if (fopen_s(&f, p.c_str(), "r") == 0 && f) {
-        if (fgets(b, sizeof(b), f)) {
-            if (b[0] == '0') { g_nrOn = false; Log("启动: xess_proxy.nrstart.txt=0 → NR 初始关闭（进场景后按快捷键开）"); }
-            else if (b[0] == '1') { g_nrOn = true; Log("启动: xess_proxy.nrstart.txt=1 → NR 初始开启"); }
+    static std::once_flag once;
+    std::call_once(once, [] {
+        g_nrStartChecked = true;
+        std::string p = ModuleDir() + "xess_proxy.nrstart.txt";
+        FILE* f = nullptr; char b[8] = { 0 };
+        if (fopen_s(&f, p.c_str(), "r") == 0 && f) {
+            if (fgets(b, sizeof(b), f)) {
+                if (b[0] == '0') { g_nrOn = false; Log("启动: xess_proxy.nrstart.txt=0 → NR 初始关闭（进场景后按快捷键开）"); }
+                else if (b[0] == '1') { g_nrOn = true; Log("启动: xess_proxy.nrstart.txt=1 → NR 初始开启"); }
+            }
+            fclose(f);
         }
-        fclose(f);
-    }
+    });
 }
 
 // ===== C4 方案A · S0：addon 把 present 队列原生指针交给核心（只记录，不改时序）=====
@@ -10883,9 +10902,10 @@ extern "C" __declspec(dllexport) void AmdNrDrawMenuOnPresent(void* clRaw, void* 
 }
 static DWORD WINAPI HotkeyThread(LPVOID) {
     bool p10 = false;
-    // ★ v4 P21/P22：mode 语义扩展为 0=关 / 1=观察（只记日志）/ 2=自动（真开关 NR）。
-    //   第三个数字是恢复冷却 ms（可省略，缺省 2000）。启动读一次，之后 UiGateTick 每秒热更新。
-    int mode = 0; LONGLONG thrMs = 150; long coolMs = 2000;
+    // ★ 默认开启 UI 自动直通（mode=2 · 200ms 判定阈值 · 300ms 冷却）；若存在 xess_proxy.uigate.txt 则按文件覆盖。
+    //   打开 UI（或冻结停帧）时立即卸载 B 覆盖层并走游戏原生画面直通；关闭 UI 恢复出画后重新挂载 NR 覆盖层。
+    NrStartFromFile();
+    int mode = 2; LONGLONG thrMs = 200; long coolMs = 300;
     {
         std::string cp = ModuleDir() + "xess_proxy.uigate.txt";
         FILE* cf = nullptr; char cb[64] = { 0 };
@@ -10893,9 +10913,9 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
             if (fgets(cb, sizeof(cb), cf)) {
                 int mv = 0; long tv = 0, cv = 0;
                 if (sscanf_s(cb, "%d %ld %ld", &mv, &tv, &cv) >= 1) {
-                    mode = (mv == 1 || mv == 2) ? mv : 0;        // 其它值（含旧注释里的 2 之类）一律当 0
-                    if (tv >= 50 && tv <= 5000) thrMs = tv;      // 越界用默认 150
-                    if (cv >= 500 && cv <= 10000) coolMs = cv;   // 越界用默认 2000
+                    mode = (mv == 1 || mv == 2) ? mv : 0;
+                    if (tv >= 50 && tv <= 5000) thrMs = tv;
+                    if (cv >= 0 && cv <= 10000) coolMs = cv;
                 }
             }
             fclose(cf);

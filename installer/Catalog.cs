@@ -19,8 +19,9 @@ namespace RadeonInstaller
         public string Proxy;
         public bool IsReframework;
         public string Root { get { return Path.GetDirectoryName(Executable); } }
-        public bool Supported { get { return Id != ""; } }
-        public override string ToString() { return Name + (Supported ? "  ·  " + Api : ""); }
+        public bool Supported { get { return !string.IsNullOrWhiteSpace(Executable); } }
+        public bool IsPreset { get { return Id == "2077" || Id == "endfield" || Id == "re9"; } }
+        public override string ToString() { return Name + "  ·  " + (IsReframework ? "RE 引擎 / " + Api : Api); }
 
         public static Game FromExe(string file)
         {
@@ -41,9 +42,17 @@ namespace RadeonInstaller
                 case "re9.exe":
                     return new Game { Id = "re9", Name = "生化危机 9：安魂曲", Api = "DX12", Executable = exe, Proxy = "dxgi.dll", IsReframework = true };
                 default:
-                    return new Game { Id = "", Name = Path.GetFileNameWithoutExtension(exe), Executable = exe };
+                    return new Game { Id = "custom", Name = Path.GetFileNameWithoutExtension(exe), Api = "DX12", Executable = exe, Proxy = "dxgi.dll" };
             }
         }
+    }
+
+    public sealed class CustomGameEntry
+    {
+        public string Executable;
+        public string Api;
+        public bool IsReframework;
+        public string Proxy;
     }
 
     sealed class Hardware

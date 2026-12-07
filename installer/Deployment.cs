@@ -41,6 +41,9 @@ namespace RadeonInstaller
         public string Executable;
         public string Mode;
         public string OptiSource;
+        public string Api;
+        public bool? IsReframework;
+        public string Proxy;
         public Dictionary<string, string> Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public string PendingPath;
         public string PendingHash;
@@ -267,9 +270,19 @@ namespace RadeonInstaller
 
         public string InstalledOptiSource(Game game)
         {
-            if (!game.Supported) return null;
+            if (game == null || !game.Supported) return null;
             Record record = Open(game);
             return record.Files.Count == 0 ? null : record.OptiSource;
+        }
+
+        public void ApplySavedProfile(Game game)
+        {
+            if (game == null || !game.Supported) return;
+            Record record = Open(game);
+            if (record.Files.Count == 0) return;
+            if (!string.IsNullOrWhiteSpace(record.Api)) game.Api = record.Api;
+            if (record.IsReframework.HasValue) game.IsReframework = record.IsReframework.Value;
+            if (!string.IsNullOrWhiteSpace(record.Proxy)) game.Proxy = record.Proxy;
         }
 
         public string InstalledMode(Game game)
@@ -398,7 +411,7 @@ namespace RadeonInstaller
 
         public Preview AdoptPreview(Game game)
         {
-            if (!game.Supported) throw new IOException("当前只支持接管首版兼容列表中的游戏。");
+            if (game == null || !game.Supported) throw new IOException("请先选择有效的游戏程序。");
             var plan = new Preview();
             FindLegacy(game, Open(game), plan);
             return plan;
@@ -423,7 +436,7 @@ namespace RadeonInstaller
 
         public Preview Plan(Game game, InstallOptions options, Settings settings)
         {
-            if (!game.Supported) throw new IOException("该游戏还没有首版安装配置。");
+            if (game == null || !game.Supported) throw new IOException("请先选择有效的游戏程序。");
             Record record = Open(game);
             var plan = new Preview();
             FindLegacy(game, record, plan);
@@ -758,6 +771,9 @@ namespace RadeonInstaller
             if (!options.CrossGpuNr) CleanupGameWeightArtifacts(game, false);
             record.Mode = options.ModeId;
             record.OptiSource = game.Api == "Vulkan" && options.CrossGpuNr ? "redotter" : (options.IsOpenNr ? "opennr" : "redotter");
+            record.Api = game.Api;
+            record.IsReframework = game.IsReframework;
+            record.Proxy = game.Proxy;
             Save(game, record);
             report("安装完成。");
         }

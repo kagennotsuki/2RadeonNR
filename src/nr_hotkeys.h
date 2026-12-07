@@ -11,7 +11,7 @@ inline constexpr int TwoRadeonNrDefaultMenuHotkey(bool isVulkan) {
     return isVulkan ? VK_END : VK_DELETE;
 }
 inline constexpr int TwoRadeonNrDefaultNrHotkey(bool isVulkan) {
-    return isVulkan ? VK_NEXT : VK_F10;
+    return isVulkan ? VK_NEXT : VK_END;
 }
 
 inline int TwoRadeonNrNormalizeHotkey(int vk) {

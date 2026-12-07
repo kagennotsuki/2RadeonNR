@@ -4,7 +4,7 @@
 > 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
 > 许可：**PolyForm Noncommercial License 1.0.0**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
-**基于 OptiScaler / FSR / REFramework 注入采集游戏渲染帧数据，由 AMD 副卡独立执行 Neural Radiance / Ray Reconstruction（NR）推理、上采样与合成，并通过 DComp 透明覆盖层直接呈现在副卡显示器上的双卡协同方案。**
+**基于 OptiScaler / FSR / REFramework 注入采集游戏渲染帧数据：渲染与超分 / OpenRR 光线重建由主卡执行，AMD 副卡仅独立执行 Neural Radiance（NR）推理与合成，并通过 DComp 透明覆盖层直接呈现在副卡显示器上的双卡协同方案。**
 
 项目已全面完成 **`2RadeonNR` 全量更名**（迁移 `cogpu_*` 文件名、宏与导出符号至 `2radeonnr*`），支持 **DX12**（如《赛博朋克 2077》）、**RE 引擎 / REFramework**（如 RE9）与 **Vulkan**（如《明日方舟：终末地》）三条路线，并提供**三分包离线图形安装器（`2RadeonNR-Installer.exe`）**。
 
@@ -20,7 +20,11 @@
   - 自动检测并清理旧版 `cogpu_*` 遗留，顶部展示免费声明与作者/仓库，内部按来源严格隔离 `payload/` 与 `Licenses/`。
 - **RDNA3（RX 7000 系）`20261204-ultra-new` 模型优化**：解锁 RX 7000 系 Silver 与 Small 全套优化档位并新增 **实验版超级性能（`Layers = 4`）**，默认开启 `NR_TCHAIN=1`，修复 `block62` / `block63` 注意力位置偏置导致的全屏噪点（RDNA4 / RX 9000 系保持原版逐字节不变）。
 - **RE 引擎 / REFramework 原生插件支持（RE9 实机验证）**：新增 `prebuilt/reframework/plugins/2radeonnr.dll`，统一剥离 `_storage_` 镜像路径、修复 `Worker::~Worker()` 退出崩溃，并新增 B 形态 64×64→目标分辨率 DComp 合成交换链绕过 OpenNR OptiScaler 包装及 SDR `R10G10B10A2_UNORM` `hdrMode=0` 修正。
-- **DX12 + OpenRR 路线稳定性修复（赛博朋克 2077 实机验证）**：256 MB 单一共享堆 `HeapPool` 解决 `CreateSharedHandle` 失败、`SafeGetWindowTextA` + `g_proxyInitializing` 修复 F10 菜单死锁、OpenRR `Present` 阶段调用 `AmdNrDrawMenuOnPresent` 绘制独立菜单、缺失 `c4/r28/queuehook` 自动默认启用 `C4-S3` / `r28=2` / `QUEUEHOOK`。
+- **UI 打开期间自动直通 & 默认参数与快捷键同步**：
+  - 默认启用 UI Gate v4（`mode=2` · 无需额外配置）：游戏打开 UI/菜单期间（暂停调用超分或 B 端叠加层停滞 ≥750ms）自动卸载 DComp 覆盖层并切回原生直通，关闭 UI 且新帧恢复后自动重新挂载 NR 画面，修复如《Control》打开 UI 时叠加层冻结的问题；
+  - 安装器不再限定 2077 / 终末地 / RE9，支持导入与移除任意 `.exe`、手动选择游戏接口（DX12 / RE 引擎 / Vulkan）与代理 DLL，且所有选项与硬件检测门槛均已放开自由选择；
+  - 同步出厂 NR 默认参数（`RenoDX` 处理模式、`Preprocess` 默认关闭、`agx` 曲线）与 DX12/RE 引擎开关 NR 默认热键 **`End`**（独立菜单仍为 **`Del`**）。
+- **DX12 + OpenRR 路线稳定性修复（赛博朋克 2077 实机验证）**：256 MB 单一共享堆 `HeapPool` 解决 `CreateSharedHandle` 失败、`SafeGetWindowTextA` + `g_proxyInitializing` 修复菜单死锁、OpenRR `Present` 阶段调用 `AmdNrDrawMenuOnPresent` 绘制独立菜单、缺失 `c4/r28/queuehook` 自动默认启用 `C4-S3` / `r28=2` / `QUEUEHOOK`。
 - **全量更名 `2RadeonNR`**：二进制文件（`2radeonnr.asi`、`2radeonnr.dll`、`2radeonnr_vk.asi`、`2radeonnr_vulkan_worker.dll`、`dlssnr_core.dll`）、导出符号与配置全量完成迁移（旧版 FFX 独立代理已弃用）。
 
 ---
@@ -52,7 +56,7 @@
   - 修正 `DepthInverted` 标志位、`+Inf → 65504.0` 高亮保护、NGX MV/Depth 子矩形与独立 X/Y 轴缩放、250 ms 陈旧历史清零、动态分辨率防抖、10%–90% 截尾直方图自动曝光、3×3 细节时域稳定与 SDR/HDR 低阈值黑位恢复。
 - **全汉化可折叠独立菜单 & 安全交互**：
   - DX12 / RE 引擎（默认 `Del`）与 Vulkan（默认 `End`）共用全中文可折叠独立面板；支持单键重绑热键并持久化至 `xess_proxy.saved.ini`；
-  - 默认启动关闭 NR（`xess_proxy.nrstart.txt = 0`），进游戏后按 `F10`（DX12 / RE 引擎）/ `Page Down`（Vulkan）开启；
+  - 默认启动关闭 NR（`xess_proxy.nrstart.txt = 0`），进游戏后按 `End`（DX12 / RE 引擎）/ `Page Down`（Vulkan）开启；
   - 关闭菜单时自动恢复游戏原有 `ClipCursor` 鼠标窗口锁定框（兼容 Unity 单点锁框）。
 
 ---
@@ -145,7 +149,7 @@
 | **通用** | `Insert` | OptiScaler 菜单 | 切换超分后端与查看基础信息 |
 | **通用** | `Ctrl + F11` | 循环切换 NR 模型 | 在 `dlssnr-amd.ini` `[Network] Hotkey` 可改 |
 | **DX12 / RE 引擎** | `Del` | 2RadeonNR 独立菜单 | 调节模型 / 处理方式 / 强度 / 多遍叠层 / HDR / 预处理（可单键改绑） |
-| **DX12 / RE 引擎** | `F10` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
+| **DX12 / RE 引擎** | `End` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
 | **Vulkan** | `End` | 2RadeonNR 独立菜单 | 同上（可单键改绑） |
 | **Vulkan** | `Page Down` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
 
@@ -175,11 +179,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `1,262,592` | `B8072918552ED6164BAECA0A07773FB4EDE9E026BFABE0F55E6BC83D72E20D99` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `1,262,592` | `B8072918552ED6164BAECA0A07773FB4EDE9E026BFABE0F55E6BC83D72E20D99` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `1,263,616` | `A36C1732B8C6F29530F41EDCC7075DDB0E39E7369F3BC65C1970639DB0F14AA2` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `1,263,616` | `A36C1732B8C6F29530F41EDCC7075DDB0E39E7369F3BC65C1970639DB0F14AA2` |
 | `prebuilt/dlssnr_core.dll` | `6,514,582` | `46D8DCA6A667725FBA5E7F1E7A426944FEE645E84C51DFAE497DDDB1847088B8` |
 | `prebuilt/vulkan/2radeonnr_vk.asi` | `281,600` | `AB5E7282C91992DAC852DD78D1267E2181A03BCD258B8F559453836921690F30` |
-| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `1,259,520` | `49C1E92D9DAE89AF8C23C6C3F0381033946C105B7CD28943AA4E8E2009317630` |
+| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `1,188,864` | `783DD4210246E845AD69D010B9BA3D11CF0D1B4D045FFD17047F72AD73B58F0E` |
 
 ---
 

@@ -7,11 +7,20 @@
 #include <cstring>
 #include <string>
 
-inline constexpr int TwoRadeonNrDefaultMenuHotkey(bool isVulkan) {
-    return isVulkan ? VK_END : VK_DELETE;
+inline constexpr int TwoRadeonNrDefaultMenuHotkey(bool /*isVulkan*/) {
+    return VK_DELETE; // Del
 }
-inline constexpr int TwoRadeonNrDefaultNrHotkey(bool isVulkan) {
-    return isVulkan ? VK_NEXT : VK_END;
+inline constexpr int TwoRadeonNrDefaultNrHotkey(bool /*isVulkan*/) {
+    return VK_END; // End
+}
+inline constexpr int TwoRadeonNrDefaultHudHotkey(bool /*isVulkan*/) {
+    return VK_PRIOR; // Page Up
+}
+inline constexpr int TwoRadeonNrDefaultHudDetailHotkey(bool /*isVulkan*/) {
+    return VK_NEXT; // Page Down
+}
+inline constexpr int TwoRadeonNrDefaultXefgHotkey(bool /*isVulkan*/) {
+    return VK_HOME; // Home
 }
 
 inline int TwoRadeonNrNormalizeHotkey(int vk) {
@@ -71,7 +80,9 @@ inline std::string TwoRadeonNrKeyName(int virtualKey) {
     return hex;
 }
 
-inline void TwoRadeonNrLoadHotkeysFromIni(const std::string& path, int& menuVk, int& nrVk) {
+inline void TwoRadeonNrLoadHotkeysFromIni(const std::string& path, int& menuVk, int& nrVk,
+                                          int* hudVk = nullptr, int* hudDetailVk = nullptr,
+                                          int* xefgVk = nullptr) {
     FILE* f = nullptr;
     if (fopen_s(&f, path.c_str(), "r") != 0 || !f) return;
     char line[256];
@@ -84,6 +95,9 @@ inline void TwoRadeonNrLoadHotkeysFromIni(const std::string& path, int& menuVk, 
         const int iv = std::atoi(eq + 1);
         if (!std::strcmp(k, "hotkey_menu")) menuVk = TwoRadeonNrNormalizeHotkey(iv);
         else if (!std::strcmp(k, "hotkey_nr")) nrVk = TwoRadeonNrNormalizeHotkey(iv);
+        else if (hudVk && !std::strcmp(k, "hotkey_hud")) *hudVk = TwoRadeonNrNormalizeHotkey(iv);
+        else if (hudDetailVk && !std::strcmp(k, "hotkey_hud_detail")) *hudDetailVk = TwoRadeonNrNormalizeHotkey(iv);
+        else if (xefgVk && !std::strcmp(k, "hotkey_xefg")) *xefgVk = TwoRadeonNrNormalizeHotkey(iv);
     }
     fclose(f);
 }
@@ -91,6 +105,9 @@ inline void TwoRadeonNrLoadHotkeysFromIni(const std::string& path, int& menuVk, 
 struct TwoRadeonNrHotkeyState {
     std::atomic<int> menuVk;
     std::atomic<int> nrVk;
+    std::atomic<int> hudVk;
+    std::atomic<int> hudDetailVk;
+    std::atomic<int> xefgVk;
     std::atomic<bool> captureActive{false};
     std::atomic<ULONGLONG> cooldownUntil{0};
 
@@ -99,7 +116,10 @@ struct TwoRadeonNrHotkeyState {
 
     explicit TwoRadeonNrHotkeyState(bool isVulkan)
         : menuVk(TwoRadeonNrDefaultMenuHotkey(isVulkan)),
-          nrVk(TwoRadeonNrDefaultNrHotkey(isVulkan)) {}
+          nrVk(TwoRadeonNrDefaultNrHotkey(isVulkan)),
+          hudVk(TwoRadeonNrDefaultHudHotkey(isVulkan)),
+          hudDetailVk(TwoRadeonNrDefaultHudDetailHotkey(isVulkan)),
+          xefgVk(TwoRadeonNrDefaultXefgHotkey(isVulkan)) {}
 
     bool IsCaptureBusy() const {
         return captureActive.load(std::memory_order_acquire) ||

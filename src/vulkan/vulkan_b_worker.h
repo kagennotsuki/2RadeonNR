@@ -99,6 +99,9 @@ TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanDrawPluginTab(const void* op
                                                     int* ioNrOn, int* ioRestartRequested);
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrOn);
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanGetHotkeys(int* outMenuVk, int* outNrVk, BOOL* outCaptureBusy);
+TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanGetHudHotkeys(int* outHudVk, int* outHudDetailVk);
+TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanGetXefgHotkey(int* outXefgVk);
+TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanOnPostPresent();
 TWO_RADEON_NR_VULKAN_B_EXPORT void* TwoRadeonNrVulkanMenuPresent(const void* presentInfo, void* priorWait);
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanMenuRelease(void* device, void* swapchain);
 }

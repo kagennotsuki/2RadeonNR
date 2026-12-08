@@ -38,6 +38,8 @@ extern "C" int  AmdNrBbHandoff(void* cl, void* tex, unsigned frameTag);
 extern "C" void AmdNrSetPresentQueue(void* queue);
 extern "C" void AmdNrSetSwapChainHdrInfo(uint32_t bbFmt, int colorSpace, uint32_t outputHdr);
 extern "C" void AmdNrDrawMenuOnPresent(void* cl, void* bb);
+extern "C" void AmdNrOnPostPresent();
+extern "C" int  AmdNrIsBformSwapChain(void* sc);
 extern "C" void* g_realDispatchFn;
 
 // ---- Minimal MSVC-ABI NGX declarations (matches NVSDK_NGX_Parameter vtable layout) ----
@@ -765,8 +767,8 @@ namespace Step2bDxgi {
         g_bb.w = 0; g_bb.h = 0; g_bb.fmt = DXGI_FORMAT_UNKNOWN;
     }
 
-    static void CaptureBackbufferBeforePresent(IDXGISwapChain* sc) {
-        if (!sc) return;
+    static bool CaptureBackbufferBeforePresent(IDXGISwapChain* sc) {
+        if (!sc || AmdNrIsBformSwapChain(sc)) return false;
         ComPtr<ID3D12CommandQueue> queue;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
@@ -782,7 +784,7 @@ namespace Step2bDxgi {
                         queue = g_fallbackDirectQueue;
                     }
                 }
-                if (!queue) return;
+                if (!queue) return false;
             } else {
                 queue = it->second;
             }
@@ -790,7 +792,7 @@ namespace Step2bDxgi {
         AmdNrSetPresentQueue(queue.Get());
 
         ComPtr<IDXGISwapChain3> sc3;
-        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
+        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return true;
         {
             DXGI_SWAP_CHAIN_DESC1 sd1{};
             if (SUCCEEDED(sc3->GetDesc1(&sd1))) {
@@ -825,20 +827,20 @@ namespace Step2bDxgi {
                 AmdNrSetSwapChainHdrInfo(static_cast<uint32_t>(sd1.Format), recCs, outHdr);
             }
         }
-        if (!AmdNrNeedFinal()) return;
+        if (!AmdNrNeedFinal()) return true;
 
         const UINT bbIdx = sc3->GetCurrentBackBufferIndex();
         ComPtr<ID3D12Resource> bb;
-        if (FAILED(sc3->GetBuffer(bbIdx, IID_PPV_ARGS(&bb))) || !bb) return;
+        if (FAILED(sc3->GetBuffer(bbIdx, IID_PPV_ARGS(&bb))) || !bb) return true;
 
         const D3D12_RESOURCE_DESC bd = bb->GetDesc();
         if (bd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || bd.SampleDesc.Count != 1 ||
             bd.Width < 1920 || bd.Height < 1000) {
-            return;
+            return true;
         }
 
         ComPtr<ID3D12Device> qDev;
-        if (FAILED(queue->GetDevice(IID_PPV_ARGS(&qDev))) || !qDev) return;
+        if (FAILED(queue->GetDevice(IID_PPV_ARGS(&qDev))) || !qDev) return true;
 
         ID3D12CommandList* execList = nullptr;
         UINT64 signalVal = 0;
@@ -854,7 +856,7 @@ namespace Step2bDxgi {
                 g_bb.fmt = bd.Format;
                 if (FAILED(qDev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_bb.fence))) || !g_bb.fence) {
                     ResetBbCapResources();
-                    return;
+                    return true;
                 }
                 g_bb.fenceEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 for (int i = 0; i < 2; ++i) {
@@ -862,7 +864,7 @@ namespace Step2bDxgi {
                         FAILED(qDev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_bb.al[i].Get(), nullptr, IID_PPV_ARGS(&g_bb.cl[i]))) ||
                         FAILED(g_bb.cl[i]->Close())) {
                         ResetBbCapResources();
-                        return;
+                        return true;
                     }
                     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
                     D3D12_RESOURCE_DESC td{};
@@ -873,7 +875,7 @@ namespace Step2bDxgi {
                                                              D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                              IID_PPV_ARGS(&g_bb.staging[i])))) {
                         ResetBbCapResources();
-                        return;
+                        return true;
                     }
                 }
                 Logf("Step2b: staging ready %ux%u fmt=%d on queue=%p", g_bb.w, g_bb.h, (int)g_bb.fmt, (void*)queue.Get());
@@ -882,12 +884,12 @@ namespace Step2bDxgi {
             ++g_bb.frameTag;
             pi = static_cast<int>(g_bb.frameTag & 1u);
             const UINT64 done = g_bb.fence->GetCompletedValue();
-            if (done == UINT64_MAX) { ResetBbCapResources(); return; }
+            if (done == UINT64_MAX) { ResetBbCapResources(); return true; }
             if (done < g_bb.fv[pi] && g_bb.fenceEv) {
                 g_bb.fence->SetEventOnCompletion(g_bb.fv[pi], g_bb.fenceEv);
                 WaitForSingleObject(g_bb.fenceEv, 100);
             }
-            if (FAILED(g_bb.al[pi]->Reset()) || FAILED(g_bb.cl[pi]->Reset(g_bb.al[pi].Get(), nullptr))) return;
+            if (FAILED(g_bb.al[pi]->Reset()) || FAILED(g_bb.cl[pi]->Reset(g_bb.al[pi].Get(), nullptr))) return true;
 
             auto* cl = g_bb.cl[pi].Get();
             AmdNrDrawMenuOnPresent(cl, bb.Get());
@@ -896,7 +898,7 @@ namespace Step2bDxgi {
             cl->CopyResource(g_bb.staging[pi].Get(), bb.Get());
             TransitionRes(cl, g_bb.staging[pi].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             TransitionRes(cl, bb.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
-            if (FAILED(cl->Close())) return;
+            if (FAILED(cl->Close())) return true;
 
             AmdNrBbHandoff(cl, g_bb.staging[pi].Get(), g_bb.frameTag);
             execList = cl;
@@ -912,6 +914,7 @@ namespace Step2bDxgi {
             queue->ExecuteCommandLists(1, &execList);
             queue->Signal(g_bb.fence.Get(), signalVal);
         }
+        return true;
     }
 
     static void AdoptSwapChain(IUnknown* device, IDXGISwapChain* sc);
@@ -921,21 +924,29 @@ namespace Step2bDxgi {
     struct Detours {
         static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* sc, UINT sync, UINT flags) {
             const bool outer = (t_presentDepth++ == 0);
+            bool isGameSc = false;
             if (outer && !(flags & DXGI_PRESENT_TEST) && !t_creating && !g_inside) {
-                CaptureBackbufferBeforePresent(sc);
+                isGameSc = CaptureBackbufferBeforePresent(sc);
             }
             using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
             const HRESULT hr = reinterpret_cast<Fn>(g_orig[kPresent][S])(sc, sync, flags);
+            if (isGameSc) {
+                AmdNrOnPostPresent();
+            }
             --t_presentDepth;
             return hr;
         }
         static HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
             const bool outer = (t_presentDepth++ == 0);
+            bool isGameSc = false;
             if (outer && !(flags & DXGI_PRESENT_TEST) && !t_creating && !g_inside) {
-                CaptureBackbufferBeforePresent(sc);
+                isGameSc = CaptureBackbufferBeforePresent(sc);
             }
             using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
             const HRESULT hr = reinterpret_cast<Fn>(g_orig[kPresent1][S])(sc, sync, flags, params);
+            if (isGameSc) {
+                AmdNrOnPostPresent();
+            }
             --t_presentDepth;
             return hr;
         }

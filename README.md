@@ -10,22 +10,26 @@
 
 ---
 
-## 本版更新要点（自 `v2026.12.02` 以来）
+## 本版更新要点（`v2026.12.08` · 基于 `v2026.12.02` 以来全部更新）
 
+- **B 形态副卡后置 XeFG 多倍帧生成（`2x–6x`）与双线程锁相架构（DX12 / RE 引擎）**：
+  - 集成并适配 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（GPL-3.0）底层直调、`Model 18`、AMD RDNA4/RDNA3 INT8 WMMA、`NetworkPort` 自研光流/U-Net 核、`ShareFlows`、半分辨率 MV/Depth 与 `XeFGSplatPadded`，运行时动态加载本地 `libxess_fg.dll`（包内不夹带 Intel 专有 DLL）；
+  - 重构为 `GenThread` + `PresentThread` 真双线程解耦 Ping-Pong 输出池与 6 槽引脚池，结合自研 `PhaseClock` + `MomentDelayPacer` 锁相步调器（`Queue target` / `Even pacing`）、`FLIP_DISCARD`、`DXGI_PRESENT_DO_NOT_WAIT` 防倒灌与 `Auto backpressure` 自适应防丢帧背压。
+- **全端原帧锁帧器（`GameFpsLimiter`）与角落帧率/延迟浮层（HUD）**：
+  - 在 DX12、RE 引擎与 Vulkan 主交换链 `Present` 出口适配高精度原帧锁帧器（支持 **关闭（默认）/ 自动贴合副卡 / 手动固定 `20–120 FPS`**，并隔离副卡合成交换链防止错锁跌帧）；
+  - 新增无锁角落性能浮层（兼容 SDR / HDR10 PQ / scRGB 与 Vulkan 原生直通画面），支持精简/详细模式，展示主卡输入帧率、副卡 NR+FG 输出帧率、副卡+补帧附加延迟（`B+FG`）与估算 `PCL`。
+- **全端统一热键与 `Home` 一键开关 XeFG**：
+  - 将 DX12 / RE 引擎 / Vulkan 默认快捷键统一为 **`Del` 独立面板 / `End` 开关 NR / `Home` 开关 XeFG（在 `1x` 与上次记忆倍率间切换，默认 `2x`）/ `Page Up` 浮层开关 / `Page Down` 浮层精简详细**，全部支持面板内单键重绑与保存；
+  - 清理 A 形态残留与误导日志，修复 OpenRR 单帧竞态误卸覆盖层、`PatchIatEntry` SEH 防《巫师3》等进程按 `Del` 闪退，以及首次打开菜单触发 UI Gate 短暂退 NR 误判。
 - **全新三分包离线图形安装器（`installer/`，`2RadeonNR-Installer.exe`）**：
-  - 按「Part 1 跨卡 NR 与安装器 / Part 2 DX12 与 Vulkan（RedOtter）/ Part 3 RE 引擎（OpenNR）」拆分为 3 个可合并解压至同一目录的压缩包；
-  - 将 **OptiScaler（支持显式选择 RedOtter vs OpenNR）**、**OpenRR**、**跨卡 NR** 拆分为三个相互独立的勾选层；
+  - 按「Part 1 跨卡 NR 与安装器 / Part 2 DX12 与 Vulkan（RedOtter）/ Part 3 RE 引擎（OpenNR）」拆分为 3 个可合并解压至同一目录的压缩包，界面与许可清单同步标注 `dlssg-to-xefg`（GPL-3.0）及所有上游来源；
+  - 将 **OptiScaler（支持显式选择 RedOtter vs OpenNR）**、**安装 OptiPatcher（可选）**、**OpenRR**、**跨卡 NR** 拆分为独立勾选层，解除游戏适配名单与硬件门槛灰锁并支持自定义 `.exe` 列表持久化与移除；
   - **OpenRR 强前置检查**：安装 OpenRR 前强制要求本机提供 `nvngx_dlssd.dll (>= 310.9.1)`，RE 引擎目录替换前自动备份并在卸载/关闭时还原；
   - **跨卡 NR 硬性权重检查与安装器目录缓存**：未提供权重时禁止安装跨卡 NR；支持已有 `CC_*.bin` 目录或选择 `nvngx_dlssnr.dll` 自动离线提取与量化生成（**`310.8.0` 仅允许使用 Silver 模型**并部署全 Silver 档位权重；**`310.9.16` 自动一并提取并部署 Silver + Small 两套全部 7 个权重**，进游戏可自由互切）；安装包已完整内置 Silver/Small 优化档位目录与 RDNA3 偏置资源，提取后的 `CC_*.bin` 会留存在安装器同级目录 `dlssnr-amd\`，后续安装无需重复提取；
-  - 自动检测并清理旧版 `cogpu_*` 遗留，顶部展示免费声明与作者/仓库，内部按来源严格隔离 `payload/` 与 `Licenses/`。
-- **RDNA3（RX 7000 系）`20261204-ultra-new` 模型优化**：解锁 RX 7000 系 Silver 与 Small 全套优化档位并新增 **实验版超级性能（`Layers = 4`）**，默认开启 `NR_TCHAIN=1`，修复 `block62` / `block63` 注意力位置偏置导致的全屏噪点（RDNA4 / RX 9000 系保持原版逐字节不变）。
-- **RE 引擎 / REFramework 原生插件支持（RE9 实机验证）**：新增 `prebuilt/reframework/plugins/2radeonnr.dll`，统一剥离 `_storage_` 镜像路径、修复 `Worker::~Worker()` 退出崩溃，并新增 B 形态 64×64→目标分辨率 DComp 合成交换链绕过 OpenNR OptiScaler 包装及 SDR `R10G10B10A2_UNORM` `hdrMode=0` 修正。
-- **UI 打开期间自动直通 & 默认参数与快捷键同步**：
-  - 默认启用 UI Gate v4（`mode=2` · 无需额外配置）：游戏打开 UI/菜单期间（暂停调用超分或 B 端叠加层停滞 ≥750ms）自动卸载 DComp 覆盖层并切回原生直通，关闭 UI 且新帧恢复后自动重新挂载 NR 画面，修复如《Control》打开 UI 时叠加层冻结的问题；
-  - 安装器不再限定 2077 / 终末地 / RE9，支持导入与移除任意 `.exe`、手动选择游戏接口（DX12 / RE 引擎 / Vulkan）与代理 DLL，且所有选项与硬件检测门槛均已放开自由选择；
-  - 同步出厂 NR 默认参数（`RenoDX` 处理模式、`Preprocess` 默认关闭、`agx` 曲线）与 DX12/RE 引擎开关 NR 默认热键 **`End`**（独立菜单仍为 **`Del`**）。
-- **DX12 + OpenRR 路线稳定性修复（赛博朋克 2077 实机验证）**：256 MB 单一共享堆 `HeapPool` 解决 `CreateSharedHandle` 失败、`SafeGetWindowTextA` + `g_proxyInitializing` 修复菜单死锁、OpenRR `Present` 阶段调用 `AmdNrDrawMenuOnPresent` 绘制独立菜单、缺失 `c4/r28/queuehook` 自动默认启用 `C4-S3` / `r28=2` / `QUEUEHOOK`。
-- **全量更名 `2RadeonNR`**：二进制文件（`2radeonnr.asi`、`2radeonnr.dll`、`2radeonnr_vk.asi`、`2radeonnr_vulkan_worker.dll`、`dlssnr_core.dll`）、导出符号与配置全量完成迁移（旧版 FFX 独立代理已弃用）。
+  - 自动检测并清理旧版 `cogpu_*` 遗留，卸载时彻底移除游戏目录内由安装器写入的模型权重与缓存，同时保留安装器目录缓存。
+- **RDNA3（RX 7000 系）`20261204-ultra-new` 模型优化 & RE 引擎 / Vulkan 完善**：
+  - 解锁 RX 7000 系 Silver 与 Small 全套优化档位并新增 **实验版超级性能（`Layers = 4`）**，默认开启 `NR_TCHAIN=1`，修复 `block62` / `block63` 偏置噪点；
+  - 新增 `prebuilt/reframework/plugins/2radeonnr.dll` 支持 RE 引擎，内置 UI Gate v4 自动直通、`RenoDX` 默认处理与 `agx` 曲线同步。
 
 ---
 
@@ -33,8 +37,10 @@
 
 - **核心神经渲染运行时参考**：[**mochizuki0323 / DLSSNR-AMD**](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases)（MIT License）
   - 本项目副卡端神经网络推理核心基于 `mochizuki0323/DLSSNR-AMD` **0.1.0-hotfix**（提交 `c538883e79d0b13601f7ddd0d5e6e231bb619aa9`），通过 [`src/stage1_dlssnr_core/build_dlssnr_core_010.py`](src/stage1_dlssnr_core/build_dlssnr_core_010.py) 剥离单卡 Hook，生成专供跨卡调度的无头 `dlssnr_core.dll`。
-- **最初架构思路启发**：[**maohgad-web / Neural-coprocessor**](https://github.com/maohgad-web/Neural-coprocessor)（MIT License）
+- **最初架构思路启发**：[**maohgad-web / Neural-coprocessor**](https://github.com/maohgad-web/Neural-coprocessor)（MIT License；另社区分支如 [NO1950/Neural-coprocessor](https://github.com/NO1950/Neural-coprocessor)）
   - “渲染主卡负责常规光栅/超分、第二张 GPU 作为协处理器执行终端神经后处理与呈现”的双卡协作思想最初受其启发，并重构为面向 AMD 副卡、D3D12↔Vulkan 共享句柄零拷贝与 DComp 直出的原生实现。
+- **副卡后置 XeFG 帧生成核心参考**：[**FakeMichau / dlssg-to-xefg**](https://github.com/FakeMichau/dlssg-to-xefg)（GNU General Public License v3.0，完整许可见 [`Licenses/dlssg-to-xefg-GPL3-LICENSE.txt`](Licenses/dlssg-to-xefg-GPL3-LICENSE.txt)）
+  - 本项目 `src/xefg/` 移植自其 `XeFG` 底层直调、`WaveMatrix` AMD INT8 WMMA 加速、`NetworkPort` 光流与融合 U-Net 内核、`ShareFlows`、`HalfInputs` 与 GPU Timestamp 计时模块，运行时动态加载本地 `libxess_fg.dll`（不随仓分发专有运行库），并结合自研双线程 Ping-Pong 池与锁相步调器运行于 B 形态副卡管线。
 - **RedOtter（原 TheAutomatic）**：[**TheAutomatic / OpenRR-ASI**](https://github.com/TheAutomatic/OpenRR-ASI) · [**TheAutomatic / DLSSNR-AMD**](https://github.com/TheAutomatic/DLSSNR-AMD) · [**TheAutomatic / dlss-5-amd-project**](https://github.com/TheAutomatic/dlss-5-amd-project)（PolyForm Noncommercial 1.0.0；安装器集成 `OptiScaler 10.0.0-dev`、DX12 `openrr-amd`、Vulkan FFX 库与 `modeltools`）。
 - **OpenNR（RE 引擎包）与 REFramework**：[**zmodelerlover / OpenNR-Installer**](https://github.com/zmodelerlover/OpenNR-Installer) · [**MatheusFerreiraS / OpenNR-OptiScaler**](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler)（GPL-3.0）· [**OpenNeuralRendering / OpenRR**](https://github.com/OpenNeuralRendering/OpenRR)（MIT）· [**praydog / REFramework**](https://github.com/praydog/REFramework)（MIT）。
 
@@ -54,9 +60,12 @@
   - 支持 `CC_SILVER_AARDWOLD_OPTIMIZED`、`CC_SMALL_FP8_OPTIMIZED`、逐模型 `Layers` 优化档位、RDNA3 `实验版超级性能 (Layers = 4)`、`Style Grade` Acceleration、`Interleaved 预设 2 (低频稳定)`，以及 `Pre history / Post history / New noise every frame` 时域与引导控制。
 - **P1–P6 防闪烁与画质稳定核心**：
   - 修正 `DepthInverted` 标志位、`+Inf → 65504.0` 高亮保护、NGX MV/Depth 子矩形与独立 X/Y 轴缩放、250 ms 陈旧历史清零、动态分辨率防抖、10%–90% 截尾直方图自动曝光、3×3 细节时域稳定与 SDR/HDR 低阈值黑位恢复。
-- **全汉化可折叠独立菜单 & 安全交互**：
-  - DX12 / RE 引擎（默认 `Del`）与 Vulkan（默认 `End`）共用全中文可折叠独立面板；支持单键重绑热键并持久化至 `xess_proxy.saved.ini`；
-  - 默认启动关闭 NR（`xess_proxy.nrstart.txt = 0`），进游戏后按 `End`（DX12 / RE 引擎）/ `Page Down`（Vulkan）开启；
+- **副卡后置 XeFG 帧生成与高精度原帧锁帧 / 性能浮层**：
+  - B 形态支持在副卡 NR 完成后接续执行 **XeFG 2x–6x 多倍帧生成**（双线程解耦 Ping-Pong 输出池 + 锁相步调器 `PhaseClock` / `MomentDelayPacer` + 自适应防丢帧背压 `Auto backpressure`），支持 `WaveMatrix`（WMMA）、`NetworkPort` 与 `ShareFlows`；
+  - 内置 **Present 边界原帧锁帧器**（关闭 / 自动贴合副卡 / 手动固定 `20–120 FPS`）与 **角落帧率/延迟浮层 (HUD)**（DX12 / RE 引擎 / Vulkan 全端可用，展示原生帧率、NR+FG 帧率、`B+FG` 附加延迟与估算 `PCL`）。
+- **全汉化可折叠独立菜单 & 全端统一热键**：
+  - DX12 / RE 引擎 / Vulkan 共用全中文可折叠独立面板与统一热键：**`Del` 独立面板 / `End` 开关 NR / `Home` 一键开关 XeFG / `Page Up` 浮层开关 / `Page Down` 浮层精简详细**；全部热键支持单键重绑并持久化至 `xess_proxy.saved.ini`；
+  - 默认启动关闭 NR（`xess_proxy.nrstart.txt = 0`）与关闭 XeFG（`1x`），进游戏后按 `End` 开启 NR、按 `Home` 开启 XeFG；
   - 关闭菜单时自动恢复游戏原有 `ClipCursor` 鼠标窗口锁定框（兼容 Unity 单点锁框）。
 
 ---
@@ -148,10 +157,17 @@
 |---|---|---|---|
 | **通用** | `Insert` | OptiScaler 菜单 | 切换超分后端与查看基础信息 |
 | **通用** | `Ctrl + F11` | 循环切换 NR 模型 | 在 `dlssnr-amd.ini` `[Network] Hotkey` 可改 |
-| **DX12 / RE 引擎** | `Del` | 2RadeonNR 独立菜单 | 调节模型 / 处理方式 / 强度 / 多遍叠层 / HDR / 预处理（可单键改绑） |
-| **DX12 / RE 引擎** | `End` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
-| **Vulkan** | `End` | 2RadeonNR 独立菜单 | 同上（可单键改绑） |
-| **Vulkan** | `Page Down` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
+| **DX12 / RE 引擎 / Vulkan** | `Del` | 2RadeonNR 独立菜单 | 调节模型 / 处理方式 / 强度 / XeFG / HDR / 快捷键（可单键改绑） |
+| **DX12 / RE 引擎 / Vulkan** | `End` | 开启 / 关闭 NR | 启动默认关闭，进游戏后手动开启（可单键改绑） |
+| **DX12 / RE 引擎 / Vulkan** | `Home` | 开启 / 关闭 XeFG 帧生成 | 默认关闭，在 `1x` 与上次倍率（默认 `2x`）间一键切换（可单键改绑） |
+| **DX12 / RE 引擎 / Vulkan** | `Page Up` | 角落帧率与延迟浮层 | 开启 / 关闭左上角性能浮层（可单键改绑） |
+| **DX12 / RE 引擎 / Vulkan** | `Page Down` | 浮层精简 / 详细模式 | 切换角落浮层信息量（可单键改绑） |
+
+> **⚠️ 调优提示：XeFG 补帧倍率与原帧锁帧设置需要玩家自行调试**
+> - **XeFG 补帧倍率（`2x–6x`，默认关闭 `1x`）**：倍率和副卡 NR + 补帧算力、分辨率密切相关。若倍帧过高导致副卡 GPU 占用打满，可能出现掉实帧或步调抖动，建议开启角落浮层（`Page Up`）边观察真实输入帧率与 `B+FG` 延迟边按实际余量选择 `2x / 3x / 4x` 等档位。
+> - **原帧锁帧（`关闭 / 自动贴合副卡 / 手动固定 20–120 FPS`，默认关闭）**：当主卡原生帧率高于副卡 NR + XeFG 的稳定吞吐上限时，建议尝试 **「自动贴合副卡」** 或 **「手动固定」** 到副卡可稳定承接的基准帧率，以获得均匀平滑的输出节拍。
+> - **防冲突要求**：使用 `2RadeonNR` 内置原帧锁帧时，**请勿同时开启 OptiScaler、RTSS、显卡驱动或游戏内置锁帧（多处锁帧叠加会导致节拍抖动或帧率对半跌落，请保持二选一）**。
+> - 以上快捷键与 XeFG / 锁帧设置均在 `Del` 独立面板中调整，点击 **「保存设置 (saved.ini)」** 即可持久化写入 `xess_proxy.saved.ini`（另可使用 `Home` 在 `1x` 与上次使用过的开启倍率间快速切换）。
 
 ---
 
@@ -179,11 +195,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `1,263,616` | `A36C1732B8C6F29530F41EDCC7075DDB0E39E7369F3BC65C1970639DB0F14AA2` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `1,263,616` | `A36C1732B8C6F29530F41EDCC7075DDB0E39E7369F3BC65C1970639DB0F14AA2` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `5,628,928` | `D419C79B9A44D298DC02AEB00521499387FCDF9BF8E8CA8918E394AA2D99FC98` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `5,628,928` | `D419C79B9A44D298DC02AEB00521499387FCDF9BF8E8CA8918E394AA2D99FC98` |
 | `prebuilt/dlssnr_core.dll` | `6,514,582` | `46D8DCA6A667725FBA5E7F1E7A426944FEE645E84C51DFAE497DDDB1847088B8` |
-| `prebuilt/vulkan/2radeonnr_vk.asi` | `281,600` | `AB5E7282C91992DAC852DD78D1267E2181A03BCD258B8F559453836921690F30` |
-| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `1,188,864` | `783DD4210246E845AD69D010B9BA3D11CF0D1B4D045FFD17047F72AD73B58F0E` |
+| `prebuilt/vulkan/2radeonnr_vk.asi` | `282,624` | `01E728CD8E389389CE4405E23B9D329FC60FCFA53336288483E2E8CF8DD19870` |
+| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `5,554,688` | `A6610F82C4626AF1826F69997889E3EF7F965C20B8607E2E27059E3417A111F1` |
 
 ---
 
@@ -191,4 +207,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 - 本仓库原创源码、适配层与配置默认采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 发布：**允许个人学习、研究、修改与非商业使用；禁止任何形式的商业倒卖、付费整合包或收费代装。**
 - **上游双向协作特别授权**：为便于技术交流与上游回馈，作者 `kagennotsuki` 在 [`LICENSE`](LICENSE) 中明确向 **[mochizuki0323 / DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)** 与 **[TheAutomatic / dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-project)** 的维护者与官方仓库额外授予 **MIT License** 权限，可直接复用、适配或向上游合入本仓库中的原创代码与补丁。
-- 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`）及外部运行依赖（`OptiScaler`、`RedOtter / OpenRR-ASI`、`OpenNR`、`REFramework`、`DLSSNR-AMD`、`Neural-coprocessor`）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`、`dlssg-to-xefg` GPL-3.0 移植模块）及外部运行依赖（`OptiScaler`、`RedOtter / OpenRR-ASI`、`OpenNR`、`REFramework`、`DLSSNR-AMD`、`Neural-coprocessor`）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

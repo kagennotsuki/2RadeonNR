@@ -59,6 +59,7 @@ namespace RadeonInstaller
             "组件来源、作者与仓库：\r\n" +
             "• 2RadeonNR 与本安装器：kagennotsuki（https://github.com/kagennotsuki/2RadeonNR · PolyForm Noncommercial 1.0.0）\r\n" +
             "• 跨卡 NR 核心上游：mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix（https://gitlab.com/mochizuki0323/DLSSNR-AMD）\r\n" +
+            "• XeFG 帧生成参考与加速核心：FakeMichau / dlssg-to-xefg（https://github.com/FakeMichau/dlssg-to-xefg · GPL-3.0）\r\n" +
             "• 普通 DX12（OptiScaler + OpenRR）与权重转换工具：RedOtter（原 TheAutomatic，https://github.com/TheAutomatic/dlss-5-amd-project）\r\n" +
             "• RE 引擎（OptiScaler 0.7.1-opennr + OpenRR 0.1.8）：OpenNR（zmodelerlover / MatheusFerreiraS）\r\n" +
             "• REFramework：praydog ｜ 目录区分与许可见包内 来源目录说明.md 与 Licenses\\"

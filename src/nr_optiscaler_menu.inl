@@ -130,6 +130,9 @@ static void DrawTwoRadeonNrHotkeyMenu(const OptiPluginApi* api) {
     const HotkeySlot slots[] = {
         {0, "独立菜单快捷键", "hk_menu", &g_hotkeys.menuVk, TwoRadeonNrDefaultMenuHotkey(kMenuIsVulkan)},
         {1, "开关 NR 快捷键", "hk_nr", &g_hotkeys.nrVk, TwoRadeonNrDefaultNrHotkey(kMenuIsVulkan)},
+        {4, "开关 XeFG 快捷键", "hk_xefg", &g_hotkeys.xefgVk, TwoRadeonNrDefaultXefgHotkey(kMenuIsVulkan)},
+        {2, "角落浮层开关", "hk_hud", &g_hotkeys.hudVk, TwoRadeonNrDefaultHudHotkey(kMenuIsVulkan)},
+        {3, "浮层精简/详细", "hk_hud_detail", &g_hotkeys.hudDetailVk, TwoRadeonNrDefaultHudDetailHotkey(kMenuIsVulkan)},
     };
     if (g_hotkeys.capturingSlot >= 0) {
         int vk = 0;
@@ -172,9 +175,17 @@ static void DrawTwoRadeonNrHotkeyMenu(const OptiPluginApi* api) {
         }
     }
 
-    const int menuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
-    const int nrVk = g_hotkeys.nrVk.load(std::memory_order_relaxed);
-    const bool dup = (menuVk > 0 && menuVk == nrVk);
+    bool dup = false;
+    for (size_t i = 0; i < std::size(slots) && !dup; ++i) {
+        const int a = slots[i].target->load(std::memory_order_relaxed);
+        if (a <= 0) continue;
+        for (size_t j = i + 1; j < std::size(slots); ++j) {
+            if (slots[j].target->load(std::memory_order_relaxed) == a) {
+                dup = true;
+                break;
+            }
+        }
+    }
     if (dup && api->TextColored) {
         api->TextColored(1.0f, 0.8f, 0.25f, 1.0f, "提示：检测到两个快捷键绑定了同一按键，可能同时触发。");
     }
@@ -201,8 +212,9 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         if (statusText && statusText[0] && api->Text) api->Text(statusText);
         if (api->TextDisabled) {
             const std::string hkSummary = "当前快捷键：" +
+                TwoRadeonNrKeyName(g_hotkeys.menuVk.load(std::memory_order_relaxed)) + " 独立面板，" +
                 TwoRadeonNrKeyName(g_hotkeys.nrVk.load(std::memory_order_relaxed)) + " 开关 NR，" +
-                TwoRadeonNrKeyName(g_hotkeys.menuVk.load(std::memory_order_relaxed)) + " 开关独立面板";
+                TwoRadeonNrKeyName(g_hotkeys.xefgVk.load(std::memory_order_relaxed)) + " 开关 XeFG";
             api->TextDisabled(hkSummary.c_str());
         }
 
@@ -409,6 +421,172 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
                 api->TextDisabled("实时状态: 等待下帧 NR 推理");
             }
         }
+    }
+
+    if (BeginMenuSection(api, "XeFG 帧生成（副卡后置多倍 · dlssg-to-xefg 核心）", true)) {
+        Timing::TabDrawn();
+        const char* xefgItems[] = {
+            "关闭 (1x 原生直出)",
+            "2x (1 帧插帧)",
+            "3x (2 帧插帧)",
+            "4x (3 帧插帧)",
+            "5x (4 帧插帧)",
+            "6x (5 帧插帧)"
+        };
+        const int curMult = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
+        int32_t sel = (curMult >= 2 && curMult <= 6) ? (curMult - 1) : 0;
+        if (api->Combo && api->Combo("补帧倍率", &sel, xefgItems, 6, nullptr)) {
+            const int newMult = (sel >= 1 && sel <= 5) ? (sel + 1) : 0;
+            if (newMult >= 2) g_xefgLastMult.store(newMult, std::memory_order_relaxed);
+            g_xefgMult.store(newMult, std::memory_order_relaxed);
+            Log("菜单(XeFG): 切换倍率 %dx", newMult >= 2 ? newMult : 1);
+        }
+        tip("在副卡 NR 合成与上采样完成后由 libxess_fg.dll 生成中间帧；默认关闭。可用快捷键在 1x 与上次倍率（默认 2x）间一键切换；scRGB FP16 将自动退回 1x 直出。");
+
+        if (api->TextDisabled) {
+            char xefgBuf[256];
+            BformXeFgStatusText(xefgBuf, sizeof(xefgBuf));
+            api->TextDisabled(xefgBuf);
+        }
+
+        const char* qtItems[] = {
+            "0 低延迟 (中位数目标 · 最低输入延迟)",
+            "1 默认均衡 (窗口峰值+0.5ms · 推荐防微卡)",
+            "2 极致顺滑 (窗口峰值+半步长 · 最稳间隔)"
+        };
+        int32_t qt = std::clamp(g_xefgQueueTarget.load(std::memory_order_relaxed), 0, 2);
+        if (api->Combo && api->Combo("步调队列目标 (Queue target)", &qt, qtItems, 3, nullptr)) {
+            g_xefgQueueTarget.store(qt, std::memory_order_relaxed);
+            Log("菜单(XeFG): QueueTarget -> %d", qt);
+        }
+        tip("控制统一呈交延迟余量：0 追求最低跟手延迟；1 消除 99% 微卡顿（推荐）；2 再加半步长余量追求极致匀速。");
+
+        bool evenPace = g_xefgEvenPacing.load(std::memory_order_relaxed);
+        if (api->Checkbox && api->Checkbox("均匀节拍锁相 (Even pacing)", &evenPace)) {
+            g_xefgEvenPacing.store(evenPace, std::memory_order_relaxed);
+            Log("菜单(XeFG): EvenPacing -> %d", (int)evenPace);
+        }
+        tip("开启后对原始帧到达时间做锁相滤波，容忍单帧 ±1 帧抖动而不弯曲画面播放速度（默认开启）。");
+
+        static const char* kFpsCapLabels[] = {
+            "关闭 (Off)",
+            "自动贴合副卡 (Auto)",
+            "手动固定 (Manual)"
+        };
+        int32_t capMode = std::clamp(g_xefgFpsCapMode.load(std::memory_order_relaxed), 0, 2);
+        if (api->Combo && api->Combo("原帧锁帧 (XeFG FPS cap)", &capMode, kFpsCapLabels, 3, nullptr)) {
+            g_xefgFpsCapMode.store(capMode, std::memory_order_relaxed);
+            g_gameFpsLimiter.Reset();
+            Log("菜单(XeFG): FpsCapMode -> %d", capMode);
+        }
+        if (capMode == 1 && api->Text) {
+            const double autoFps = g_gameFpsLimiter.AutoTargetFps();
+            const double autoMs  = g_gameFpsLimiter.AutoTargetMs();
+            if (autoFps > 1.0) {
+                char autoBuf[128];
+                snprintf(autoBuf, sizeof(autoBuf), "  自动锁帧当前目标: %.1f FPS (%.1f ms)", autoFps, autoMs);
+                api->Text(autoBuf);
+            } else {
+                api->Text("  自动锁帧当前目标: 等待副卡采样...");
+            }
+        } else if (capMode == 2 && api->SliderInt) {
+            int32_t capFps = std::clamp(g_xefgFpsCapManual.load(std::memory_order_relaxed), 20, 120);
+            if (api->SliderInt("手动锁帧上限 (FPS)", &capFps, 20, 120, "%d FPS")) {
+                g_xefgFpsCapManual.store(capFps, std::memory_order_relaxed);
+                Log("菜单(XeFG): FpsCapManual -> %d FPS", capFps);
+            }
+        }
+        if (api->Text) {
+            api->Text("注意: 请勿同时开启本锁帧与 OptiScaler/游戏内锁帧（二选一，避免互相干扰）");
+        }
+
+        // Upstream FakeMichau/dlssg-to-xefg settings
+        const bool noAmd = (Plugin::amdIntrinsics == Plugin::Xmx::Unsupported);
+        const bool noLinAlg = (Plugin::linAlg == Plugin::Xmx::Unsupported);
+        const bool noWm = noAmd && noLinAlg;
+
+        const char* wmItems[] = {
+            "关闭 (XeFG 原版着色器)",
+            "自动 (优先 AMD 扩展 / LinAlg)",
+            "AMD 驱动扩展 (RDNA4/3 int8 WMMA)",
+            "LinAlg (SM 6.10 矩阵)"
+        };
+        const bool wmDisabled[] = { false, noWm, noAmd, noLinAlg };
+        const auto curWm = Plugin::ForApi(Plugin::options.waveMatrices.load(std::memory_order_relaxed), false);
+        int32_t wmIdx = std::clamp((int32_t)curWm, 0, 3);
+        if (api->Combo && api->Combo("波矩阵加速 (Wave matrices)", &wmIdx, wmItems, 4, wmDisabled)) {
+            Plugin::options.waveMatrices.store((Plugin::WaveMatrices)wmIdx, std::memory_order_relaxed);
+            Log("菜单(XeFG): WaveMatrices -> %d", wmIdx);
+        }
+        tip("使用 int8 波矩阵运行默认网络最重卷积层（等价输出，大幅降耗时）；切换后会安全重建 XeFG 上下文。");
+
+        bool netPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
+        if (api->Disabled) api->Disabled(noWm);
+        if (api->Checkbox && api->Checkbox("网络核心移植 (Network port)", &netPort)) {
+            Plugin::options.networkPort.store(netPort, std::memory_order_relaxed);
+            Log("菜单(XeFG): NetworkPort -> %d", (int)netPort);
+        }
+        if (api->Disabled) api->Disabled(false);
+        tip("用自研 WMMA 核替换整段光流网与融合 U-Net（与原版等价输出，显著降低 4K 4x/6x 副卡耗时）。");
+
+        bool shareFlows = Plugin::options.shareFlows.load(std::memory_order_relaxed);
+        if (api->Checkbox && api->Checkbox("多倍帧共享光流 (Share flow nets)", &shareFlows)) {
+            Plugin::options.shareFlows.store(shareFlows, std::memory_order_relaxed);
+            Log("菜单(XeFG): ShareFlows -> %d", (int)shareFlows);
+        }
+        tip("3x/4x 时多张插帧共享同一套光流推理以大幅提速（5x/6x 始终启用）。");
+
+        const bool halfUsable = Plugin::halfInputsUsable.load(std::memory_order_relaxed);
+        bool halfIn = halfUsable && Plugin::options.halfInputs.load(std::memory_order_relaxed);
+        if (api->Disabled) api->Disabled(!halfUsable);
+        if (api->Checkbox && api->Checkbox("半分辨率 MV 与深度 (Half-res inputs)", &halfIn)) {
+            Plugin::options.halfInputs.store(halfIn, std::memory_order_relaxed);
+            Log("菜单(XeFG): HalfInputs -> %d", (int)halfIn);
+        }
+        if (api->Disabled) api->Disabled(false);
+        tip("仅在未开启超分或 Native AA（MV/深度与输出同尺寸）时生效，可进一步降低副卡耗时。");
+
+        const bool noXmx = (Plugin::xmx == Plugin::Xmx::Unsupported);
+        bool xmxOn = !noXmx && Plugin::options.xmxNetwork.load(std::memory_order_relaxed);
+        if (api->Disabled) api->Disabled(noXmx);
+        if (api->Checkbox && api->Checkbox("XMX 网络 (仅 Intel GPU)", &xmxOn)) {
+            Plugin::options.xmxNetwork.store(xmxOn, std::memory_order_relaxed);
+        }
+        if (api->Disabled) api->Disabled(false);
+
+        bool uiInterp = true;
+        if (api->Disabled) api->Disabled(true);
+        if (api->Checkbox) api->Checkbox("UI 插帧 (B 形态无独立 HUDless)", &uiInterp);
+        if (api->Disabled) api->Disabled(false);
+        tip("B 形态在 NR 合成后取色，无游戏独立 HUDless 纹理，因此 UI 与画面一同插帧。");
+
+        bool dbgLines = Plugin::options.debugLines.load(std::memory_order_relaxed);
+        if (api->Checkbox && api->Checkbox("调试线 (Debug lines · 不保存)", &dbgLines)) {
+            Plugin::options.debugLines.store(dbgLines, std::memory_order_relaxed);
+        }
+        tip("在 XeFG 生成的中间帧上绘制调试线，便于肉眼确认插帧已正常显示（不写入存档）。");
+    }
+
+    if (BeginMenuSection(api, "角落帧率与延迟浮层 (HUD)", true)) {
+        bool hudOn = g_hudOn.load(std::memory_order_relaxed);
+        if (api->Checkbox && api->Checkbox("显示角落浮层 (PgUp 开关)", &hudOn)) {
+            g_hudOn.store(hudOn, std::memory_order_relaxed);
+        }
+        const char* hudModeItems[] = { "精简模式 (FPS + NR/XeFG)", "详细模式 (含估算 PC 延迟 / 副卡耗时 / 格式)" };
+        int32_t hudDet = g_hudDetail.load(std::memory_order_relaxed) ? 1 : 0;
+        if (api->Combo && api->Combo("浮层信息量 (PgDn 切换)", &hudDet, hudModeItems, 2, nullptr)) {
+            g_hudDetail.store(hudDet != 0, std::memory_order_relaxed);
+        }
+        const char* cornerItems[] = { "左上角 (默认)", "右上角", "左下角", "右下角" };
+        int32_t hc = std::clamp(g_hudCorner.load(std::memory_order_relaxed), 0, 3);
+        if (api->Combo && api->Combo("显示角落位置", &hc, cornerItems, 4, nullptr)) {
+            g_hudCorner.store(hc, std::memory_order_relaxed);
+        }
+        float hsc = g_hudScale.load(std::memory_order_relaxed);
+        if (api->SliderFloat && api->SliderFloat("浮层缩放", &hsc, 0.6f, 2.0f, "%.2f")) {
+            g_hudScale.store(std::clamp(hsc, 0.6f, 2.0f), std::memory_order_relaxed);
+        }
+        tip("直接叠加在副卡 B 形态输出与主卡直通画面上，可同时观测原生帧率、XeFG 补帧输出帧率与估算 PC 延迟；无鼠标拦截、不触发退 NR。");
     }
 
     if (BeginMenuSection(api, "HDR 适配与曝光归一化", false)) {

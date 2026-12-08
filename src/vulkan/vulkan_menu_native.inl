@@ -407,11 +407,15 @@ struct VkNativeMenu {
         const VkResult status = vk.vkGetFenceStatus(device, submission.fence);
         if (status == VK_NOT_READY) return VK_NULL_HANDLE;
         vk_check(status, "menu fence status");
+        const bool wantMenu = g_menuOpen.load(std::memory_order_acquire);
+        const bool wantHud = g_hudOn.load(std::memory_order_acquire);
+        if (!wantMenu && !wantHud) return VK_NULL_HANDLE;
         ImGui::SetCurrentContext(context);
         ImGui_ImplVulkan_NewFrame();
-        bool open = true;
-        VkBuildMenuFrame(window, extent.width, extent.height, open);
-        if (!open) return VK_NULL_HANDLE;
+        bool open = wantMenu;
+        const int hdrMode = (encoding.mode == 2) ? 1 : (encoding.mode == 3 ? 2 : 0);
+        VkBuildMenuFrame(window, extent.width, extent.height, open, wantHud, hdrMode);
+        if (!open && !wantHud) return VK_NULL_HANDLE;
 
         vk_check(vk.vkResetCommandBuffer(submission.cmd, 0), "menu reset command buffer");
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -440,7 +444,7 @@ VkNativeMenu* g_vkNativeMenu = nullptr;
 } // namespace
 
 extern "C" void* TwoRadeonNrVulkanMenuPresent(const void* presentInfo, void* priorWait) {
-    if (!g_menuOpen.load(std::memory_order_acquire)) return nullptr;
+    if (!g_menuOpen.load(std::memory_order_acquire) && !g_hudOn.load(std::memory_order_acquire)) return nullptr;
     const auto& frame = *static_cast<const TwoRadeonNrVkPresentInfo*>(presentInfo);
     if (!frame.device || !frame.instance || !frame.physical || !frame.deviceProc || !frame.queue ||
         !frame.present || frame.present->swapchainCount != 1 || !frame.present->pImageIndices ||
@@ -453,7 +457,10 @@ extern "C" void* TwoRadeonNrVulkanMenuPresent(const void* presentInfo, void* pri
     if (hasBOutput()) return nullptr;
 
     std::unique_lock lock(g_vkMenuRenderMutex, std::try_to_lock);
-    if (!lock || !g_menuOpen.load(std::memory_order_acquire) || hasBOutput()) return nullptr;
+    if (!lock || (!g_menuOpen.load(std::memory_order_acquire) && !g_hudOn.load(std::memory_order_acquire)) ||
+        hasBOutput()) {
+        return nullptr;
+    }
     VkMenuContextScope scope;
     try {
         if (!g_vkNativeMenu) {
@@ -470,9 +477,13 @@ extern "C" void* TwoRadeonNrVulkanMenuPresent(const void* presentInfo, void* pri
     } catch (const std::exception& error) {
         if (g_vkNativeMenu) g_vkNativeMenu->failed = true;
         LogError("VK menu: %s", error.what());
+        g_vkMenuWanted.store(false, std::memory_order_release);
+        g_menuOpen.store(false, std::memory_order_release);
     }
-    g_vkMenuWanted.store(false, std::memory_order_release);
-    g_menuOpen.store(false, std::memory_order_release);
+    if (g_vkNativeMenu && g_vkNativeMenu->failed) {
+        g_vkMenuWanted.store(false, std::memory_order_release);
+        g_menuOpen.store(false, std::memory_order_release);
+    }
     return nullptr;
 }
 

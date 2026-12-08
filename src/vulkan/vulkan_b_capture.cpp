@@ -56,6 +56,9 @@ struct WorkerApi {
     decltype(&TwoRadeonNrVulkanDrawPluginTab) drawPluginTab{};
     decltype(&TwoRadeonNrVulkanMenuInput) menuInput{};
     decltype(&TwoRadeonNrVulkanGetHotkeys) getHotkeys{};
+    decltype(&TwoRadeonNrVulkanGetHudHotkeys) getHudHotkeys{};
+    decltype(&TwoRadeonNrVulkanGetXefgHotkey) getXefgHotkey{};
+    decltype(&TwoRadeonNrVulkanOnPostPresent) onPostPresent{};
     decltype(&TwoRadeonNrVulkanMenuPresent) menuPresent{};
     decltype(&TwoRadeonNrVulkanMenuRelease) menuRelease{};
 
@@ -85,6 +88,9 @@ struct WorkerApi {
         drawPluginTab = reinterpret_cast<decltype(drawPluginTab)>(GetProcAddress(library, "TwoRadeonNrVulkanDrawPluginTab"));
         menuInput = reinterpret_cast<decltype(menuInput)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuInput"));
         getHotkeys = reinterpret_cast<decltype(getHotkeys)>(GetProcAddress(library, "TwoRadeonNrVulkanGetHotkeys"));
+        getHudHotkeys = reinterpret_cast<decltype(getHudHotkeys)>(GetProcAddress(library, "TwoRadeonNrVulkanGetHudHotkeys"));
+        getXefgHotkey = reinterpret_cast<decltype(getXefgHotkey)>(GetProcAddress(library, "TwoRadeonNrVulkanGetXefgHotkey"));
+        onPostPresent = reinterpret_cast<decltype(onPostPresent)>(GetProcAddress(library, "TwoRadeonNrVulkanOnPostPresent"));
         menuPresent = reinterpret_cast<decltype(menuPresent)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuPresent"));
         menuRelease = reinterpret_cast<decltype(menuRelease)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuRelease"));
         if (bStart && bSubmit && bPoll && bVisible && bStop &&
@@ -176,7 +182,12 @@ struct CaptureState {
     bool pageDownPressed{};
     int hotkeyMenu{TwoRadeonNrDefaultMenuHotkey(true)};
     int hotkeyNr{TwoRadeonNrDefaultNrHotkey(true)};
+    int hotkeyHud{TwoRadeonNrDefaultHudHotkey(true)};
+    int hotkeyHudDetail{TwoRadeonNrDefaultHudDetailHotkey(true)};
+    int hotkeyXefg{TwoRadeonNrDefaultXefgHotkey(true)};
     int prevNrVk{TwoRadeonNrDefaultNrHotkey(true)};
+    bool startupWantsWorker{false};
+    VkSwapchainKHR lastPresentSwapchain{VK_NULL_HANDLE};
     bool setupError{};
     ULONGLONG nextCommitSample{};
     bool commitPressure{};
@@ -188,8 +199,25 @@ struct CaptureState {
         if (len > 0 && len < MAX_PATH) {
             const auto gameDir = std::filesystem::path(exe).parent_path();
             const auto ini = (gameDir / L"xess_proxy.saved.ini").string();
-            TwoRadeonNrLoadHotkeysFromIni(ini, hotkeyMenu, hotkeyNr);
+            TwoRadeonNrLoadHotkeysFromIni(ini, hotkeyMenu, hotkeyNr, &hotkeyHud, &hotkeyHudDetail, &hotkeyXefg);
             prevNrVk = hotkeyNr;
+
+            FILE* iniFile = nullptr;
+            if (fopen_s(&iniFile, ini.c_str(), "r") == 0 && iniFile) {
+                char line[256]{};
+                while (fgets(line, sizeof(line), iniFile)) {
+                    char* eq = std::strchr(line, '=');
+                    if (!eq) continue;
+                    *eq = '\0';
+                    char* k = line;
+                    while (*k == ' ' || *k == '\t') ++k;
+                    const int iv = std::atoi(eq + 1);
+                    if ((!std::strcmp(k, "hud_on") || !std::strcmp(k, "xefg_fps_cap_mode")) && iv != 0) {
+                        startupWantsWorker = true;
+                    }
+                }
+                std::fclose(iniFile);
+            }
 
             const auto startPath = gameDir / L"xess_proxy.nrstart.txt";
             FILE* startFile = nullptr;
@@ -800,16 +828,32 @@ VkSemaphore Capture(const TwoRadeonNrVkPresentInfo* info) {
     if (frame.physical) state.physical = frame.physical;
     if (frame.device) state.vkDevice = frame.device;
     if (frame.deviceProc) state.deviceProc = frame.deviceProc;
+    if (frame.swapchain && frame.present && frame.present->swapchainCount == 1 &&
+        frame.extent.width >= 64 && frame.extent.height >= 64) {
+        state.lastPresentSwapchain = frame.swapchain;
+    }
 
     const auto window = static_cast<HWND>(frame.window);
     const HWND top = window ? GetAncestor(window, GA_ROOT) : nullptr;
     const bool focused = top && GetForegroundWindow() == top && !IsIconic(top);
+    if (!state.setupError && state.startupWantsWorker && !state.worker.bStart) {
+        EnsureWorkerDllLoaded(state);
+    }
     BOOL captureBusy = FALSE;
     if (state.worker.getHotkeys) {
         state.worker.getHotkeys(&state.hotkeyMenu, &state.hotkeyNr, &captureBusy);
     }
+    if (state.worker.getHudHotkeys) {
+        state.worker.getHudHotkeys(&state.hotkeyHud, &state.hotkeyHudDetail);
+    }
+    if (state.worker.getXefgHotkey) {
+        state.worker.getXefgHotkey(&state.hotkeyXefg);
+    }
     const int nrVk = state.hotkeyNr;
     const int menuVk = state.hotkeyMenu;
+    const int hudVk = state.hotkeyHud;
+    const int hudDetVk = state.hotkeyHudDetail;
+    const int xefgVk = state.hotkeyXefg;
     const bool nrDown = (nrVk > 0) && ((GetAsyncKeyState(nrVk) & 0x8000) != 0);
     if (captureBusy || nrVk != state.prevNrVk) {
         state.pageDownPressed = nrDown;
@@ -827,8 +871,13 @@ VkSemaphore Capture(const TwoRadeonNrVkPresentInfo* info) {
 
     const bool menuAllowed = frame.size >= offsetof(TwoRadeonNrVkPresentInfo, menuAllowed) + sizeof(frame.menuAllowed) &&
                              frame.menuAllowed && focused;
-    if (menuAllowed && !state.worker.menuInput && menuVk > 0 && (GetAsyncKeyState(menuVk) & 0x8000))
+    if (menuAllowed && !state.setupError && !state.worker.menuInput &&
+        ((menuVk > 0 && (GetAsyncKeyState(menuVk) & 0x8000) != 0) ||
+         (hudVk > 0 && (GetAsyncKeyState(hudVk) & 0x8000) != 0) ||
+         (hudDetVk > 0 && (GetAsyncKeyState(hudDetVk) & 0x8000) != 0) ||
+         (xefgVk > 0 && (GetAsyncKeyState(xefgVk) & 0x8000) != 0))) {
         EnsureWorkerDllLoaded(state);
+    }
     if (state.worker.menuInput && state.worker.menuPresent && state.worker.menuRelease) {
         int nrOn = state.nrEnabled;
         state.worker.menuInput(top, menuAllowed, &nrOn);
@@ -850,7 +899,18 @@ void ReleaseMenu(VkDevice device, VkSwapchainKHR swapchain) {
 }
 
 void OnPresentResult(VkSwapchainKHR swapchain, VkResult result) {
-    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) return;
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+        decltype(&TwoRadeonNrVulkanOnPostPresent) onPostPresent = nullptr;
+        {
+            auto& state = State();
+            std::lock_guard lock(state.mutex);
+            if (!state.lastPresentSwapchain || swapchain == state.lastPresentSwapchain) {
+                onPostPresent = state.worker.onPostPresent;
+            }
+        }
+        if (onPostPresent) onPostPresent();
+        return;
+    }
     TraceVulkanFault(VulkanFaultEvent::PresentError,
                      {TraceId(swapchain), static_cast<uint64_t>(static_cast<int64_t>(result))});
     auto& state = State();
@@ -891,6 +951,9 @@ void Release(VkDevice device, VkSwapchainKHR swapchain) {
         state.bStarted = false;
         state.boundBSwapchain = VK_NULL_HANDLE;
         state.activeModeValid = false;
+    }
+    if (!swapchain || swapchain == state.lastPresentSwapchain) {
+        state.lastPresentSwapchain = VK_NULL_HANDLE;
     }
     const auto leaseOnDevice = [&](const SwapchainCapture& entry) {
         return entry.device == device && (!swapchain || entry.swapchain == swapchain);

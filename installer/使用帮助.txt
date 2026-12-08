@@ -1,6 +1,6 @@
 2RadeonNR 安装器（完全免费，如付费购买请立即退款！）
 作者：kagennotsuki · 仓库：https://github.com/kagennotsuki/2RadeonNR
-Windows x64 · 2026-12-07
+Windows x64 · 2026-12-08
 
 安装与组件自由组合
 1. 把下载的压缩包（共三块，按需解压合并到同一个普通文件夹：Part 1 跨卡 NR 与安装器、Part 2 DX12/Vulkan RedOtter、Part 3 RE 引擎 OpenNR）解压后双击 2RadeonNR-Installer.exe。
@@ -35,12 +35,20 @@ Windows x64 · 2026-12-07
 离线包内 payload\ 与 Licenses\ 已按来源清晰隔离，详见根目录 来源目录说明.md：
 - payload\redotter\：RedOtter（原 TheAutomatic，2.3.0-alpha1）提供的主线 OptiScaler 10.0.0-dev、DX12 内置 OpenRR（openrr-amd）、Vulkan FFX/XeSS 依赖库及 modeltools\ 权重转换工具。
 - payload\opennr\：OpenNR（zmodelerlover/OpenNR-Installer 1.0.1 与 MatheusFerreiraS/OpenNR-OptiScaler 0.7.1-opennr）提供的 RE 引擎版 OptiScaler、OpenRR 0.1.8 运行时与 praydog REFramework（dinput8.dll）。
-- payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix）的跨卡 NR 插件、Vulkan Host/Worker 与共享核心 dlssnr_core.dll。
+- payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix，https://gitlab.com/mochizuki0323/DLSSNR-AMD）的跨卡 NR 插件、Vulkan Host/Worker 与共享核心 dlssnr_core.dll；B 形态副卡后置 XeFG 多倍帧生成与 WMMA/NetworkPort 加速核心参考来自 FakeMichau / dlssg-to-xefg（https://github.com/FakeMichau/dlssg-to-xefg · GPL-3.0，详见 Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt）。
 
-快捷键说明（进游戏后）
+快捷键与 XeFG / 锁帧调试说明（进游戏后）
 - 通用：Insert 打开 OptiScaler 菜单；Ctrl + F11 循环切换 NR 模型。
-- DX12 / RE 引擎：Del 打开 2RadeonNR 独立参数面板；End 开启 / 关闭 NR（面板内均可单键重绑，随「保存设置」写入 xess_proxy.saved.ini）。
-- Vulkan：End 打开 2RadeonNR 独立参数面板；Page Down 开启 / 关闭 NR（面板内均可单键重绑）。
+- DX12 / RE 引擎 / Vulkan 统一热键：
+  · Del：打开 2RadeonNR 独立参数面板
+  · End：开启 / 关闭 NR
+  · Home：一键开启 / 关闭 XeFG 帧生成（在 1x 关闭与上次选过的倍率/默认 2x 间切换）
+  · Page Up：开启 / 关闭角落性能与延迟浮层
+  · Page Down：切换角落浮层精简 / 详细模式
+  （以上热键均可在面板「快捷键设置」中单键重绑，随「保存设置」写入 xess_proxy.saved.ini。）
+- 【重要】XeFG 补帧倍率（2x–6x）与原帧锁帧需要玩家自行调试：
+  · 不同游戏分辨率、主副卡负载与显示器刷新率差异较大，请结合角落浮层（Page Up）实测自行调整 XeFG 倍率（2x–6x）以及「原帧锁帧」（关闭 / 自动贴合副卡 / 手动固定 20–120 FPS）。
+  · 开启 2RadeonNR 内置原帧锁帧时，请勿同时开启 OptiScaler、RTSS、驱动或游戏内置锁帧（多处锁帧叠加会导致节拍抖动或帧率对半跌落）。
 - 默认内置 UI 自动直通：打开游戏内 UI/菜单期间自动隐藏 DComp 覆盖层并走原生直通，关闭 UI 后自动恢复 NR 画面。
 
 接管与卸载

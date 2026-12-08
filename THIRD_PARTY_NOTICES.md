@@ -95,3 +95,11 @@ The fork records its additional contributions and upstream attribution in its [N
   - The Windows installer (`2RadeonNR-Installer.exe`) aggregates unmodified upstream runtimes (`RedOtter` OptiScaler/OpenRR/OptiPatcher, `OpenNR` OpenNR-OptiScaler/OpenRR/REFramework) solely as separate installable directories under `payload/` alongside each project's full upstream license and source notice.
   - `OptiPatcher.asi` (`https://github.com/optiscaler/OptiPatcher`) is redistributed unmodified under **GNU General Public License v3.0 (GPL-3.0)** (full license text and source notice preserved under `Licenses/RedOtter/`).
   - NVIDIA proprietary DLLs (`nvngx_dlssnr.dll`, `nvngx_dlssd.dll`) and extracted NVIDIA neural weight files (`CC_*.bin`) are **never** distributed in source control or release archives; users supply them locally on their own machine.
+
+
+---
+
+### dlssg-to-xefg (XeFG Direct API, WaveMatrix WMMA, NetworkPort, HalfInputs, Timing)
+- **Upstream**: `FakeMichau/dlssg-to-xefg` — https://github.com/FakeMichau/dlssg-to-xefg
+- **License**: GNU General Public License v3.0 (`Licenses/dlssg-to-xefg-GPL3-LICENSE.txt`)
+- **Usage in 2RadeonNR**: Ported into `src/xefg/` (including precompiled shader headers in `src/xefg/shaders/`) to power B-form post-NR XeFG multi-frame generation, AMD int8 WMMA acceleration, NetworkPort flow/U-Net kernels, ShareFlows, padded MV splat, HalfInputs, and D3D12 GPU timestamp timing. Proprietary `libxess_fg.dll` is NOT bundled and is loaded dynamically at runtime from the user's installation.

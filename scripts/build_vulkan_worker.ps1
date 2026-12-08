@@ -25,6 +25,7 @@ $incs = @(
     $imgui,
     (Join-Path $imgui 'backends'),
     $src,
+    (Join-Path $src 'xefg'),
     $pluginSdk,
     $VulkanInclude
 ) | ForEach-Object { "/I`"$_`"" }
@@ -32,6 +33,13 @@ $incs = @(
 $cppSrcs = @(
     (Join-Path $src 'ffx_core_reuse.cpp'),
     (Join-Path $src 'ngx_f18_backend.cpp'),
+    (Join-Path $src 'xefg\XeFG.cpp'),
+    (Join-Path $src 'xefg\XeFGLoader.cpp'),
+    (Join-Path $src 'xefg\WaveMatrix.cpp'),
+    (Join-Path $src 'xefg\NetworkPort.cpp'),
+    (Join-Path $src 'xefg\RealVendor.cpp'),
+    (Join-Path $src 'xefg\Timing.cpp'),
+    (Join-Path $src 'xefg\LogBridge.cpp'),
     (Join-Path $imgui 'imgui.cpp'),
     (Join-Path $imgui 'imgui_draw.cpp'),
     (Join-Path $imgui 'imgui_tables.cpp'),
@@ -50,7 +58,7 @@ $cl = @(
     '/link',
     "/IMPLIB:`"$Out\2radeonnr_vulkan_worker.lib`"",
     "/OUT:`"$Out\2radeonnr_vulkan_worker.dll`"",
-    '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib dxcore.lib dcomp.lib d3d11.lib d3dcompiler.lib',
+    '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib dxcore.lib dcomp.lib d3d11.lib d3dcompiler.lib psapi.lib',
     'kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib'
 ) -join ' '
 

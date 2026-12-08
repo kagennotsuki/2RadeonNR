@@ -90,6 +90,25 @@ extern "C" void TwoRadeonNrVulkanGetHotkeys(int* outMenuVk, int* outNrVk, BOOL* 
     if (outCaptureBusy) *outCaptureBusy = g_hotkeys.IsCaptureBusy() ? TRUE : FALSE;
 }
 
+extern "C" void TwoRadeonNrVulkanGetHudHotkeys(int* outHudVk, int* outHudDetailVk) {
+    EnsureStartupSavedParamsLoaded();
+    if (outHudVk) *outHudVk = g_hotkeys.hudVk.load(std::memory_order_relaxed);
+    if (outHudDetailVk) *outHudDetailVk = g_hotkeys.hudDetailVk.load(std::memory_order_relaxed);
+}
+
+extern "C" void TwoRadeonNrVulkanGetXefgHotkey(int* outXefgVk) {
+    EnsureStartupSavedParamsLoaded();
+    if (outXefgVk) *outXefgVk = g_hotkeys.xefgVk.load(std::memory_order_relaxed);
+}
+
+extern "C" void TwoRadeonNrVulkanOnPostPresent() {
+    EnsureStartupSavedParamsLoaded();
+    if (InterlockedCompareExchange(&g_overlayApplied, 0, 0) == 0) {
+        g_hudInFps.Tick();
+    }
+    AmdNrOnPostPresent();
+}
+
 static void FillRuntimeParamsPod(TwoRadeonNrVulkanRuntimeParams* out) {
     EnsureStartupSavedParamsLoaded();
     const Params p = CaptureParams();

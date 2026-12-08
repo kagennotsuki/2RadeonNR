@@ -13,8 +13,19 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $TwoRadeonNrBuild) { $TwoRadeonNrBuild = Join-Path $repo 'out/rename-2radeonnr-20261206' }
-if (-not $VulkanProvider) { $VulkanProvider = Join-Path $TwoRadeonNrBuild 'vulkan-provider/2radeonnr_vk.asi' }
+if ($TwoRadeonNrBuild) {
+    $coreDll = Join-Path $TwoRadeonNrBuild 'core\dlssnr_core.dll'
+    $dx12Asi = Join-Path $TwoRadeonNrBuild 'dx12-asi\2radeonnr.asi'
+    $reDll   = Join-Path $TwoRadeonNrBuild 'dx12-asi\2radeonnr.dll'
+    $vkWorkerDll = Join-Path $TwoRadeonNrBuild 'vulkan-worker\2radeonnr_vulkan_worker.dll'
+    if (-not $VulkanProvider) { $VulkanProvider = Join-Path $TwoRadeonNrBuild 'vulkan-provider/2radeonnr_vk.asi' }
+} else {
+    $coreDll = Join-Path $repo 'prebuilt\dlssnr_core.dll'
+    $dx12Asi = Join-Path $repo 'prebuilt\OptiScaler\plugins\2radeonnr.asi'
+    $reDll   = Join-Path $repo 'prebuilt\reframework\plugins\2radeonnr.dll'
+    $vkWorkerDll = Join-Path $repo 'prebuilt\vulkan\2radeonnr_vulkan_worker.dll'
+    if (-not $VulkanProvider) { $VulkanProvider = Join-Path $repo 'prebuilt\vulkan\2radeonnr_vk.asi' }
+}
 if (-not $VulkanHost) { $VulkanHost = Join-Path $repo 'out/vulkan-menu-20261201/host/OptiScaler.dll' }
 if (-not $RuntimeAssets) { $RuntimeAssets = Join-Path $repo 'out/dlssnr-010-migration/assets' }
 if (-not $UpstreamZip) {
@@ -184,10 +195,10 @@ Add-Local (Join-Path $reFrameworkLicDir 'reframework\LICENSE.txt') 'REFramework-
 # ==============================================================================
 Add-Local $VulkanHost 'OptiScaler.dll' 'vkhost' '2radeonnr'
 Add-Local (Join-Path $RedOtterDir 'OptiScaler\amd_fidelityfx_upscaler_vk.dll') 'OptiScaler\amd_fidelityfx_upscaler_vk_2radeonnr.dll' 'vulkan' '2radeonnr'
-Add-Local (Join-Path $TwoRadeonNrBuild 'core\dlssnr_core.dll') 'dlssnr_core.dll' 'nr' '2radeonnr'
-Add-Local (Join-Path $TwoRadeonNrBuild 'dx12-asi\2radeonnr.asi') 'OptiScaler\plugins\2radeonnr.asi' 'dx12' '2radeonnr'
-Add-Local (Join-Path $TwoRadeonNrBuild 'dx12-asi\2radeonnr.dll') 'reframework\plugins\2radeonnr.dll' 'reframework' '2radeonnr'
-Add-Local (Join-Path $TwoRadeonNrBuild 'vulkan-worker\2radeonnr_vulkan_worker.dll') '2radeonnr_vulkan_worker.dll' 'vulkan' '2radeonnr'
+Add-Local $coreDll 'dlssnr_core.dll' 'nr' '2radeonnr'
+Add-Local $dx12Asi 'OptiScaler\plugins\2radeonnr.asi' 'dx12' '2radeonnr'
+Add-Local $reDll 'reframework\plugins\2radeonnr.dll' 'reframework' '2radeonnr'
+Add-Local $vkWorkerDll '2radeonnr_vulkan_worker.dll' 'vulkan' '2radeonnr'
 Add-Local $VulkanProvider 'OptiScaler\plugins\2radeonnr_vk.asi' 'vulkan' '2radeonnr'
 Add-Local (Join-Path $repo 'configs\dlssnr-amd.ini') 'dlssnr-amd.ini' 'nrini' '2radeonnr'
 Add-Local (Join-Path $repo 'configs\xess_proxy.gpu.txt') 'xess_proxy.gpu.txt' 'nr' '2radeonnr'
@@ -231,9 +242,9 @@ if ($UpstreamZip -and (Test-Path -LiteralPath $UpstreamZip -PathType Leaf)) {
 $mappings = @(
     @('dlssnr_core.dll', 'prebuilt/dlssnr_core.dll', (Join-Path $RuntimeAssets 'dlssnr_core.dll')),
     @('OptiScaler\plugins\2radeonnr.asi', 'prebuilt/OptiScaler/plugins/2radeonnr.asi'),
-    @('reframework\plugins\2radeonnr.dll', (Join-Path $TwoRadeonNrBuild 'dx12-asi/2radeonnr.dll')),
-    @('OptiScaler\plugins\2radeonnr_vk.asi', 'prebuilt/vulkan/2radeonnr_vk.asi', (Join-Path $TwoRadeonNrBuild 'vulkan-provider/2radeonnr_vk.asi')),
-    @('2radeonnr_vulkan_worker.dll', 'prebuilt/vulkan/2radeonnr_vulkan_worker.dll')
+    @('reframework\plugins\2radeonnr.dll', 'prebuilt/reframework/plugins/2radeonnr.dll', $reDll),
+    @('OptiScaler\plugins\2radeonnr_vk.asi', 'prebuilt/vulkan/2radeonnr_vk.asi', $VulkanProvider),
+    @('2radeonnr_vulkan_worker.dll', 'prebuilt/vulkan/2radeonnr_vulkan_worker.dll', $vkWorkerDll)
 )
 Add-Legacy 'amd_fidelityfx_upscaler_dx12.dll' '6ECBD9A887D313A071266A4C44CAF1A9F956FF4DA5D9B01388A560424A2B696B'
 Add-Legacy 'OptiScaler\plugins\2radeonnr.asi' 'B8072918552ED6164BAECA0A07773FB4EDE9E026BFABE0F55E6BC83D72E20D99'
@@ -267,7 +278,7 @@ if ($scanRoots.Count -gt 0) {
 }
 $legacyValues = @{}
 foreach ($key in $legacy.Keys) { $legacyValues[$key] = @($legacy[$key] | Sort-Object) }
-$payload = [ordered]@{ Version = '2RadeonNR · 2026-12-07 · RedOtter + OpenNR'; Files = $files.ToArray(); Legacy = $legacyValues }
+$payload = [ordered]@{ Version = '2RadeonNR · 2026-12-08 · RedOtter + OpenNR'; Files = $files.ToArray(); Legacy = $legacyValues }
 [IO.File]::WriteAllText((Join-Path $out 'payload.json'), ($payload | ConvertTo-Json -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
 
 # ==============================================================================
@@ -315,6 +326,10 @@ OpenNR Upstream Source & Redistribution Notices
 [System.IO.File]::WriteAllText((Get-Destination 'Licenses\OpenNR\OpenNR_SOURCE.txt'), $openNrSourceText, (New-Object System.Text.UTF8Encoding($false)))
 Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination (Get-Destination 'Licenses\2RadeonNR-THIRD_PARTY_NOTICES.md')
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Get-Destination 'Licenses\2RadeonNR-LICENSE.txt')
+$xefgLic = Join-Path $repo 'Licenses\dlssg-to-xefg-GPL3-LICENSE.txt'
+if (Test-Path -LiteralPath $xefgLic -PathType Leaf) {
+    Copy-Item -LiteralPath $xefgLic -Destination (Get-Destination 'Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt')
+}
 $patchDir = Join-Path (Split-Path -Parent $repo) '上游与参考\OptiScaler模型菜单补丁'
 foreach ($patch in Get-ChildItem -LiteralPath $patchDir -Filter '*.patch' -File) {
     Copy-Item -LiteralPath $patch.FullName -Destination (Get-Destination ('Licenses\Vulkan-Host-Patches\' + $patch.Name))
@@ -354,11 +369,12 @@ $originDoc = @'
 - **`dx12\`**：`OptiScaler\plugins\2radeonnr.asi`（普通 DX12 插件）。
 - **`reframework\`**：`reframework\plugins\2radeonnr.dll`（RE 引擎 REFramework 原生插件）。
 - **`nr\` 与 `nrini\`**：`dlssnr_core.dll`、`dlssnr-amd.ini`、`xess_proxy.gpu.txt`、`dlssnr-amd\` 下的全套档位资产目录（含 `CC_SILVER_AARDWOLD_OPTIMIZED*`、`CC_SMALL_FP8_OPTIMIZED*`、`aco\`、`shaders\`、`lang\` 及 RDNA3 偏置文件）与 `LICENSE-DLSSNR-AMD.txt`（共享核心上游为 `mochizuki0323` `DLSSNR-AMD 0.1.0-hotfix`）。
+- **副卡后置 XeFG 帧生成参考来源**：[`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（作者：`FakeMichau`，GNU GPL-3.0；运行时按需动态加载本地 `libxess_fg.dll`，包内不夹带专有运行库）。
 
 ## 4. `Licenses\` 与署名说明
 - `Licenses\RedOtter\`：来源于 RedOtter（原 TheAutomatic，OptiScaler `10.0.0-dev` 与 DX12 `openrr-amd`）。
 - `Licenses\OpenNR\`：来源于 OpenNR（`zmodelerlover/OpenNR-Installer`、`MatheusFerreiraS/OpenNR-OptiScaler 0.7.1-opennr` 与 `praydog` `REFramework`）。
-- `Licenses\2RadeonNR-*` 与 `Licenses\Vulkan-Host-Patches\`：`2RadeonNR` 项目自身许可与宿主补丁。
+- `Licenses\2RadeonNR-*` 与 `Licenses\Vulkan-Host-Patches\`：`2RadeonNR` 项目自身许可、`dlssg-to-xefg` GPL-3.0 许可全文与宿主补丁。
 '@
 [IO.File]::WriteAllText((Join-Path $out '来源目录说明.md'), $originDoc, [Text.UTF8Encoding]::new($false))
 

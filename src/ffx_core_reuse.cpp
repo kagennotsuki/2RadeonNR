@@ -41,6 +41,8 @@
 #include <share.h>
 #include <sys/stat.h>
 #include "b_ui_trace.h"
+#include "bform_xefg.h"
+#include "bform_hud.h"
 #include "nr_hotkeys.h"
 #include "nr_input_capture.h"
 #include "wm_probe_common.h"
@@ -107,8 +109,6 @@ static std::atomic<bool> g_menuOpen{false};
 static volatile bool g_menuOpen = false;
 #endif
 static long g_cntCompose = 0, g_cntSkip = 0, g_cntMiss = 0;   // 速率统计用
-static int  g_feedLagEff = 1;   // 有效喂帧滞后：GPU 快路径=1（内容就是 N-1）；CPU 回读路径=2
-static bool g_ringOn = true;   // xess_proxy.ring.txt=0 → 用 RE2 的单段寻址（不做 K 段环）
 static volatile int g_baseFromPresent = 0;   // 1 = 用 Present 最终画面作底图
 static volatile int g_frameNow = 0;           // 当前帧号（FSR 节点写，Present 钩子读）
 static void EnsurePresentHook();
@@ -684,11 +684,8 @@ static const UINT kSrvDepCur    = kSrvCount4 + 6u;   // current frame depth SRV
 static const UINT kSrvDepPacked = kSrvCount4 + 7u;   // packed depth (kNetW x kNetH R32F) UAV
 static const UINT kSrvA2Dep     = kSrvCount4 + 8u;   // dedicated A2 depth scratch UAV
 static const UINT kSrvRrGuides  = kSrvA2Dep + 1u;     // four descriptors per Present command list
-static volatile int  g_kDelay = 3;                // 呈现延迟（帧），固定 3
-static const int     kFeedLag = 2;                // 喂帧滞后（结构固定）
 #include <memory>
 #include "adapter_frame_desc.h"
-static volatile bool g_kDelayAuto = true;         // 保留字段：现在不再改 kDelay
 
 // ---------------- backend select: NGX feature 18 ----------------
 // Only when xess_proxy.backend.txt says "ngx". Missing file or anything else = today's behaviour.
@@ -1238,19 +1235,74 @@ static bool WorkerInit(ID3D12Device* gameDev) {
 
 // ---- B 形态：这几个定义在文件前半部分（WorkerMain 要用），其余定义在后面 ----
 static constexpr bool g_bformOn = true;
+static constexpr int  kBCompSlots = 6;   // 6 槽环形池：GenThread + PresentThread 零拷贝并行接力，WorkerMain 永不互卡
+static std::atomic<int> g_xefgMult{0};   // 0=关(1x), 2..6=XeFG 多倍帧生成（默认关）
+static std::atomic<int> g_xefgQueueTarget{1}; // 0=低延迟, 1=默认均衡, 2=极致顺滑
+static std::atomic<bool> g_xefgEvenPacing{true}; // 均匀节拍锁相开关（默认开）
+static std::atomic<int>  g_xefgFpsCapMode{0};    // 原帧锁帧模式: 0=关闭, 1=自动贴合副卡, 2=手动固定
+static std::atomic<int>  g_xefgFpsCapManual{30}; // 手动固定锁帧上限 (20..120 FPS)
+static std::atomic<int>  g_xefgLastMult{2};   // 上次开启的非 1x 补帧倍率（2..6，默认 2x）
+static std::atomic<int>  g_fgJobPending{0};
+static std::atomic<int>  g_presPendingCount{0};
+static std::atomic<uint32_t> g_bpStatFgDrop{0};
+static std::atomic<uint32_t> g_bpStatPresDrop{0};
+static TwoRadeonXeFg::GameFpsLimiter g_gameFpsLimiter;
+static std::atomic<int> g_bSlotPin[kBCompSlots]{};
+static UINT64 g_bSlotFgFv[kBCompSlots]{};
+static ComPtr<ID3D12CommandQueue> g_fgQ;
+static ComPtr<ID3D12Fence> g_fgFe;
+static UINT64 g_fgFv = 0;
+static constexpr int kFgRingSlots = 4;
+static ComPtr<ID3D12CommandAllocator> g_fgAl[kFgRingSlots];
+static ComPtr<ID3D12GraphicsCommandList> g_fgCl[kFgRingSlots];
+static UINT64 g_fgAlFv[kFgRingSlots]{};
+static int g_fgAi = 0;
+static void BformFgQueueReset();
+static std::atomic<bool>  g_hudOn{false};      // 角落帧率/延迟浮层开关（默认关，PgUp 切换）
+static std::atomic<bool>  g_hudDetail{false};  // 浮层信息量：false=精简, true=详细（PgDn 切换）
+static std::atomic<int>   g_hudCorner{0};      // 0=左上角(默认), 1=右上, 2=左下, 3=右下
+static std::atomic<float> g_hudScale{1.0f};    // 0.6..2.0
+static TwoRadeonHud::FpsCounter     g_hudInFps;
+static TwoRadeonHud::FpsCounter     g_hudOutFps;
+static TwoRadeonHud::LatencyTracker g_hudAddLat;
+static TwoRadeonHud::Overlay        g_bHudOverlay;
+static TwoRadeonHud::Overlay        g_aHudOverlay;
+static TwoRadeonHud::HudPayload     BformBuildHudPayload(bool bFormActive, int hdrMode,
+                                                         UINT outWOverride = 0, UINT outHOverride = 0);
+static void BformXeFgStatusText(char* out, size_t cap);
+static void BformBpThreadDrain();
+static void BformBpThreadStop();
+static void BformXeFgShutdown();
+static bool BformBpThreadEnqueue(int slot, UINT64 composeFv, int mult);
+static int  BformNormalizeXeFgMult(int v) { return (v >= 2 && v <= 6) ? v : 0; }
 static bool g_bformReady = false;
+static void BformToggleXeFgHotkey(int vk) {
+    const int cur = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
+    if (cur >= 2) {
+        g_xefgLastMult.store(cur, std::memory_order_relaxed);
+        g_xefgMult.store(0, std::memory_order_relaxed);
+        Log("*** %s: XeFG 帧生成 关 (1x · 下次开启将恢复 %dx) ***",
+            TwoRadeonNrKeyName(vk).c_str(), cur);
+    } else {
+        int target = BformNormalizeXeFgMult(g_xefgLastMult.load(std::memory_order_relaxed));
+        if (target < 2) target = 2;
+        g_xefgMult.store(target, std::memory_order_relaxed);
+        Log("*** %s: XeFG 帧生成 开 (%dx) ***",
+            TwoRadeonNrKeyName(vk).c_str(), target);
+    }
+}
 static int  g_upSlot = 0;
 static ComPtr<ID3D12Resource> g_upBufW;
-static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot);   // ★ v4fix2：返回是否"真的解出了有效新帧"
+static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot = 0);   // ★ v4fix2：返回是否"真的解出了有效新帧"
 static bool BformBEnsureDS(ID3D12Device* dev);
 static bool BformBDownsample(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst1080,
                             D3D12_RESOURCE_STATES dstState, bool rawUpstreamHdr = false);
-// ★ 2026-10-31 N2：把槽位解出的 MV（g_bTexM，普通纹理）拷进共享纹理 W.vel（核心要 import 到 Vulkan）
+// ★ 2026-10-31 N2：把槽位解出的 MV（g_bTexM[bSlot]，普通纹理）拷进共享纹理 W.vel（核心要 import 到 Vulkan）
 //   curDst = velDst 当前所处的状态（由调用方跟踪，核心 eval 之后它会停在 SRV 态）
 static bool BformSlotMvToShared(ID3D12GraphicsCommandList* cl, ID3D12Resource* velDst,
-                                D3D12_RESOURCE_STATES curDst);
+                                D3D12_RESOURCE_STATES curDst, int bSlot = 0);
 static bool BformSlotDepthToShared(ID3D12GraphicsCommandList* cl, ID3D12Resource* depDst,
-                                   D3D12_RESOURCE_STATES curDst);
+                                   D3D12_RESOURCE_STATES curDst, int bSlot = 0);
 static bool g_bCompReady = false;
 static bool g_bUpReady = false;
 static int  g_bformStage = 6;   // 1..5：只开到第 N 步
@@ -1258,7 +1310,7 @@ static bool BformBEnsureComp(ID3D12Device* dev);
 static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot = 0, bool rawUpstreamHdr = false);
 static bool BformBEnsureUp(ID3D12Device* dev);
 static UINT g_diagCnt = 1;
-static ComPtr<ID3D12Resource> g_bUp4k, g_bTexC, g_bTexD;   // 诊断/B深度要用，提前定义
+static ComPtr<ID3D12Resource> g_bUp4k[kBCompSlots], g_bTexC, g_bTexD[kBCompSlots];   // 诊断/B深度/3槽环形池要用，提前定义
 static void BformDiagEnqueue(Worker& W, ID3D12Resource* ans, int slot = 0, bool upWritten = true);   // 五源同块对照（挂 worker 自己的 list）
 static void BformDiagReadback(Worker& W);   // 回读 + 打一行数字
 static bool BformBUpscale(ID3D12GraphicsCommandList* cl, int slot = 0);
@@ -1269,7 +1321,7 @@ static HWND g_gameHwnd = nullptr;
 //   而以前唯一的取句柄入口在 Del 菜单里 → 不开一次菜单就永远 g_gameHwnd == nullptr
 //   → B 形态永远不初始化出画（现象：进游戏后 NR 画面不出现，开一次菜单才出现）
 static HWND ResolveGameHwnd();
-static volatile int g_upLastSlot = 0;   // A 最近写完的槽号（B 直接读它，省掉 kFeedLag 的 2 帧延迟）
+static volatile int g_upLastSlot = 0;   // 主卡最近写入的槽号（R28 未启用时回退基准）
 // ★ 2026-11-08 HOTDIAG：热诊断总开关（默认 0=关；游戏内 F6 边沿切换）。只门控低频日志/计数，不改任何执行路径。
 static volatile LONG g_hotDiagOn = 0;
 static volatile LONG g_c4LastOkFrame = -1;   // 最近一次成功 C4Kick 的帧号（仅 HOTDIAG 读取）
@@ -1305,6 +1357,7 @@ struct R28Slot {
     std::atomic<UINT64> leaseRv; // B worker 本轮 W.fv+1；B 的拷贝完成 = W.fe >= leaseRv
     UINT    mvOk;            // 块4：MV 段与 T 同帧 = 1；块2/3 恒为 0
     UINT    depOk;           // 深度段与 T 同帧 = 1
+    std::atomic<INT64> pubQpc; // 主卡封槽（真实游戏出帧）QPC 时间戳，供 XeFG PhaseClock 准确跟踪原生帧率
     AdapterFloat2 guideMvScale;
 };
 static R28Slot g_r28[K];
@@ -1341,14 +1394,14 @@ static volatile LONG g_mvPairDeepMode   = 0;   // 0=未定（深比对开）/ 1=
 static volatile LONG g_r28LastUiEp    = -1;  // 被动 epoch bump（D6=B）：上次检测到的 g_uiState.epoch
 static bool g_bpReady = false;
 static bool g_bpFailed = false;
-// 答案交付（按形态分路）：A 形态在 worker 内等落地并当场交付；B 形态整段跳过
+// B 形态纯单向异步出画（主卡不回传、不阻塞），切回直通时卸载 DComp 覆盖层
 static int    g_pendIdx = -1;      // 保留字段（历史），未使用
 static int    g_pendFrame = -1;
 static UINT64 g_pendFv = 0;
 static bool   g_pendValid = false;
 static bool BformPresentInit();
 static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive = false);
-// 覆盖层可见性：切回 A（stage<6）时把 DComp 视觉卸掉，否则会留一张冻结的 B 画面盖住 A
+// 覆盖层可见性：关闭/切直通时把 DComp 视觉卸掉，避免留下一张冻结的 B 画面遮挡原生画面
 static void BformPresentShow(bool show);
 
 // =====================================================================================
@@ -1732,6 +1785,7 @@ static void R28PublishReady(int slot, UINT64 fvColor) {
     LONG old = InterlockedCompareExchange(&g_r28[slot].gate, 0, 0);
     if (R28GateState(old) != R_COLW) return;   // 不在 COLW → 不改
     g_r28[slot].fvColor = fvColor;
+    g_r28[slot].pubQpc.store(TwoRadeonXeFg::BoundedPacer::NowQpc(), std::memory_order_release);
     MemoryBarrier();
     LONG want = R28MakeGate(R28GateEpoch(old), R28GateGen(old), R_READY);
     InterlockedCompareExchange(&g_r28[slot].gate, want, old);   // CAS 失败则放弃（B 已介入）
@@ -1845,6 +1899,7 @@ static int R28BClaimSnapshot(Worker& W, R28BSnapshot* s) {
     const LONG curEp = InterlockedCompareExchange(&g_r28Epoch, 0, 0);
     const uint16_t ep16 = (uint16_t)(curEp & 0xFFFF);
     const LONG lastCons = R28LastConsForEpoch(curEp);
+    const bool fifoOrder = (BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed)) >= 2);
     int bestSlot = -1, bestT = (int)lastCons;
     LONG bestGate = 0;
     UINT64 bestFv = 0;
@@ -1853,7 +1908,9 @@ static int R28BClaimSnapshot(Worker& W, R28BSnapshot* s) {
         const LONG gate = InterlockedCompareExchange(&g_r28[i].gate, 0, 0);
         if (R28GateState(gate) != R_READY || R28GateEpoch(gate) != ep16) continue;
         const int t = g_r28[i].T;
-        if (t <= bestT) continue;
+        if (t <= (int)lastCons) continue;
+        if (!fifoOrder && bestSlot >= 0 && t <= bestT) continue;
+        if (fifoOrder && bestSlot >= 0 && t >= bestT) continue;
         const UINT64 fv = g_r28[i].fvColor;
         if (!fv || fv > prodDone) { hasIncomplete = true; continue; }
         bestT = t; bestSlot = i; bestGate = gate; bestFv = fv;
@@ -1929,14 +1986,26 @@ static void R28BPollAck() {
 static void UiGateFillSnap(UiGateStatePacket* snap);
 struct BCompStamp {
     UINT64 composeFv = 0;
-    UINT64 lastPresentFv = 0;    // any submitted copy, even if DXGI Present later fails
+    UINT64 lastPresentFv = 0;    // any submitted copy/XeFG read on g_bpQ, even if DXGI Present later fails
     UINT uiEpoch = 0;
     LONG modeEpoch = 0;
     bool direct4k = false;
     bool hadValidPresent = false;
+    // XeFG post-NR handoff metadata
+    INT64 realFrameId = -1;
+    INT64 srcArrivalQpc = 0;   // 主卡封槽 QPC，仅用于 PhaseClock/步调对齐真实游戏帧节拍
+    INT64 hudStartQpc = 0;     // 副卡在 xferFe 完成后认领槽位的 QPC，用于纯实测 B+FG 附加延迟（避免重复计入主卡渲染时间）
+    float realDtMs = 16.6f;
+    float jx = 0.0f, jy = 0.0f;
+    float mvScaleX = 1.0f, mvScaleY = 1.0f;
+    bool depInv = false;
+    int hdrMode = 0;
+    bool mvOk = false;
+    bool depOk = false;
+    UINT depW = 0, depH = 0;
+    UINT mvW = 0, mvH = 0;
 };
-static BCompStamp g_bCompStamp[2];
-static UINT64 g_bUpLastPresentFv = 0, g_bUpComposeFv = 0;
+static BCompStamp g_bCompStamp[kBCompSlots];
 static bool g_bpSyncBroken = false;
 
 static UINT BformUiEpoch() {
@@ -1946,9 +2015,23 @@ static UINT BformUiEpoch() {
 }
 
 static bool BformWaitPresentReads(Worker& W, int slot, bool useUpscaled) {
+    (void)useUpscaled;
     if (g_bpSyncBroken) return false;
-    const UINT64 need = (std::max)(g_bCompStamp[slot].lastPresentFv,
-                                   useUpscaled ? g_bUpLastPresentFv : UINT64(0));
+    // Wait briefly if GenThread/PresentThread still holds a CPU pin on this slot
+    if (g_bSlotPin[slot].load(std::memory_order_acquire) > 0) {
+        const ULONGLONG t0 = GetTickCount64();
+        while (g_bSlotPin[slot].load(std::memory_order_acquire) > 0 && (GetTickCount64() - t0) < 120) {
+            Sleep(1);
+        }
+    }
+    const UINT64 needFg = g_bSlotFgFv[slot];
+    if (needFg && g_fgFe) {
+        const UINT64 fgDone = g_fgFe->GetCompletedValue();
+        if (fgDone != UINT64_MAX && fgDone < needFg) {
+            W.q->Wait(g_fgFe.Get(), needFg);
+        }
+    }
+    const UINT64 need = g_bCompStamp[slot].lastPresentFv;
     if (!need) return true;
     if (g_bpFe) {
         const UINT64 completed = g_bpFe->GetCompletedValue();
@@ -1964,11 +2047,10 @@ static int BformCompletedSlot(Worker& W, UINT uiEpoch, LONG modeEpoch) {
     const UINT64 completed = W.fe->GetCompletedValue();
     if (completed == UINT64_MAX) return -1;
     int best = -1;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kBCompSlots; ++i) {
         const auto& s = g_bCompStamp[i];
         if (!s.hadValidPresent || !s.composeFv || s.composeFv > completed ||
-            s.uiEpoch != uiEpoch || s.modeEpoch != modeEpoch || s.direct4k != g_bform4k ||
-            (!s.direct4k && s.composeFv != g_bUpComposeFv)) continue;
+            s.uiEpoch != uiEpoch || s.modeEpoch != modeEpoch || s.direct4k != g_bform4k) continue;
         if (best < 0 || s.composeFv > g_bCompStamp[best].composeFv) best = i;
     }
     return best;
@@ -2227,6 +2309,7 @@ static void QueueWorkerFrame(int frame, int slot) {
 
 static void WorkerMain() {
     Worker& W = g_worker;
+    int lastCompSlot = kBCompSlots - 1;
     NrInputCapture::Recorder inputCapture(std::filesystem::path(ModuleDir()) / "dlssnr-amd-capture", Log);
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     g_vkOnWorkerThread = true;
@@ -2366,12 +2449,26 @@ static void WorkerMain() {
             const auto processing = CurrentProcessing();
             const bool bRawUpstreamHdr = (g_bHdrMode != 0 && processing.mode != NrProcessing::Current && NgxBackendHasHdrProcessing());
             const bool bUsePqNgx = (bRawUpstreamHdr && g_bHdrMode == 2 && W.colorPq != nullptr);
+            const int bSlot = (lastCompSlot + 1) % kBCompSlots;
+            const INT64 workerClaimQpc = TwoRadeonXeFg::BoundedPacer::NowQpc();
+            const INT64 pubQpc = (r28Live && decSlot >= 0 && decSlot < K)
+                ? g_r28[decSlot].pubQpc.load(std::memory_order_acquire) : 0;
+            const INT64 bArrivalQpc = (pubQpc > 0) ? pubQpc : workerClaimQpc;
+            const INT64 bRealFrameId = (r28Live && decSlot >= 0 && decSlot < K)
+                ? (INT64)g_r28[decSlot].T
+                : ((decSlot >= 0 && decSlot < K) ? (INT64)g_slotTag[decSlot].frame : (INT64)g_tlFrame);
+            if (!BformWaitPresentReads(W, bSlot, !g_bform4k)) {
+                W.cl->Close();
+                R28BReleaseUnused(r28s);
+                break;
+            }
             if (!r28Live) {
                 const UINT64 need = g_slotReadyFv[decSlot];
                 g_tlDecodeWaitEnqueued = (need && W.xferFe) ? 1 : 0;
                 if (need && W.xferFe) W.q->Wait(W.xferFe.Get(), need);
             }
-            decOk = BformBDecode(W.cl.Get(), decSlot);
+            decOk = BformBDecode(W.cl.Get(), decSlot, bSlot);
+            if (decOk) g_hudInFps.Tick();
             if (decOk && g_bTexC) {
                 ID3D12Resource* bDsDst = bUsePqNgx ? W.colorPq.Get() : (bUseFp16 ? W.colorFp16.Get() : W.color.Get());
                 D3D12_RESOURCE_STATES& bDsState = bUsePqNgx ? W.ngxColPqState : (bUseFp16 ? W.ngxColFp16State : W.ngxColState);
@@ -2386,7 +2483,7 @@ static void WorkerMain() {
                 if (!mvOkSlot) InterlockedIncrement(&g_r28CntMvOkZero);
                 if (bPrep && W.vel) {
                     if (mvOkSlot) {
-                        if (BformSlotMvToShared(W.cl.Get(), W.vel.Get(), W.ngxMvState)) {
+                        if (BformSlotMvToShared(W.cl.Get(), W.vel.Get(), W.ngxMvState, bSlot)) {
                             W.ngxMvState = D3D12_RESOURCE_STATE_COMMON;
                             bMvOk = true;
                         }
@@ -2439,8 +2536,8 @@ static void WorkerMain() {
                 Log("BFORM-B(NGX): 准备阶段已接入第 %d 次（槽 %d，色 %s / MV %s）",
                     nprep, decSlot, bPrep ? "OK" : "FAIL", bMvOk ? "装盘" : "缺");
 
-            if (bPrep && W.depth && g_bTexD && (!r28Live || (decSlot >= 0 && decSlot < K && g_r28[decSlot].depOk))) {
-                if (BformSlotDepthToShared(W.cl.Get(), W.depth.Get(), W.ngxDepState)) {
+            if (bPrep && W.depth && g_bTexD[bSlot] && (!r28Live || (decSlot >= 0 && decSlot < K && g_r28[decSlot].depOk))) {
+                if (BformSlotDepthToShared(W.cl.Get(), W.depth.Get(), W.ngxDepState, bSlot)) {
                     W.ngxDepState = D3D12_RESOURCE_STATE_COMMON;
                     bDepOk = true;
                 }
@@ -2747,7 +2844,6 @@ static void WorkerMain() {
                     }
                 }
             }
-            static int lastCompSlot = 1;
             const bool composeAllowed = po && decOk && g_bformOn && g_bformReady && g_bformStage >= 4 &&
                 !g_bCompFailNgx && UiGateAllowsNr() && modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0) &&
                 uiEpoch == BformUiEpoch();
@@ -2765,10 +2861,9 @@ static void WorkerMain() {
                     Log("BFORM-B(NGX): 合成/上采样资源就绪失败 → 本会话不再尝试 B 出画");
                     BformPresentShow(false);
                 } else {
-                    const int slot = lastCompSlot ^ 1;
+                    const int slot = bSlot;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
-                    const UINT64 presentRead = (std::max)(g_bCompStamp[slot].lastPresentFv,
-                        upscale ? g_bUpLastPresentFv : UINT64(0));
+                    const UINT64 presentRead = g_bCompStamp[slot].lastPresentFv;
                     // Let a busy presentation queue cost a B frame instead of adding
                     // a wait on that queue to the neural worker.
                     if (presentRead && g_bpFe && g_bpFe->GetCompletedValue() < presentRead)
@@ -2801,12 +2896,36 @@ static void WorkerMain() {
                         stamp.modeEpoch = modeEpoch;
                         stamp.direct4k = direct4k;
                         stamp.hadValidPresent = false;
+                        stamp.realFrameId = bRealFrameId;
+                        stamp.srcArrivalQpc = bArrivalQpc;
+                        stamp.hudStartQpc = workerClaimQpc;
+                        {
+                            static TwoRadeonXeFg::BoundedPacer s_workerDtPacer;
+                            static INT64 s_lastWorkerFrameId = -1;
+                            const bool wDisc = (s_lastWorkerFrameId < 0 || bRealFrameId != s_lastWorkerFrameId + 1);
+                            stamp.realDtMs = (float)s_workerDtPacer.NoteArrival(bArrivalQpc, wDisc);
+                            s_lastWorkerFrameId = bRealFrameId;
+                        }
+                        stamp.jx = 0.0f;
+                        stamp.jy = 0.0f;
+                        stamp.mvScaleX = (std::isfinite(guideMvScale.x) && fabsf(guideMvScale.x) > 1e-6f) ? guideMvScale.x : 1.0f;
+                        stamp.mvScaleY = (std::isfinite(guideMvScale.y) && fabsf(guideMvScale.y) > 1e-6f) ? guideMvScale.y : 1.0f;
+                        stamp.depInv = depInv;
+                        stamp.hdrMode = g_bOutHdrMode.load(std::memory_order_relaxed);
+                        stamp.mvOk = bMvOk;
+                        stamp.depOk = bDepOk;
                         lastCompSlot = slot;
-                        if (upRecorded) g_bUpComposeFv = composeFv;
                         if ((direct4k || upRecorded) && g_bformOn && g_bformStage >= 6 && g_bpReady &&
                             UiGateAllowsNr() && uiEpoch == BformUiEpoch() &&
-                            modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0))
-                            stamp.hadValidPresent = BformPresentFrame(slot, composeFv);
+                            modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0)) {
+                            const int xefgMult = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
+                            if (xefgMult >= 2) {
+                                stamp.hadValidPresent = BformBpThreadEnqueue(slot, composeFv, xefgMult);
+                            } else {
+                                BformBpThreadDrain();
+                                stamp.hadValidPresent = BformPresentFrame(slot, composeFv);
+                            }
+                        }
                     }
                 }
             }
@@ -2820,12 +2939,14 @@ static void WorkerMain() {
                     static unsigned holds = 0;
                     if ((holds++ % 300) == 0)
                         Log("BFORM-B: 解码失败，保持本代已完成上一帧（slot=%d，累计 %u）", slot, holds);
+                    BformBpThreadDrain();
                     BformPresentFrame(slot, g_bCompStamp[slot].composeFv, true);
                 }
             }
         }
         (void)t0;
     }
+    BformBpThreadStop();
     inputCapture.Finish();
     {
         std::lock_guard lock(W.m);
@@ -2897,7 +3018,7 @@ static UINT64 g_dumpBytes = 0;
 static D3D12_PLACED_SUBRESOURCE_FOOTPRINT g_dumpFp{};
 static int g_dumpPhase = 0;                       // 0=未开始 1=已记录拷贝 2=已完成
 
-// ---------------- HDR 支持参数（A 形态优先；B 形态预留） ----------------
+// ---------------- HDR 支持参数（B 形态 SDR/HDR10/scRGB） ----------------
 // hdr_override: 0=Auto(由 IsHDR / Format / PQ 自动判定), 1=ForceSDR, 2=ForceLinearHDR, 3=ForcePQHDR10
 // hdr_curve:    0=Neutwo(推荐), 1=SoftKnee(保留 HybridEnc)
 // hdr_exp_src:  0=Auto(融合 game exposure 与 8x8 扫描), 1=ScanOnly(仅 8x8 扫描)
@@ -2937,8 +3058,26 @@ struct Params {
     bool nrRequireBMotion = false;
     NrProcessing::Profile processing;
     bool keepBOverlayUnfocused = false;
+    int xefgMult = 0;        // 0=关(1x), 2..6=XeFG 多倍帧生成
+    int xefgLastMult = 2;    // 最近一次非 1x 倍率（2..6，供快捷键切换）
+    int xefgWaveMatrices = (int)Plugin::WaveMatrices::Auto;
+    bool xefgNetworkPort = true;
+    bool xefgShareFlows = true;
+    bool xefgHalfInputs = false;
+    bool xefgXmx = true;
+    int  xefgQueueTarget = 1;
+    bool xefgEvenPacing = true;
+    int  xefgFpsCapMode = 0;
+    int  xefgFpsCapManual = 30;
+    bool  hudOn = false;
+    bool  hudDetail = false;
+    int   hudCorner = 0;     // 0=左上角
+    float hudScale = 1.0f;
     int hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(false);
     int hotkeyNr   = TwoRadeonNrDefaultNrHotkey(false);
+    int hotkeyHud  = TwoRadeonNrDefaultHudHotkey(false);
+    int hotkeyHudDetail = TwoRadeonNrDefaultHudDetailHotkey(false);
+    int hotkeyXefg = TwoRadeonNrDefaultXefgHotkey(false);
     bool  mirrorOn;          // S1 镜像叠层
     // [Preprocess]（同步 dlssnr-amd.ini [Preprocess]，由 dlssnr_core.dll 单次执行）
     bool  ppOn, ppInverse;
@@ -2983,8 +3122,26 @@ static Params CaptureParams() {
     p.nrRequireBMotion = g_nrRequireBMotion.load(std::memory_order_relaxed);
     p.processing = CurrentProcessing();
     p.keepBOverlayUnfocused = g_keepBOverlayUnfocused.load(std::memory_order_relaxed);
+    p.xefgMult = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
+    p.xefgLastMult = std::max(2, BformNormalizeXeFgMult(g_xefgLastMult.load(std::memory_order_relaxed)));
+    p.xefgWaveMatrices = (int)Plugin::options.waveMatrices.load(std::memory_order_relaxed);
+    p.xefgNetworkPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
+    p.xefgShareFlows = Plugin::options.shareFlows.load(std::memory_order_relaxed);
+    p.xefgHalfInputs = Plugin::options.halfInputs.load(std::memory_order_relaxed);
+    p.xefgXmx = Plugin::options.xmxNetwork.load(std::memory_order_relaxed);
+    p.xefgQueueTarget = std::clamp(g_xefgQueueTarget.load(std::memory_order_relaxed), 0, 2);
+    p.xefgEvenPacing = g_xefgEvenPacing.load(std::memory_order_relaxed);
+    p.xefgFpsCapMode = std::clamp(g_xefgFpsCapMode.load(std::memory_order_relaxed), 0, 2);
+    p.xefgFpsCapManual = std::clamp(g_xefgFpsCapManual.load(std::memory_order_relaxed), 20, 120);
+    p.hudOn = g_hudOn.load(std::memory_order_relaxed);
+    p.hudDetail = g_hudDetail.load(std::memory_order_relaxed);
+    p.hudCorner = std::clamp(g_hudCorner.load(std::memory_order_relaxed), 0, 3);
+    p.hudScale = std::clamp(g_hudScale.load(std::memory_order_relaxed), 0.6f, 2.0f);
     p.hotkeyMenu = g_hotkeys.menuVk.load(std::memory_order_relaxed);
     p.hotkeyNr   = g_hotkeys.nrVk.load(std::memory_order_relaxed);
+    p.hotkeyHud  = g_hotkeys.hudVk.load(std::memory_order_relaxed);
+    p.hotkeyHudDetail = g_hotkeys.hudDetailVk.load(std::memory_order_relaxed);
+    p.hotkeyXefg = g_hotkeys.xefgVk.load(std::memory_order_relaxed);
     p.mirrorOn = false;
     p.ppOn = g_ppOn; p.ppInverse = g_ppInverse; p.ppExpMode = g_ppExpMode; p.ppBias = g_ppBias;
     p.ppCurve = g_ppCurve; p.ppContrast = g_ppContrast; p.ppSat = g_ppSat;
@@ -3030,8 +3187,30 @@ static void ApplyParams(const Params& p) {
     g_nrRequireBMotion.store(p.nrRequireBMotion, std::memory_order_relaxed);
     SetProcessing(p.processing);
     g_keepBOverlayUnfocused.store(p.keepBOverlayUnfocused, std::memory_order_relaxed);
+    const int normMult = BformNormalizeXeFgMult(p.xefgMult);
+    g_xefgMult.store(normMult, std::memory_order_relaxed);
+    int lastMult = BformNormalizeXeFgMult(p.xefgLastMult);
+    if (normMult >= 2) lastMult = normMult;
+    else if (lastMult < 2) lastMult = 2;
+    g_xefgLastMult.store(lastMult, std::memory_order_relaxed);
+    Plugin::options.waveMatrices.store((Plugin::WaveMatrices)std::clamp(p.xefgWaveMatrices, 0, 3), std::memory_order_relaxed);
+    Plugin::options.networkPort.store(p.xefgNetworkPort, std::memory_order_relaxed);
+    Plugin::options.shareFlows.store(p.xefgShareFlows, std::memory_order_relaxed);
+    Plugin::options.halfInputs.store(p.xefgHalfInputs, std::memory_order_relaxed);
+    Plugin::options.xmxNetwork.store(p.xefgXmx, std::memory_order_relaxed);
+    g_xefgQueueTarget.store(std::clamp(p.xefgQueueTarget, 0, 2), std::memory_order_relaxed);
+    g_xefgEvenPacing.store(p.xefgEvenPacing, std::memory_order_relaxed);
+    g_xefgFpsCapMode.store(std::clamp(p.xefgFpsCapMode, 0, 2), std::memory_order_relaxed);
+    g_xefgFpsCapManual.store(std::clamp(p.xefgFpsCapManual, 20, 120), std::memory_order_relaxed);
+    g_hudOn.store(p.hudOn, std::memory_order_relaxed);
+    g_hudDetail.store(p.hudDetail, std::memory_order_relaxed);
+    g_hudCorner.store(std::clamp(p.hudCorner, 0, 3), std::memory_order_relaxed);
+    g_hudScale.store(std::clamp(p.hudScale, 0.6f, 2.0f), std::memory_order_relaxed);
     g_hotkeys.menuVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyMenu), std::memory_order_release);
     g_hotkeys.nrVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyNr), std::memory_order_release);
+    g_hotkeys.hudVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyHud), std::memory_order_release);
+    g_hotkeys.hudDetailVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyHudDetail), std::memory_order_release);
+    g_hotkeys.xefgVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyXefg), std::memory_order_release);
     const bool ppChanged = !g_ppLoaded || (g_ppOn != p.ppOn) || (g_ppInverse != p.ppInverse) ||
                            (g_ppExpMode != p.ppExpMode) || (g_ppBias != p.ppBias) ||
                            (g_ppCurve != p.ppCurve) || (g_ppContrast != p.ppContrast) ||
@@ -3089,12 +3268,33 @@ static Params FactoryParams() {
     p.detailStabAlpha = 0.15f;
     p.fastOn = false; p.fastMethod = 0;
     p.fastIlPasses = 3; p.fastEditStrength = 2.0f;
+    p.xefgMult = 0;
+    p.xefgLastMult = 2;
+    p.xefgWaveMatrices = (int)Plugin::WaveMatrices::Auto;
+    p.xefgNetworkPort = true;
+    p.xefgShareFlows = true;
+    p.xefgHalfInputs = false;
+    p.xefgXmx = true;
+    p.xefgQueueTarget = 1;
+    p.xefgEvenPacing = true;
+    p.xefgFpsCapMode = 0;
+    p.xefgFpsCapManual = 30;
+    p.hudOn = false;
+    p.hudDetail = false;
+    p.hudCorner = 0;
+    p.hudScale = 1.0f;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     p.hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(true);
     p.hotkeyNr   = TwoRadeonNrDefaultNrHotkey(true);
+    p.hotkeyHud  = TwoRadeonNrDefaultHudHotkey(true);
+    p.hotkeyHudDetail = TwoRadeonNrDefaultHudDetailHotkey(true);
+    p.hotkeyXefg = TwoRadeonNrDefaultXefgHotkey(true);
 #else
     p.hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(false);
     p.hotkeyNr   = TwoRadeonNrDefaultNrHotkey(false);
+    p.hotkeyHud  = TwoRadeonNrDefaultHudHotkey(false);
+    p.hotkeyHudDetail = TwoRadeonNrDefaultHudDetailHotkey(false);
+    p.hotkeyXefg = TwoRadeonNrDefaultXefgHotkey(false);
 #endif
     return p;
 }
@@ -3138,7 +3338,16 @@ static bool SaveParamsToFile(const Params& p) {
     fprintf(f, "nr_mv_multiplier_x=%.6f\nnr_mv_multiplier_y=%.6f\nnr_depth_mode=%d\nnr_require_b_motion=%d\n",
             p.nrMvMultiplierX, p.nrMvMultiplierY, p.nrDepthMode, (int)p.nrRequireBMotion);
     fprintf(f, "keep_b_overlay_unfocused=%d\n", (int)p.keepBOverlayUnfocused);
-    fprintf(f, "hotkey_menu=%d\nhotkey_nr=%d\n", p.hotkeyMenu, p.hotkeyNr);
+    fprintf(f, "xefg_mult=%d\nxefg_last_mult=%d\nxefg_wave_matrices=%d\nxefg_network_port=%d\nxefg_share_flows=%d\nxefg_half_inputs=%d\nxefg_xmx=%d\nxefg_queue_target=%d\nxefg_even_pacing=%d\nxefg_fps_cap_mode=%d\nxefg_fps_cap_manual=%d\n",
+            BformNormalizeXeFgMult(p.xefgMult), std::max(2, BformNormalizeXeFgMult(p.xefgLastMult)),
+            std::clamp(p.xefgWaveMatrices, 0, 3),
+            (int)p.xefgNetworkPort, (int)p.xefgShareFlows, (int)p.xefgHalfInputs, (int)p.xefgXmx,
+            std::clamp(p.xefgQueueTarget, 0, 2), (int)p.xefgEvenPacing,
+            std::clamp(p.xefgFpsCapMode, 0, 2), std::clamp(p.xefgFpsCapManual, 20, 120));
+    fprintf(f, "hud_on=%d\nhud_detail=%d\nhud_corner=%d\nhud_scale=%.3f\n",
+            (int)p.hudOn, (int)p.hudDetail, std::clamp(p.hudCorner, 0, 3), std::clamp(p.hudScale, 0.6f, 2.0f));
+    fprintf(f, "hotkey_menu=%d\nhotkey_nr=%d\nhotkey_hud=%d\nhotkey_hud_detail=%d\nhotkey_xefg=%d\n",
+            p.hotkeyMenu, p.hotkeyNr, p.hotkeyHud, p.hotkeyHudDetail, p.hotkeyXefg);
     fclose(f);
     WriteDiagFlagFile(p.diagLogOn);
     Log("菜单: 已保存设置 → %s", path.c_str());
@@ -3201,8 +3410,26 @@ static bool LoadParamsFromFile(Params& p) {   // 只覆盖文件里出现的键
         else if (!strcmp(k, "nr_depth_mode")) p.nrDepthMode = iv;
         else if (!strcmp(k, "nr_require_b_motion")) p.nrRequireBMotion = iv != 0;
         else if (!strcmp(k, "keep_b_overlay_unfocused")) p.keepBOverlayUnfocused = iv != 0;
+        else if (!strcmp(k, "xefg_mult")) p.xefgMult = BformNormalizeXeFgMult(iv);
+        else if (!strcmp(k, "xefg_last_mult")) { const int lm = BformNormalizeXeFgMult(iv); if (lm >= 2) p.xefgLastMult = lm; }
+        else if (!strcmp(k, "xefg_wave_matrices")) p.xefgWaveMatrices = std::clamp(iv, 0, 3);
+        else if (!strcmp(k, "xefg_network_port")) p.xefgNetworkPort = (iv != 0);
+        else if (!strcmp(k, "xefg_share_flows")) p.xefgShareFlows = (iv != 0);
+        else if (!strcmp(k, "xefg_half_inputs")) p.xefgHalfInputs = (iv != 0);
+        else if (!strcmp(k, "xefg_xmx")) p.xefgXmx = (iv != 0);
+        else if (!strcmp(k, "xefg_queue_target")) p.xefgQueueTarget = std::clamp(iv, 0, 2);
+        else if (!strcmp(k, "xefg_even_pacing")) p.xefgEvenPacing = (iv != 0);
+        else if (!strcmp(k, "xefg_fps_cap_mode")) p.xefgFpsCapMode = std::clamp(iv, 0, 2);
+        else if (!strcmp(k, "xefg_fps_cap_manual")) p.xefgFpsCapManual = std::clamp(iv, 20, 120);
+        else if (!strcmp(k, "hud_on")) p.hudOn = (iv != 0);
+        else if (!strcmp(k, "hud_detail")) p.hudDetail = (iv != 0);
+        else if (!strcmp(k, "hud_corner")) p.hudCorner = std::clamp(iv, 0, 3);
+        else if (!strcmp(k, "hud_scale")) p.hudScale = std::clamp(fv, 0.6f, 2.0f);
         else if (!strcmp(k, "hotkey_menu")) p.hotkeyMenu = TwoRadeonNrNormalizeHotkey(iv);
         else if (!strcmp(k, "hotkey_nr")) p.hotkeyNr = TwoRadeonNrNormalizeHotkey(iv);
+        else if (!strcmp(k, "hotkey_hud")) p.hotkeyHud = TwoRadeonNrNormalizeHotkey(iv);
+        else if (!strcmp(k, "hotkey_hud_detail")) p.hotkeyHudDetail = TwoRadeonNrNormalizeHotkey(iv);
+        else if (!strcmp(k, "hotkey_xefg")) p.hotkeyXefg = TwoRadeonNrNormalizeHotkey(iv);
         else if (!strcmp(k, "debug_view")) p.debugView = iv;
         else if (!strcmp(k, "de_jitter")) p.dejitter = (iv != 0);
         else if (!strcmp(k, "bypass")) p.bypass = (iv != 0);
@@ -5060,12 +5287,10 @@ static bool RrCaptureGuides(LONG frame, ID3D12GraphicsCommandList* list, const A
 
 
 // =====================================================================================
-// B 形态 步骤1：把「上采样所需的输入」跨卡传给 9070 XT
+// B 形态：跨卡搬运资源与通道定义
 // -------------------------------------------------------------------------------------
-// 传什么：合成后的 pColor（= 槽位原图 + 残差）+ 该槽位的 MV + 深度 + jitter
-// 为什么传这些：B 要在自己的卡上跑上采样（真 XeSS / FSR4），它必须拿到这些输入。
-// 放哪：一个跨适配器共享 buffer，2 槽轮转（每槽 512B 头 + 三张线性图）
-// 开关：xess_proxy.bform.txt 写 1/0（每 300 帧读一次）；默认 0，不影响现有 A 形态
+// 传什么：本帧低分辨率颜色 + MV + 深度 + 4K 底图
+// 放哪：跨适配器共享资源与 K 槽环形池（固定纯 B 形态，已移除旧版 A 形态及 xess_proxy.bform.txt 回退）
 // 注意：RowPitch 必须 256 对齐（D3D12_TEXTURE_DATA_PITCH_ALIGNMENT）
 // =====================================================================================
 // 前置声明（MakeXBuf 定义在后面）
@@ -5266,7 +5491,7 @@ static void BformCopy(ID3D12GraphicsCommandList* cl, ID3D12Resource* color,
 // B 形态 步骤2：B 侧把共享 buffer 解成纹理（供之后的降采样 / NR / 上采样用）
 //   全部懒创建 + 全在 bform 开关下；bform=0 时一行都不执行
 // =====================================================================================
-static ComPtr<ID3D12Resource> g_bTexM;
+static ComPtr<ID3D12Resource> g_bTexM[kBCompSlots];
 static bool g_bTexReady = false;
 static UINT g_bDecCnt = 0;
 
@@ -5289,10 +5514,14 @@ static bool BformBEnsure(ID3D12Device* dev) {
         return true;
     };
     if (!mk(g_upW, g_upH, g_upFmtC, g_bTexC, "色", D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return false;
-    if (!mk(g_upMw, g_upMh, g_upFmtM, g_bTexM, "MV")) return false;
-    if (g_upDw && g_upDh) { if (!mk(g_upDw, g_upDh, g_upFmtD, g_bTexD, "深度")) return false; }
+    for (int i = 0; i < kBCompSlots; ++i) {
+        if (!mk(g_upMw, g_upMh, g_upFmtM, g_bTexM[i], "MV")) return false;
+        if (g_upDw && g_upDh) {
+            if (!mk(g_upDw, g_upDh, g_upFmtD, g_bTexD[i], "深度")) return false;
+        }
+    }
     g_bTexReady = true;
-    Log("BFORM-B: B 侧纹理就绪 | 色 %ux%u fmt=%d | MV %ux%u fmt=%d | 深度 %ux%u fmt=%d",
+    Log("BFORM-B: B 侧 3 槽纹理就绪 | 色 %ux%u fmt=%d | MV %ux%u fmt=%d | 深度 %ux%u fmt=%d",
         g_upW, g_upH, (int)g_upFmtC, g_upMw, g_upMh, (int)g_upFmtM, g_upDw, g_upDh, (int)g_upFmtD);
     return true;
 }
@@ -5318,8 +5547,8 @@ static void BformPublishDecodeIdentity(int slot) {
 
 // 记在 B 的命令列表上：共享 buffer 当前槽 → 三张本地纹理
 // ★ v4fix2：返回 bool（false = 本轮没有解出有效新帧：未开启 / 未就绪 / 令牌不匹配 / 资源失败）。
-static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot) {
-    if (!g_bformOn || !g_bformReady || !cl || !g_upBufW) return false;
+static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot) {
+    if (!g_bformOn || !g_bformReady || !cl || !g_upBufW || bSlot < 0 || bSlot >= kBCompSlots) return false;
     // 消费端令牌三字段校验（epoch + attempt + frame 下限），不匹配则本槽不消费。
     if (!UiTokenValid(slot)) {
         static int tv = 0;
@@ -5362,10 +5591,10 @@ static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot) {
     //    A 那边转成 COMMON 不代表 B 这边也在 COMMON。少了这句会读到非法状态（表现是极慢/异常）。
     Barrier(cl, g_upBufW.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     one(g_bTexC.Get(), g_upFmtC, g_upW, g_upH, g_upPitchC, g_upOffC);
-    if (g_upMw && g_upMh)
-        one(g_bTexM.Get(), g_upFmtM, g_upMw, g_upMh, g_upPitchM, g_upOffM);
-    if (g_upDw && g_upDh && g_bTexD)
-        one(g_bTexD.Get(), g_upFmtD, g_upDw, g_upDh, g_upPitchD, g_upOffD);
+    if (g_upMw && g_upMh && g_bTexM[bSlot])
+        one(g_bTexM[bSlot].Get(), g_upFmtM, g_upMw, g_upMh, g_upPitchM, g_upOffM);
+    if (g_upDw && g_upDh && g_bTexD[bSlot])
+        one(g_bTexD[bSlot].Get(), g_upFmtD, g_upDw, g_upDh, g_upPitchD, g_upOffD);
     Barrier(cl, g_upBufW.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 
     // ★ v4fix2：拷贝命令都排进 list 之后登记本轮身份 → 供出画闸门判定"这一次 Present 是不是新帧"
@@ -5380,32 +5609,32 @@ static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot) {
 // ★ 2026-10-31 N2：槽位解出的 MV → 共享纹理 W.vel
 //   为什么必须拷：W.vel 建的时候带 shared（核心要把它 import 到自己那条 Vulkan 设备上做原地采样），
 //   而 g_bTexM 是普通 DEFAULT 纹理、不能被 import ⇒ 只能抄一份。
-//   A 形态里同一拷贝的源是跨卡 buffer；B 形态下源换成槽位解出的 g_bTexM。
+//   将 B 槽位解出的 MV（g_bTexM）拷贝到共享纹理 W.vel（普通 DEFAULT 纹理，不可跨卡共享）。
 static bool BformSlotMvToShared(ID3D12GraphicsCommandList* cl, ID3D12Resource* velDst,
-                                D3D12_RESOURCE_STATES curDst) {
-    if (!cl || !velDst || !g_bTexM || !g_upMw || !g_upMh) return false;
+                                D3D12_RESOURCE_STATES curDst, int bSlot) {
+    if (!cl || !velDst || bSlot < 0 || bSlot >= kBCompSlots || !g_bTexM[bSlot] || !g_upMw || !g_upMh) return false;
     if (g_upMw != kNetW || g_upMh != kNetH) return false;         // 形状不一致就不拷（避免非法拷贝）
     if (g_upFmtM != DXGI_FORMAT_R16G16_FLOAT) return false;       // W.vel 固定 RG16F
-    Barrier(cl, g_bTexM.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barrier(cl, g_bTexM[bSlot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     Barrier(cl, velDst, curDst, D3D12_RESOURCE_STATE_COPY_DEST);
-    cl->CopyResource(velDst, g_bTexM.Get());
+    cl->CopyResource(velDst, g_bTexM[bSlot].Get());
     Barrier(cl, velDst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(cl, g_bTexM.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, g_bTexM[bSlot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     static int c = 0;
     if ((c++ % 300) == 0) Log("BFORM-B(NGX): 槽位MV已装进共享纹理 W.vel（第 %d 次）", c);
     return true;
 }
 
 static bool BformSlotDepthToShared(ID3D12GraphicsCommandList* cl, ID3D12Resource* depDst,
-                                   D3D12_RESOURCE_STATES curDst) {
-    if (!cl || !depDst || !g_bTexD || !g_upDw || !g_upDh) return false;
+                                   D3D12_RESOURCE_STATES curDst, int bSlot) {
+    if (!cl || !depDst || bSlot < 0 || bSlot >= kBCompSlots || !g_bTexD[bSlot] || !g_upDw || !g_upDh) return false;
     if (g_upDw != kNetW || g_upDh != kNetH) return false;
     if (g_upFmtD != DXGI_FORMAT_R32_FLOAT) return false;
-    Barrier(cl, g_bTexD.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barrier(cl, g_bTexD[bSlot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     Barrier(cl, depDst, curDst, D3D12_RESOURCE_STATE_COPY_DEST);
-    cl->CopyResource(depDst, g_bTexD.Get());
+    cl->CopyResource(depDst, g_bTexD[bSlot].Get());
     Barrier(cl, depDst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(cl, g_bTexD.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, g_bTexD[bSlot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     static int cd = 0;
     if ((cd++ % 300) == 0) Log("BFORM-B(NGX): 槽位深度已装进共享纹理 W.depth（第 %d 次）", cd);
     return true;
@@ -5867,7 +6096,7 @@ static ComPtr<ID3D12RootSignature> g_bRs;
 static ComPtr<ID3D12PipelineState> g_bPso;
 static ComPtr<ID3D12DescriptorHeap> g_bHeap;
 static UINT g_bInc = 0;
-static ComPtr<ID3D12Resource> g_bComp[2], g_bState;
+static ComPtr<ID3D12Resource> g_bComp[kBCompSlots], g_bState;
 static BlackRestorePipeline g_bBlackRestore;
 static BlackRestoreBindings g_bBlackRestoreBindings;
 static bool g_bStateCleared = false;
@@ -5879,11 +6108,13 @@ static DXGI_FORMAT BformCompFormat() {
     return DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
-// B heap: 0..5 input SRVs, 6=legacy PP UAV, 7=state, 8=F7 base, 9/10=compose UAVs.
+// B heap: 0..5 input SRVs, 6=legacy PP UAV, 7=state, 8=F7 base, 9..11=3-slot compose UAVs.
 static bool BformBEnsureComp(ID3D12Device* dev) {
     if (g_bCompReady) return true;
     if (!dev || !g_bformReady || !g_upW) return false;
-    if ((g_bComp[0] || g_bComp[1]) &&
+    bool hasAnyComp = false;
+    for (int i = 0; i < kBCompSlots; ++i) if (g_bComp[i]) hasAnyComp = true;
+    if (hasAnyComp &&
         (!WaitFenceBounded(g_worker.fe.Get(), g_worker.fv, kWorkerWaitMs) ||
          !WaitFenceBounded(g_bpFe.Get(), g_bpFv, kWorkerWaitMs))) {
         LogError("B composition rebuild blocked: old textures are still in use");
@@ -5957,7 +6188,7 @@ static bool BformBEnsureComp(ID3D12Device* dev) {
     if (!g_bHeap) {
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 11;  // separate descriptor locations for the two compose targets
+        hd.NumDescriptors = 9 + kBCompSlots;  // separate descriptor locations for the 3-slot compose targets
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_bHeap)))) { Log("BFORM-B: 合成堆失败"); return false; }
         g_bInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -5978,11 +6209,11 @@ static bool BformBEnsureComp(ID3D12Device* dev) {
     };
     const DXGI_FORMAT compFmt = BformCompFormat();
     const DXGI_FORMAT netFmt = (g_bHdrMode != 0) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-    ComPtr<ID3D12Resource> outputs[2], state;
+    ComPtr<ID3D12Resource> outputs[kBCompSlots], state;
     for (auto& output : outputs)
         if (!mkuav(g_upW, g_upH, compFmt, output, "输出")) return false;
     if (!mkuav(kNetW, kNetH, netFmt, state, "状态")) return false;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kBCompSlots; ++i) {
         g_bComp[i].Swap(outputs[i]);
         g_bCompStamp[i] = {};
     }
@@ -5991,7 +6222,7 @@ static bool BformBEnsureComp(ID3D12Device* dev) {
     D3D12_CPU_DESCRIPTOR_HANDLE c = g_bHeap->GetCPUDescriptorHandleForHeapStart();
     auto at = [&](int i) { D3D12_CPU_DESCRIPTOR_HANDLE h = c; h.ptr += (SIZE_T)i * g_bInc; return h; };
     { D3D12_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.Format = compFmt; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-      for (int i = 0; i < 2; ++i) dev->CreateUnorderedAccessView(g_bComp[i].Get(), nullptr, &ud, at(9 + i)); }
+      for (int i = 0; i < kBCompSlots; ++i) dev->CreateUnorderedAccessView(g_bComp[i].Get(), nullptr, &ud, at(9 + i)); }
     { D3D12_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.Format = netFmt; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
       dev->CreateUnorderedAccessView(g_bState.Get(), nullptr, &ud, at(7)); }
 
@@ -6005,7 +6236,7 @@ static bool BformBEnsureComp(ID3D12Device* dev) {
 static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot, bool rawUpstreamHdr) {
     const bool usePqFed = rawUpstreamHdr && g_bHdrMode == 2 && g_bDs1080Pq != nullptr;
     ID3D12Resource* fedTex = usePqFed ? g_bDs1080Pq.Get() : g_bDs1080.Get();
-    if (!g_bCompReady || !ansTex || !g_bTexC || !g_bTexM || !fedTex) return false;
+    if (!g_bCompReady || !ansTex || !g_bTexC || slot < 0 || slot >= kBCompSlots || !g_bTexM[slot] || !fedTex) return false;
     BtTrace("COMPOSE_RECORD", g_tlFrame, "compose",
             "iter=%ld dst=0x%llx input=0x%llx list=0x%llx slot=%d",
             g_tlIter, BtPtr(g_bComp[slot].Get()), BtPtr(ansTex), BtPtr(cl), slot);
@@ -6042,13 +6273,13 @@ static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex,
     };
     mksrv(g_bTexC.Get(), g_upFmtC, 0);
     mksrv(g_bTexC.Get(), g_upFmtC, 1);          // 占位
-    mksrv(g_bTexM.Get(), g_upFmtM, 2);
+    mksrv(g_bTexM[slot].Get(), g_upFmtM, 2);
     mksrv(fedTex, netFmt, 3);
     mksrv(ansTex, ansFmt, 4);
     mksrv(g_bTexC.Get(), g_upFmtC, 5);          // 占位
 
     Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Barrier(cl, g_bTexM.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Barrier(cl, g_bTexM[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, fedTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, ansTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -6098,7 +6329,7 @@ static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex,
     Barrier(cl, g_bState.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     Barrier(cl, fedTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     Barrier(cl, ansTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(cl, g_bTexM.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, g_bTexM[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 
     if ((g_bCompCnt++ % 300) == 0) Log("BFORM-B: 已合成第 %u 次（%ux%u）", g_bCompCnt, g_upW, g_upH);
@@ -6173,9 +6404,11 @@ static bool BformBEnsureUp(ID3D12Device* dev) {
     td.DepthOrArraySize = 1; td.MipLevels = 1;
     td.Format = upFmt; td.SampleDesc.Count = 1;
     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_bUp4k)))) {
-        Log("BFORM-B: UP 纹理失败"); return false;
+    for (int i = 0; i < kBCompSlots; ++i) {
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_bUp4k[i])))) {
+            Log("BFORM-B: UP 纹理失败 (slot %d)", i); return false;
+        }
     }
     g_bUpReady = true;
     Log("BFORM-B: 上采样就绪 | %ux%u -> %ux%u fmt=%d", g_upW, g_upH, g_outW, g_outH, (int)upFmt);
@@ -6262,7 +6495,7 @@ static void BformDiagEnqueue(Worker& W, ID3D12Resource* ans, int slot, bool upWr
     const int m = tick++ % 150;
     if (m != 0 && m != 1) return;   // 每 150 帧【连续采两帧】：用于"答案延迟"测量（第 2 帧比第 1 帧的喂入）
     if (!g_bCompReady || !g_bTexC || !g_bComp[slot] || !g_bDs1080 ||
-        (upWritten && (!g_bUpReady || !g_bUp4k))) {
+        (upWritten && (!g_bUpReady || !g_bUp4k[slot]))) {
         Log("DIAG4: 资源未就绪，跳过（comp=%d up=%d）", (int)g_bCompReady, (int)g_bUpReady);
         return;
     }
@@ -6304,7 +6537,7 @@ static void BformDiagEnqueue(Worker& W, ID3D12Resource* ans, int slot, bool upWr
     // ★ 2026-10-31：4K 后置模式不走上采样，g_bUp4k 停在 COMMON ——
     //   这里若按 NON_PIXEL_SHADER_RESOURCE 起跳就是非法转换（会掉设备），所以 4K 下跳过这一块。
     if (!g_bform4k && upWritten)
-        blk(3, g_bUp4k.Get(), oxs, oys, 3 * kDiagBlkBytes,
+        blk(3, g_bUp4k[slot].Get(), oxs, oys, 3 * kDiagBlkBytes,
             g_backendNgx ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     // ★ 第 5 块直接取【本帧的答案纹理 po / FastOut】：按实际纹理格式拷入（Fast 开启时为 R16G16B16A16_FLOAT）
     if (ans) blk(4, ans, sxs, sys, 4 * kDiagBlkBytes, D3D12_RESOURCE_STATE_COMMON);
@@ -6392,9 +6625,9 @@ static void BformDiagReadback(Worker& W) {
         W.processed.load(std::memory_order_relaxed), g_frame, g_bformStage, mN, mF, mA, mC, mU, mT, dAF, dAFprev, dCN, dUN, dTU, sC, sU, sT);
 }
 static bool BformBUpscale(ID3D12GraphicsCommandList* cl, int slot) {
-    if (!g_bUpReady || !g_bComp[slot]) return false;
+    if (!g_bUpReady || slot < 0 || slot >= kBCompSlots || !g_bComp[slot] || !g_bUp4k[slot]) return false;
     Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Barrier(cl, g_bUp4k.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    Barrier(cl, g_bUp4k[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     cl->SetComputeRootSignature(g_bUpRs.Get());
     cl->SetPipelineState(g_bUpPso.Get());
     {   // 描述符表：2=源 SRV，3=目标 UAV（与 DS 共用同一个堆）
@@ -6416,7 +6649,7 @@ static bool BformBUpscale(ID3D12GraphicsCommandList* cl, int slot) {
         };
         const DXGI_FORMAT upFmt = BformCompFormat();
         mkS(g_bComp[slot].Get(), upFmt, 2);
-        mkU(g_bUp4k.Get(), upFmt, 3);
+        mkU(g_bUp4k[slot].Get(), upFmt, 3);
         ID3D12DescriptorHeap* hs[] = { g_bAuxHeap.Get() };
         cl->SetDescriptorHeaps(1, hs);
         D3D12_GPU_DESCRIPTOR_HANDLE g = g_bAuxHeap->GetGPUDescriptorHandleForHeapStart();
@@ -6426,17 +6659,18 @@ static bool BformBUpscale(ID3D12GraphicsCommandList* cl, int slot) {
         cl->SetComputeRootDescriptorTable(1, g1);
     }
     cl->Dispatch((g_outW + 7) / 8, (g_outH + 7) / 8, 1);
-    Barrier(cl, g_bUp4k.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Barrier(cl, g_bUp4k[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     if (g_backendNgx)
-        Barrier(cl, g_bUp4k.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(cl, g_bUp4k[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     if ((g_bUpCnt++ % 300) == 0) Log("BFORM-B: 已上采样第 %u 次（%ux%u）", g_bUpCnt, g_outW, g_outH);
     return true;
 }
 
 static ID3D12Resource* BformPresentSrc(int slot, bool direct4k) {
+    if (slot < 0 || slot >= kBCompSlots) return nullptr;
     if (direct4k) return g_bCompReady ? g_bComp[slot].Get() : nullptr;
-    return g_bUp4k.Get();
+    return g_bUp4k[slot].Get();
 }
 
 // ---- B 形态 步骤6：B 侧出画（合成交换链 + DComp 视觉贴到游戏窗口上）----
@@ -6448,10 +6682,13 @@ static ComPtr<IDCompositionTarget> g_bpTarget;
 static ComPtr<IDCompositionVisual> g_bpVisual;
 static ComPtr<IDXGISwapChain3>     g_bpSc;
 static ComPtr<ID3D12CommandQueue>  g_bpQ;
-static ComPtr<ID3D12CommandAllocator> g_bpAl, g_bpAl2;
+static constexpr int kBpRingSlots = 8;
+static ComPtr<ID3D12CommandAllocator> g_bpAl[kBpRingSlots];
 static int g_bpAi = 0;
-static UINT64 g_bpAlFv[2] = {};
-static ComPtr<ID3D12GraphicsCommandList> g_bpCl, g_bpCl2;
+static UINT64 g_bpAlFv[kBpRingSlots] = {};
+static ComPtr<ID3D12GraphicsCommandList> g_bpCl[kBpRingSlots];
+static UINT   g_bpBufCount = 2;
+static DXGI_COLOR_SPACE_TYPE g_bpColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 static UINT   g_bpCnt = 0;
 static ComPtr<IDCompositionScaleTransform> g_bpScale;   // 覆盖层缩放（跟随窗口客户区）
 static UINT g_bpCw = 0, g_bpCh = 0;                     // 建立缩放时用的客户区尺寸
@@ -6460,17 +6697,21 @@ static double g_bpT0 = 0;
 static double g_bpSumMs = 0, g_bpMinMs = 1e9, g_bpMaxMs = 0;
 static int    g_bpShort = 0, g_bpLong = 0;   // <8ms（一刷新内出两帧）/ >25ms（漏帧）
 
-// 覆盖层可见性跟随 stage：stage>=6 显示 B 的输出；切回 A（stage<6）就把视觉内容清空。
-// 不这么做的话，切回 A 之后 DComp 会留一张冻结的 B 画面盖在游戏窗口上，看不到 A。
+// 覆盖层可见性跟随 B 状态：就绪后显示 B 输出；关闭或切直通时把 DComp 视觉清空，避免冻结画面遮挡游戏原生帧。
 // ★ v4 P17：函数签名不变，内部改成 desired/applied 状态机（原 static cur 缓存并入
 //   g_overlayDesired / g_overlayApplied）。好处：Commit 失败时 applied 不更新，
 //   下一次调用自动重试（设计 §11 B8：旧的"初始化/Commit 失败不重试"被解掉）。
 static void BformPresentShow(bool show) {
+    if (!show) {
+        // 任何路径主动卸载覆盖层时，同步清掉本代"已显示过"标记，防止 UiPrimeStep 因 shown==epoch 永久锁死无法自动恢复
+        InterlockedExchange(&g_ovGateShownEpoch, -1);
+    }
     InterlockedExchange(&g_overlayDesired, show ? 1 : 0);
     ApplyOverlay();
 }
 
 static bool BformResetWorkerResources() {
+    BformBpThreadStop();
     if (g_bpSyncBroken || !WaitFenceBounded(g_worker.fe.Get(), g_worker.fv, kWorkerWaitMs) ||
         !WaitFenceBounded(g_bpFe.Get(), g_bpFv, kWorkerWaitMs)) {
         LogError("B resource reset blocked: worker fence=%llu, present fence=%llu",
@@ -6485,8 +6726,13 @@ static bool BformResetWorkerResources() {
     InterlockedExchange(&g_overlayApplied, 0);
     g_bpReady = false; g_bpFailed = false; g_bpSyncBroken = false;
     g_bpScale.Reset(); g_bpVisual.Reset(); g_bpTarget.Reset(); g_bpDcomp.Reset();
-    g_bpSc.Reset(); g_bpQ.Reset(); g_bpAl.Reset(); g_bpAl2.Reset(); g_bpCl.Reset(); g_bpCl2.Reset(); g_bpFe.Reset();
+    g_bpSc.Reset(); g_bpQ.Reset();
+    for (int i = 0; i < kBpRingSlots; ++i) { g_bpAl[i].Reset(); g_bpCl[i].Reset(); g_bpAlFv[i] = 0; }
+    g_bpFe.Reset();
     ReleaseSRWLockExclusive(&g_ovLock);
+    BformFgQueueReset();
+    BformXeFgShutdown();
+    g_bHudOverlay.Reset();
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     VkStandaloneMenuResetB();
     g_vkBMenuFence = 0;
@@ -6498,15 +6744,21 @@ static bool BformResetWorkerResources() {
     g_vkBLastOccludedPresentCount.reset();
     g_vkBComposeFence.store(0, std::memory_order_release);
 #endif
-    g_bpFv = 0; g_bpAlFv[0] = g_bpAlFv[1] = 0; g_bpAi = 0;
+    g_bpFv = 0; g_bpAi = 0; g_bpBufCount = 2;
     g_bpFmt = DXGI_FORMAT_UNKNOWN;
     g_bOutHdrMode.store(0, std::memory_order_relaxed);
-    g_bTexReady = false; g_bTexC.Reset(); g_bTexM.Reset(); g_bTexD.Reset();
+    g_bTexReady = false; g_bTexC.Reset();
+    for (int i = 0; i < kBCompSlots; ++i) { g_bTexM[i].Reset(); g_bTexD[i].Reset(); }
     g_bDsReady = false; g_bDs1080.Reset(); g_bDs1080Pq.Reset();
-    g_bCompReady = false; g_bComp[0].Reset(); g_bComp[1].Reset(); g_bState.Reset(); g_bCompFailNgx = false;
-    g_bCompStamp[0] = {}; g_bCompStamp[1] = {};
+    g_bCompReady = false;
+    for (int i = 0; i < kBCompSlots; ++i) {
+        g_bComp[i].Reset(); g_bCompStamp[i] = {}; g_bUp4k[i].Reset();
+        g_bSlotPin[i].store(0, std::memory_order_relaxed);
+        g_bSlotFgFv[i] = 0;
+    }
+    g_bState.Reset(); g_bCompFailNgx = false;
     g_bBlackRestore.blockMean.Reset(); g_bBlackRestoreBindings = {};
-    g_bUpReady = false; g_bUp4k.Reset(); g_bUpComposeFv = 0; g_bUpLastPresentFv = 0;
+    g_bUpReady = false;
     Log("BFORM-HDR: B 侧资源已安全释放，等待按新 HDR 模式重建");
     return true;
 }
@@ -6537,57 +6789,96 @@ static bool BformPresentInit() {
         Log("BFORM-P: 按 LUID 找不到 B 适配器"); g_bpFailed = true; return false;
     }
 
-    // 自己的 DIRECT 队列（Present 必须在建链的那条队列上）
+    // 自己的 DIRECT 队列（Present 必须在建链的那条队列上）；按 Intel XeSS-FG 官方指南优先使用 HIGH 优先级
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    if (FAILED(g_worker.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_bpQ)))) { Log("BFORM-P: 建队列失败"); g_bpFailed = true; return false; }
-    if (FAILED(g_worker.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_bpAl)))) { g_bpFailed = true; return false; }
-    if (FAILED(g_worker.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_bpAl2)))) { g_bpFailed = true; return false; }
-    if (FAILED(g_worker.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_bpAl.Get(), nullptr, IID_PPV_ARGS(&g_bpCl)))) { g_bpFailed = true; return false; }
-    if (FAILED(g_bpCl->Close()) ||
-        FAILED(g_worker.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_bpAl2.Get(), nullptr, IID_PPV_ARGS(&g_bpCl2))) ||
-        FAILED(g_bpCl2->Close())) { g_bpFailed = true; return false; }
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+    if (FAILED(g_worker.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_bpQ)))) {
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        if (FAILED(g_worker.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_bpQ)))) { Log("BFORM-P: 建队列失败"); g_bpFailed = true; return false; }
+    }
+    Log("BFORM-P: 呈交队列优先级=%s", (qd.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH) ? "HIGH" : "NORMAL");
+    for (int i = 0; i < kBpRingSlots; ++i) {
+        if (FAILED(g_worker.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_bpAl[i])))) { g_bpFailed = true; return false; }
+        if (FAILED(g_worker.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_bpAl[i].Get(), nullptr, IID_PPV_ARGS(&g_bpCl[i])))) { g_bpFailed = true; return false; }
+        if (FAILED(g_bpCl[i]->Close())) { g_bpFailed = true; return false; }
+        g_bpAlFv[i] = 0;
+    }
     if (FAILED(g_worker.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_bpFe)))) { g_bpFailed = true; return false; }
 
+    // 可选外部覆盖文件 xess_proxy.xefg.txt（便于探针或高级用户指定初始倍率 2..6）
+    {
+        static bool xefgFileChecked = false;
+        if (!xefgFileChecked) {
+            xefgFileChecked = true;
+            std::string fp = ModuleDir() + "xess_proxy.xefg.txt";
+            FILE* f = nullptr;
+            if (fopen_s(&f, fp.c_str(), "r") == 0 && f) {
+                int mv = 0;
+                if (fscanf_s(f, "%d", &mv) == 1) {
+                    const int norm = BformNormalizeXeFgMult(mv);
+                    g_xefgMult.store(norm, std::memory_order_relaxed);
+                    Log("XeFG: 从 xess_proxy.xefg.txt 载入初始倍率 %d", norm);
+                }
+                fclose(f);
+            }
+        }
+    }
+
     // 合成交换链：按当前 HDR 形态匹配（HDR10 PQ 优先 R10G10B10A2+G2084_P2020；scRGB 优先 FP16+G10_P709）
+    // 启用 XeFG 多倍时 BufferCount 至少 max(6, M+2) 防止突发呈交队列饥饿与撕裂
+    const int initMult = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = g_outW; sd.Height = g_outH;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 2;
+    sd.BufferCount = (initMult >= 2) ? (UINT)std::clamp(initMult + 2, 6, kBpRingSlots) : 2u;
     sd.Scaling = DXGI_SCALING_STRETCH;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
     auto trySwap = [&](DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE cs) -> bool {
         sd.Format = fmt;
         ComPtr<IDXGISwapChain3> sc3;
         bool unwrappedOk = false;
-        {
-            DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
-            sdSmall.Width = 64;
-            sdSmall.Height = 64;
-            ComPtr<IDXGISwapChain1> sc1;
-            HRESULT hrSmall = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sdSmall, nullptr, &sc1);
-            if (SUCCEEDED(hrSmall) && sc1 && SUCCEEDED(sc1.As(&sc3)) && sc3) {
-                HRESULT hrRes = sc3->ResizeBuffers(sd.BufferCount, g_outW, g_outH, fmt, 0);
-                if (SUCCEEDED(hrRes)) {
-                    unwrappedOk = true;
-                    Log("BFORM-P: 合成交换链绕过包装创建 (64x64->%ux%u fmt=%d)", g_outW, g_outH, (int)fmt);
-                } else {
-                    sc3.Reset();
+        const DXGI_SWAP_EFFECT effects[2] = {
+            DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+        };
+        for (int ei = 0; ei < 2 && !sc3; ++ei) {
+            sd.SwapEffect = effects[ei];
+            {
+                DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
+                sdSmall.Width = 64;
+                sdSmall.Height = 64;
+                ComPtr<IDXGISwapChain1> sc1;
+                HRESULT hrSmall = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sdSmall, nullptr, &sc1);
+                if (SUCCEEDED(hrSmall) && sc1 && SUCCEEDED(sc1.As(&sc3)) && sc3) {
+                    HRESULT hrRes = sc3->ResizeBuffers(sd.BufferCount, g_outW, g_outH, fmt, 0);
+                    if (SUCCEEDED(hrRes)) {
+                        unwrappedOk = true;
+                        Log("BFORM-P: 合成交换链绕过包装创建 (64x64->%ux%u fmt=%d buf=%u %s)",
+                            g_outW, g_outH, (int)fmt, sd.BufferCount,
+                            (sd.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) ? "FLIP_DISCARD" : "FLIP_SEQUENTIAL");
+                    } else {
+                        sc3.Reset();
+                    }
+                }
+            }
+            if (!sc3) {
+                ComPtr<IDXGISwapChain1> sc1;
+                HRESULT hr = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sd, nullptr, &sc1);
+                if (SUCCEEDED(hr) && sc1 && SUCCEEDED(sc1.As(&sc3)) && sc3) {
+                    Log("BFORM-P: 合成交换链直接创建 (%ux%u fmt=%d buf=%u %s)",
+                        g_outW, g_outH, (int)fmt, sd.BufferCount,
+                        (sd.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) ? "FLIP_DISCARD" : "FLIP_SEQUENTIAL");
+                } else if (ei == 1) {
+                    Log("BFORM-P: CreateSwapChainForComposition 失败 fmt=%d hr=0x%08X", (int)fmt, (unsigned)hr);
+                    return false;
                 }
             }
         }
-        if (!sc3) {
-            ComPtr<IDXGISwapChain1> sc1;
-            HRESULT hr = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sd, nullptr, &sc1);
-            if (FAILED(hr) || !sc1) {
-                Log("BFORM-P: CreateSwapChainForComposition 失败 fmt=%d hr=0x%08X", (int)fmt, (unsigned)hr);
-                return false;
-            }
-            if (FAILED(sc1.As(&sc3)) || !sc3) return false;
-        }
+        if (!sc3) return false;
         (void)unwrappedOk;
         if (fmt != DXGI_FORMAT_B8G8R8A8_UNORM) {
             UINT sup = 0;
@@ -6605,6 +6896,8 @@ static bool BformPresentInit() {
             sc3->SetColorSpace1(cs);
         }
         g_bpSc = sc3;
+        g_bpBufCount = sd.BufferCount;
+        g_bpColorSpace = cs;
         return true;
     };
 
@@ -6723,11 +7016,15 @@ static void BformReportPresentFailure(const char* stage, HRESULT hr) {
     if (lost) NrHardFail(stage);
 }
 
+static std::atomic<uint32_t> g_bpStatPresSkip{0};
+
 // The present queue waits for the composition fence before reading the texture.
-static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
+static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcState,
+                                UINT64 waitWorkerFv, int slot, bool keepalive,
+                                UINT64* outPresentFv = nullptr) {
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     const UINT64 presentGate = g_vkBPresentGate.load(std::memory_order_acquire);
-    const LONG modeEpoch = g_bCompStamp[slot].modeEpoch;
+    const LONG modeEpoch = (slot >= 0 && slot < kBCompSlots) ? g_bCompStamp[slot].modeEpoch : InterlockedCompareExchange(&g_r28Epoch, 0, 0);
     const auto presentCurrent = [&] {
         return (presentGate & 1u) && presentGate == g_vkBPresentGate.load(std::memory_order_acquire) &&
                g_vkBVisible.load(std::memory_order_acquire) &&
@@ -6738,17 +7035,8 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     const ULONGLONG attemptAt = GetTickCount64();
     if (attemptAt < g_vkBPresentRetryAfter) return false;
 #endif
-    if (!g_bpReady || g_bpSyncBroken || !composeFv) return false;
+    if (!g_bpReady || g_bpSyncBroken || !src) return false;
     BformPresentRetarget();
-    const bool direct4k = g_bform4k;
-    if (g_backendNgx) {
-        const auto& stamp = g_bCompStamp[slot];
-        if (!UiGateAllowsNr() || !g_bformOn || stamp.uiEpoch != BformUiEpoch() ||
-            stamp.modeEpoch != InterlockedCompareExchange(&g_r28Epoch, 0, 0) || stamp.direct4k != direct4k ||
-            composeFv != stamp.composeFv || (!direct4k && composeFv != g_bUpComposeFv)) return false;
-    }
-    ID3D12Resource* src = BformPresentSrc(slot, direct4k);
-    if (!src) return false;
     UINT bi = g_bpSc->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> bb;
     const HRESULT bufferHr = g_bpSc->GetBuffer(bi, IID_PPV_ARGS(&bb));
@@ -6757,7 +7045,7 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
         return false;
     }
     if (bb->GetDesc().Format != src->GetDesc().Format) {
-        if (!direct4k) g_bCompReady = false;
+        if (!g_bform4k) g_bCompReady = false;
         return false;
     }
     const UINT64 done = g_bpFe->GetCompletedValue();
@@ -6772,26 +7060,27 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
         const HRESULT statsHr = g_bpSc->GetFrameStatistics(&stats);
         Log("VK-B: output tick=%llu game_frame=%d compose=%llu worker_done=%llu copy=%llu/%llu "
             "accepted=%llu display_count=%u display_refresh=%u stats_hr=0x%08lx",
-            attemptAt, g_tlFrame, composeFv, g_worker.fe->GetCompletedValue(), done, g_bpFv,
+            attemptAt, g_tlFrame, (unsigned long long)waitWorkerFv, g_worker.fe->GetCompletedValue(), done, g_bpFv,
             g_vkBPresented.load(std::memory_order_relaxed), stats.PresentCount,
             stats.PresentRefreshCount, (unsigned long)statsHr);
     }
-    if (g_bpFv > done) return false;
+    if (g_xefgMult.load(std::memory_order_relaxed) < 2 && g_bpFv > done) return false;
     if (g_menuOpen.load(std::memory_order_acquire) && g_vkBMenuFence > done) return false;
 #endif
-    int batch = g_bpAi ^ 1;
-    if (g_bpAlFv[batch] > done) batch ^= 1;
-    if (g_bpAlFv[batch] > done) return false;  // both lists in flight; no CPU wait or slot bookkeeping
-    ID3D12CommandAllocator* al = batch ? g_bpAl2.Get() : g_bpAl.Get();
-    ID3D12GraphicsCommandList* cl = batch ? g_bpCl2.Get() : g_bpCl.Get();
+    int batch = -1;
+    for (int k = 0; k < kBpRingSlots; ++k) {
+        const int cand = (g_bpAi + 1 + k) % kBpRingSlots;
+        if (g_bpAlFv[cand] <= done) { batch = cand; break; }
+    }
+    if (batch < 0) return false;  // all command allocators in flight
+    ID3D12CommandAllocator* al = g_bpAl[batch].Get();
+    ID3D12GraphicsCommandList* cl = g_bpCl[batch].Get();
     HRESULT commandHr = al->Reset();
     if (SUCCEEDED(commandHr)) commandHr = cl->Reset(al, nullptr);
     if (FAILED(commandHr)) {
         BformReportPresentFailure("reset present commands", commandHr);
         return false;
     }
-    const D3D12_RESOURCE_STATES srcState = (direct4k || g_backendNgx)
-        ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -6816,6 +7105,10 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     // The shared menu texture and CPU descriptors belong to the previous menu draw until its fence completes.
     const bool menuDrawn = g_vkBMenuFence <= done && VkStandaloneMenuDrawB(cl, bb.Get());
 #endif
+    if (g_hudOn.load(std::memory_order_relaxed)) {
+        const TwoRadeonHud::HudPayload hudPayload = BformBuildHudPayload(true, g_bOutHdrMode.load(std::memory_order_relaxed));
+        g_bHudOverlay.Draw(g_worker.dev.Get(), cl, bb.Get(), D3D12_RESOURCE_STATE_COMMON, batch, hudPayload);
+    }
     commandHr = cl->Close();
     if (FAILED(commandHr)) {
         BformReportPresentFailure("close present commands", commandHr);
@@ -6824,16 +7117,17 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (!presentCurrent()) return false;
 #endif
-    // GPU 侧同步（不占 CPU）：出画队列必须等主队列把上采样算完，否则可能拷到写了一半或上一帧的画面。
-    const UINT64 wcomp = g_worker.fe->GetCompletedValue();
-    const HRESULT waitHr = wcomp == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : g_bpQ->Wait(g_worker.fe.Get(), composeFv);
-    BtTrace("PRESENT_WAIT", g_tlFrame, "present",
-            "iter=%ld src=0x%llx wait_fence=0x%llx side=w wait_value=%llu wait_hr=0x%08lX sample=%llu sample_valid=%d slot=%d keepalive=%d",
-            g_tlIter, BtPtr(src), BtPtr(g_worker.fe.Get()), (unsigned long long)composeFv,
-            (unsigned long)waitHr, (unsigned long long)wcomp, wcomp != UINT64_MAX ? 1 : 0, slot, keepalive ? 1 : 0);
-    if (FAILED(waitHr)) {
-        BformReportPresentFailure("wait for composition", waitHr);
-        return false;
+    if (waitWorkerFv > 0) {
+        const UINT64 wcomp = g_worker.fe->GetCompletedValue();
+        const HRESULT waitHr = wcomp == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : g_bpQ->Wait(g_worker.fe.Get(), waitWorkerFv);
+        BtTrace("PRESENT_WAIT", g_tlFrame, "present",
+                "iter=%ld src=0x%llx wait_fence=0x%llx side=w wait_value=%llu wait_hr=0x%08lX sample=%llu sample_valid=%d slot=%d keepalive=%d",
+                g_tlIter, BtPtr(src), BtPtr(g_worker.fe.Get()), (unsigned long long)waitWorkerFv,
+                (unsigned long)waitHr, (unsigned long long)wcomp, wcomp != UINT64_MAX ? 1 : 0, slot, keepalive ? 1 : 0);
+        if (FAILED(waitHr)) {
+            BformReportPresentFailure("wait for composition", waitHr);
+            return false;
+        }
     }
     ID3D12CommandList* l[] = { cl };
     BtTrace("PRESENT_EXECUTE", g_tlFrame, "present",
@@ -6846,7 +7140,6 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
             "iter=%ld value=%llu hr=0x%08lX present_fence=0x%llx side=w",
             g_tlIter, (unsigned long long)presentFv, (unsigned long)sigHr, BtPtr(g_bpFe.Get()));
     if (FAILED(sigHr)) {
-        // Execute already submitted a read. Without a known fence its source must never be reused.
         g_bpSyncBroken = true;
         BformReportPresentFailure("signal present copy", sigHr);
         NrHardFail("B1: present copy submitted without a fence");
@@ -6855,11 +7148,13 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     g_bpFv = presentFv;
     g_bpAi = batch;
     g_bpAlFv[batch] = presentFv;
+    if (outPresentFv) *outPresentFv = presentFv;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (menuDrawn) g_vkBMenuFence = presentFv;
 #endif
-    if (direct4k) g_bCompStamp[slot].lastPresentFv = presentFv;
-    else if (g_backendNgx) g_bUpLastPresentFv = presentFv;
+    if (slot >= 0 && slot < kBCompSlots && presentFv > g_bCompStamp[slot].lastPresentFv) {
+        g_bCompStamp[slot].lastPresentFv = presentFv;
+    }
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     // The copy can already be in flight. Its fence still protects the source
     // even if focus changes or DXGI declines this presentation.
@@ -6898,7 +7193,14 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     }
     if (hrPres == S_OK && !presentCurrent()) return false;
 #else
-    const HRESULT hrPres = g_bpSc->Present(0, 0);
+    const UINT presFlags = (g_xefgMult.load(std::memory_order_relaxed) >= 2 && !keepalive)
+        ? DXGI_PRESENT_DO_NOT_WAIT : 0u;
+    const HRESULT hrPres = g_bpSc->Present(0, presFlags);
+    if (hrPres == DXGI_ERROR_WAS_STILL_DRAWING) {
+        g_bpStatPresSkip.fetch_add(1, std::memory_order_relaxed);
+        BtTrace("PRESENT_RETURN", g_tlFrame, "present", "iter=%ld hr=0x%08lX", g_tlIter, (unsigned long)hrPres);
+        return false;
+    }
 #endif
     if (hrPres == S_OK && !keepalive) {
         g_bOutputBypassed.store(false, std::memory_order_release);
@@ -6936,6 +7238,7 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     }
 
     if (hrPres != S_OK) return false;
+    g_hudOutFps.Tick();
     // 出画节奏统计：间隔不匀 = 肉眼"卡卡的"
     {
         static LARGE_INTEGER fq{};
@@ -6962,6 +7265,843 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
     return hrPres == S_OK;
 }
 
+static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
+    if (!g_bpReady || g_bpSyncBroken || slot < 0 || slot >= kBCompSlots) return false;
+    const BCompStamp& stamp = g_bCompStamp[slot];
+    if (!keepalive && (stamp.composeFv == 0 || stamp.composeFv != composeFv ||
+        stamp.uiEpoch != BformUiEpoch() ||
+        stamp.modeEpoch != InterlockedCompareExchange(&g_r28Epoch, 0, 0))) {
+        return false;
+    }
+    ID3D12Resource* src = BformPresentSrc(slot, stamp.direct4k);
+    if (!src) return false;
+    const bool ok = BformPresentTexture(src, D3D12_RESOURCE_STATE_COMMON, composeFv, slot, keepalive);
+    if (ok && !keepalive) {
+        const INT64 endQpc = TwoRadeonXeFg::BoundedPacer::NowQpc();
+        double cpuDeltaMs = 0.0;
+        if (stamp.hudStartQpc > 0 && endQpc > stamp.hudStartQpc) {
+            static LARGE_INTEGER fq{};
+            if (!fq.QuadPart) QueryPerformanceFrequency(&fq);
+            if (fq.QuadPart > 0)
+                cpuDeltaMs = (double)(endQpc - stamp.hudStartQpc) * 1000.0 / (double)fq.QuadPart;
+        }
+        // 1x 模式下 BformPresentTexture 是非阻塞 GPU 提交，需计入副卡 NR+合成真实耗时，避免低估，也不重复计入主卡渲染
+        const double estAddedMs = (std::max)(cpuDeltaMs, (double)g_worker.lastMs + 2.0);
+        g_hudAddLat.RecordMs(estAddedMs);
+    }
+    return ok;
+}
+
+static std::string BformExeDir() {
+    char p[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameA(nullptr, p, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return "";
+    std::string s(p, n);
+    size_t pos = s.find_last_of("\\/");
+    return (pos == std::string::npos) ? "" : s.substr(0, pos + 1);
+}
+
+static void BformEnsureBpBufferCount(int mult) {
+    if (!g_bpReady || !g_bpSc || !g_bpFe || g_bpSyncBroken) return;
+    const UINT wantBuf = (mult >= 2) ? (UINT)std::clamp(mult + 2, 6, kBpRingSlots) : 2u;
+    if (g_bpBufCount >= wantBuf) return;
+    if (!WaitFenceBounded(g_bpFe.Get(), g_bpFv, kWorkerWaitMs)) return;
+    const HRESULT hr = g_bpSc->ResizeBuffers(wantBuf, g_outW, g_outH, g_bpFmt, 0);
+    if (SUCCEEDED(hr)) {
+        g_bpSc->SetColorSpace1(g_bpColorSpace);
+        g_bpBufCount = wantBuf;
+        Log("XeFG: 合成交换链动态扩容 BufferCount=%u (%ux%u fmt=%d)",
+            g_bpBufCount, g_outW, g_outH, (int)g_bpFmt);
+    } else {
+        LogWarn("XeFG: 合成交换链扩容 BufferCount=%u 失败 hr=0x%08lX（维持 %u）",
+                wantBuf, (unsigned long)hr, g_bpBufCount);
+    }
+}
+
+static TwoRadeonXeFg::Engine g_xefgEngine;
+static void BformXeFgShutdown() { g_xefgEngine.Shutdown(); }
+
+static TwoRadeonHud::HudPayload BformBuildHudPayload(bool bFormActive, int hdrMode,
+                                                      UINT outWOverride, UINT outHOverride) {
+    TwoRadeonHud::HudPayload p{};
+    p.corner = std::clamp(g_hudCorner.load(std::memory_order_relaxed), 0, 3);
+    p.scale  = std::clamp(g_hudScale.load(std::memory_order_relaxed), 0.6f, 2.0f);
+    p.hdrMode = hdrMode;
+
+    const bool detail = g_hudDetail.load(std::memory_order_relaxed);
+    const int mult = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
+    const double inFps  = g_hudInFps.Fps();
+    const double outFps = bFormActive ? g_hudOutFps.Fps() : inFps;
+    const double outMs  = bFormActive ? g_hudOutFps.FrameMs() : g_hudInFps.FrameMs();
+    const double inMs   = (inFps > 0.5) ? (1000.0 / inFps) : g_hudInFps.FrameMs();
+    const double addLat = bFormActive ? g_hudAddLat.Ms() : 0.0;
+    const double estPcl = (inMs > 0.1) ? (inMs * 1.25 + addLat) : addLat;
+
+    const TwoRadeonXeFg::StatusCode fgSt = g_xefgEngine.GetStatus();
+    const bool fgActive = (bFormActive && mult >= 2 && fgSt == TwoRadeonXeFg::StatusCode::Active);
+    p.accentRgba = bFormActive ? (fgActive ? 0xFF5CE67Au : 0xFFE6C832u) : 0xFF8899AAu;
+
+    auto addLine = [&](uint32_t col, const char* fmt, ...) {
+        if (p.lineCount >= TwoRadeonHud::HudPayload::kMaxLines) return;
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(p.lines[p.lineCount].text, sizeof(p.lines[p.lineCount].text), fmt, ap);
+        va_end(ap);
+        p.lines[p.lineCount].rgba = col;
+        ++p.lineCount;
+    };
+
+    const char* fgShort = "OFF";
+    char fgTag[32] = "OFF";
+    if (mult >= 2) {
+        if (fgSt == TwoRadeonXeFg::StatusCode::Active) { snprintf(fgTag, sizeof(fgTag), "%dx", mult); fgShort = fgTag; }
+        else if (fgSt == TwoRadeonXeFg::StatusCode::ScrgbGated) fgShort = "scRGB->1x";
+        else if (fgSt == TwoRadeonXeFg::StatusCode::MissingDll) fgShort = "NoDLL";
+        else { snprintf(fgTag, sizeof(fgTag), "%dx(Wait)", mult); fgShort = fgTag; }
+    }
+
+    if (!detail) {
+        if (bFormActive && mult >= 2) {
+            addLine(0xFF78FF96u, "FPS %.0f -> %.0f (XeFG %s)", inFps, outFps, fgShort);
+        } else {
+            addLine(0xFFFFFFFFu, "FPS %.0f | NR %s", outFps, bFormActive ? "ON" : "OFF");
+        }
+        addLine(0xFFD0DCE8u, "PCL ~%.1fms | NR:%s FG:%s", estPcl, bFormActive ? "B" : "OFF", fgShort);
+    } else {
+        addLine(0xFF78FF96u, "OUT %.1f FPS (%.1fms) | IN %.1f FPS", outFps, outMs, inFps);
+        addLine(0xFFFFD878u, "PCL ~%.1fms (B+FG +%.1fms)", estPcl, addLat);
+        addLine(0xFFE8F0F8u, "NR: %s | GPU-B %.1fms | XeFG: %s",
+                bFormActive ? "ON(B)" : "OFF", g_worker.lastMs, fgShort);
+        const char* hdrName = (hdrMode == 2) ? "HDR10" : (hdrMode == 1 ? "scRGB" : "SDR");
+        const UINT dispW = g_outW ? g_outW : outWOverride;
+        const UINT dispH = g_outH ? g_outH : outHOverride;
+        addLine(0xFFB8C8D8u, "OUT %ux%u %s | NET %ux%u", dispW, dispH, hdrName, (UINT)kNetW, (UINT)kNetH);
+        const std::string kHud = TwoRadeonNrKeyName(g_hotkeys.hudVk.load(std::memory_order_relaxed));
+        const std::string kDet = TwoRadeonNrKeyName(g_hotkeys.hudDetailVk.load(std::memory_order_relaxed));
+        addLine(0xFF8898A8u, "[%s] HUD  [%s] Detail", kHud.c_str(), kDet.c_str());
+    }
+    return p;
+}
+
+// ---- Two-Thread Decoupled Ping-Pong XeFG Architecture ----
+//   Thread 1 (g_fgGenThread): owns g_fgQ / g_fgFe + Ping-Pong output trays [0, 1]. NEVER sleeps!
+//     Receives real frames from WorkerMain (4-slot FIFO), computes XeFG (N -> N+1) into the free tray
+//     with GPU-side Wait(W.fe), measures exact genDoneSec, and pushes a PresentPacket to PresentThread.
+//   Thread 2 (g_bpPresThread): owns g_bpQ / g_bpSc / g_bpFe exclusively. NEVER waits for NR or XeFG!
+//     Schedules N, N.1, ..., N.(M-1) at unified (its_moment + delay) using PhaseClock + MomentDelayPacer,
+//     immediately unpins N's slot after presenting N, and returns the Ping-Pong tray to GenThread.
+
+struct BformFgJob {
+    int slot = -1;
+    UINT64 composeFv = 0;
+    int mult = 0;
+};
+
+struct BformPresPacket {
+    bool isPassthrough = false;
+    uint32_t setIdx = 0;       // Ping-Pong tray index (0 or 1), valid when !isPassthrough
+    int realSlot = -1;         // slot of frame N (pinned until PresentThread presents N)
+    ID3D12Resource* realColor = nullptr;
+    UINT64 waitWorkerFv = 0;   // only for passthrough
+    uint32_t numInterp = 0;
+    int mult = 1;
+    double m0Sec = 0.0;        // logical moment M(N)
+    double m1Sec = 0.0;        // logical moment M(N+1)
+    double prevArrivalSec = 0.0;
+    int64_t prevArrivalQpc = 0;
+    int64_t hudStartQpc = 0;   // 副卡认领该帧（xferFe 已完成）的 QPC，用于准确测量 B+FG 附加延迟
+    double genDoneSec = 0.0;
+    double genWaitMs = 0.0;    // wall-clock wait(NR+XeFG) for diagnostics
+    UINT uiEpoch = 0;
+    LONG modeEpoch = 0;
+};
+
+static TwoRadeonXeFg::PhaseClock g_fgPhaseClock;
+static TwoRadeonXeFg::MomentDelayPacer g_presPacer;
+static double g_presLastOutSec = 0.0;
+
+// GenThread queue & state
+static std::mutex g_fgMtx;
+static std::condition_variable g_fgCv;
+static std::condition_variable g_fgDoneCv;
+static std::thread g_fgGenThread;
+static bool g_fgRunning = false;
+static bool g_fgStopFlag = false;
+static bool g_fgBusy = false;
+static BformFgJob g_fgJobRing[4]{};
+static int g_fgJobHead = 0, g_fgJobTail = 0, g_fgJobCount = 0;
+
+// PresentThread queue & Ping-Pong tray handoff
+static std::mutex g_presMtx;
+static std::condition_variable g_presCv;
+static std::condition_variable g_presDoneCv;
+static std::condition_variable g_presTrayCv;
+static std::thread g_bpPresThread;
+static bool g_presRunning = false;
+static bool g_presStopFlag = false;
+static bool g_presBusy = false;
+static bool g_presTrayBusy[2]{ false, false };
+static UINT64 g_presTrayBpFv[2]{ 0, 0 };
+static BformPresPacket g_presRing[4]{};
+static int g_presHead = 0, g_presTail = 0, g_presCount = 0;
+
+static std::atomic<bool> g_bpAbort{false};
+
+// GenThread previous-real-frame tracking
+static int g_fgPrevSlot = -1;
+static BCompStamp g_fgPrevStamp{};
+static double g_fgPrevMomentSec = 0.0;
+static double g_fgPrevArrivalSec = 0.0;
+static bool g_fgPrevValid = false;
+static uint32_t g_fgNextTray = 0;
+
+// Diagnostics (reset every 150 batches)
+static std::atomic<uint32_t> g_bpStatRun{0}, g_bpStatSkipDisc{0}, g_bpStatSkipGuide{0}, g_bpStatSkipExec{0};
+static double g_bpStatGenWaitSum = 0.0, g_bpStatPresCallSum = 0.0;
+static uint32_t g_bpStatGenWaitN = 0, g_bpStatPresCallN = 0;
+
+static void BformFgQueueReset() {
+    if (g_fgFe && g_fgFv > 0) {
+        WaitFenceBounded(g_fgFe.Get(), g_fgFv, kWorkerWaitMs);
+    }
+    g_fgQ.Reset();
+    g_fgFe.Reset();
+    for (int i = 0; i < kFgRingSlots; ++i) {
+        g_fgAl[i].Reset();
+        g_fgCl[i].Reset();
+        g_fgAlFv[i] = 0;
+    }
+    g_fgFv = 0;
+    g_fgAi = 0;
+}
+
+static bool BformEnsureFgQueue() {
+    if (g_fgQ && g_fgFe) return true;
+    if (!g_worker.dev) return false;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (FAILED(g_worker.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_fgQ)))) return false;
+    for (int i = 0; i < kFgRingSlots; ++i) {
+        if (FAILED(g_worker.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_fgAl[i])))) return false;
+        if (FAILED(g_worker.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_fgAl[i].Get(), nullptr, IID_PPV_ARGS(&g_fgCl[i])))) return false;
+        if (FAILED(g_fgCl[i]->Close())) return false;
+        g_fgAlFv[i] = 0;
+    }
+    if (FAILED(g_worker.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fgFe)))) return false;
+    g_fgFv = 0;
+    g_fgAi = 0;
+    return true;
+}
+
+static bool BformFgWaitAllocator(int& outIdx) {
+    outIdx = -1;
+    if (!g_fgFe) return false;
+    const UINT64 done = g_fgFe->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    for (int k = 0; k < kFgRingSlots; ++k) {
+        const int cand = (g_fgAi + 1 + k) % kFgRingSlots;
+        if (g_fgAlFv[cand] <= done) { outIdx = cand; return true; }
+    }
+    int oldest = 0;
+    for (int k = 1; k < kFgRingSlots; ++k) {
+        if (g_fgAlFv[k] < g_fgAlFv[oldest]) oldest = k;
+    }
+    if (!WaitFenceBounded(g_fgFe.Get(), g_fgAlFv[oldest], 500)) return false;
+    outIdx = oldest;
+    return true;
+}
+
+static void BformXeFgStatusText(char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    const int mult = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
+    if (mult < 2) {
+        snprintf(out, cap, "状态: 已关闭 (1x 原生直出)");
+        return;
+    }
+    g_xefgEngine.FormatStatus(out, cap, mult);
+}
+
+static void BformPushPresPacket(const BformPresPacket& pkt) {
+    std::lock_guard<std::mutex> lk(g_presMtx);
+    if (g_presCount >= 4) {
+        // Drop oldest packet cleanly (unpin its slot & release its tray)
+        const BformPresPacket& old = g_presRing[g_presHead];
+        if (old.realSlot >= 0 && old.realSlot < kBCompSlots)
+            g_bSlotPin[old.realSlot].fetch_sub(1, std::memory_order_release);
+        if (!old.isPassthrough && old.setIdx < 2) {
+            g_presTrayBusy[old.setIdx] = false;
+            g_presTrayCv.notify_all();
+        }
+        g_presHead = (g_presHead + 1) & 3;
+        --g_presCount;
+    }
+    g_presRing[g_presTail] = pkt;
+    g_presTail = (g_presTail + 1) & 3;
+    ++g_presCount;
+    g_presPendingCount.store(g_presCount, std::memory_order_release);
+    g_presCv.notify_one();
+}
+
+static void BformFgProcessJob(const BformFgJob& job) {
+    if (!g_bpReady || g_bpSyncBroken || job.slot < 0 || job.slot >= kBCompSlots) return;
+    const int curSlot = job.slot;
+    const BCompStamp cur = g_bCompStamp[curSlot];
+    const auto stillValid = [&]() -> bool {
+        return !g_fgStopFlag && !g_bpAbort.load(std::memory_order_acquire) &&
+               UiGateAllowsNr() && g_bformOn && g_bpReady && !g_bpSyncBroken &&
+               cur.composeFv != 0 && cur.composeFv == job.composeFv &&
+               cur.uiEpoch == BformUiEpoch() &&
+               cur.modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0);
+    };
+    if (!stillValid()) return;
+
+    const int mult = BformNormalizeXeFgMult(job.mult);
+    ID3D12Resource* curColor = BformPresentSrc(curSlot, cur.direct4k);
+    if (!curColor) return;
+
+    const double curArrivalSec = g_presPacer.QpcToSec(cur.srcArrivalQpc);
+    const int64_t frameDelta = cur.realFrameId - g_fgPrevStamp.realFrameId;
+    const bool isContinuous =
+        g_fgPrevValid &&
+        g_fgPrevSlot >= 0 && g_fgPrevSlot < kBCompSlots && g_fgPrevSlot != curSlot &&
+        cur.uiEpoch == g_fgPrevStamp.uiEpoch &&
+        cur.modeEpoch == g_fgPrevStamp.modeEpoch &&
+        frameDelta == 1 &&
+        (curArrivalSec - g_fgPrevArrivalSec) > 0.0005 &&
+        (curArrivalSec - g_fgPrevArrivalSec) < 0.25;
+
+    const bool evenPacing = g_xefgEvenPacing.load(std::memory_order_relaxed);
+    const double curMomentSec = g_fgPhaseClock.Filter(curArrivalSec, !isContinuous, evenPacing);
+
+    auto pushPassthrough = [&]() {
+        g_bSlotPin[curSlot].fetch_add(1, std::memory_order_acq_rel);
+        BformPresPacket pkt{};
+        pkt.isPassthrough = true;
+        pkt.realSlot = curSlot;
+        pkt.realColor = curColor;
+        pkt.waitWorkerFv = job.composeFv;
+        pkt.prevArrivalSec = curArrivalSec;
+        pkt.prevArrivalQpc = cur.srcArrivalQpc;
+        pkt.hudStartQpc = cur.hudStartQpc;
+        pkt.uiEpoch = cur.uiEpoch;
+        pkt.modeEpoch = cur.modeEpoch;
+        BformPushPresPacket(pkt);
+    };
+
+    if (mult < 2) {
+        g_fgPrevValid = false;
+        pushPassthrough();
+        return;
+    }
+
+    bool pushedXeFg = false;
+    const uint32_t numInterp = (uint32_t)(mult - 1);
+
+    if (!isContinuous) {
+        g_bpStatSkipDisc.fetch_add(1, std::memory_order_relaxed);
+    } else if (!cur.mvOk || !cur.depOk) {
+        g_bpStatSkipGuide.fetch_add(1, std::memory_order_relaxed);
+    } else if (BformEnsureFgQueue()) {
+        const int prevSlot = g_fgPrevSlot;
+        const BCompStamp prev = g_fgPrevStamp;
+        ID3D12Resource* prevColor = BformPresentSrc(prevSlot, prev.direct4k);
+        ID3D12Resource* prevDepth = g_bTexD[prevSlot].Get();
+        ID3D12Resource* prevMv = g_bTexM[prevSlot].Get();
+        ID3D12Resource* curDepth = g_bTexD[curSlot].Get();
+        ID3D12Resource* curMv = g_bTexM[curSlot].Get();
+
+        if (prev.composeFv != 0 && prev.mvOk && prev.depOk &&
+            prevColor && prevDepth && prevMv && curDepth && curMv) {
+            g_xefgEngine.SetLogger([](const char* msg) { Log("%s", msg); });
+            const D3D12_RESOURCE_DESC cd = curColor->GetDesc();
+            if (g_xefgEngine.EnsureReady(g_worker.dev.Get(), (uint32_t)cd.Width, (uint32_t)cd.Height,
+                                         cd.Format, cur.depInv)) {
+                // Acquire free Ping-Pong output tray (0 or 1)
+                const uint32_t setIdx = (g_fgNextTray++) & 1u;
+                UINT64 trayBpFv = 0;
+                {
+                    std::unique_lock<std::mutex> lk(g_presMtx);
+                    g_presTrayCv.wait_for(lk, std::chrono::milliseconds(120), [&] {
+                        return g_fgStopFlag || g_bpAbort.load(std::memory_order_acquire) || !g_presTrayBusy[setIdx];
+                    });
+                    if (g_fgStopFlag || g_bpAbort.load(std::memory_order_acquire) || g_presTrayBusy[setIdx]) {
+                        g_bpStatSkipExec.fetch_add(1, std::memory_order_relaxed);
+                        goto after_xefg;
+                    }
+                    trayBpFv = g_presTrayBpFv[setIdx];
+                    g_presTrayBusy[setIdx] = true;
+                }
+
+                // Pin prevSlot & curSlot while XeFG GPU work reads them
+                g_bSlotPin[prevSlot].fetch_add(1, std::memory_order_acq_rel);
+                g_bSlotPin[curSlot].fetch_add(1, std::memory_order_acq_rel);
+
+                int fgBatch = -1;
+                bool okSubmit = false;
+                UINT64 execFv = 0;
+                const double tGenStart = g_presPacer.NowSec();
+
+                if (BformFgWaitAllocator(fgBatch)) {
+                    ID3D12CommandAllocator* al = g_fgAl[fgBatch].Get();
+                    ID3D12GraphicsCommandList* cl = g_fgCl[fgBatch].Get();
+                    HRESULT hr = al->Reset();
+                    if (SUCCEEDED(hr)) hr = cl->Reset(al, nullptr);
+                    if (SUCCEEDED(hr)) {
+                        const D3D12_RESOURCE_DESC pdd = prevDepth->GetDesc();
+                        const D3D12_RESOURCE_DESC pmd = prevMv->GetDesc();
+                        const D3D12_RESOURCE_DESC cdd = curDepth->GetDesc();
+                        const D3D12_RESOURCE_DESC cmd = curMv->GetDesc();
+
+                        auto toPxScale = [](float uvScale, UINT dim) -> float {
+                            const float base = (std::isfinite(uvScale) && fabsf(uvScale) > 1e-6f) ? uvScale : 1.0f;
+                            return base * (float)(dim ? dim : 1u);
+                        };
+                        const float frameMs = (float)std::clamp(g_fgPhaseClock.EveryMs(), 2.0, 200.0);
+
+                        TwoRadeonXeFg::FrameInput prevIn{};
+                        prevIn.color = prevColor; prevIn.depth = prevDepth; prevIn.mv = prevMv;
+                        prevIn.colorW = (uint32_t)cd.Width; prevIn.colorH = (uint32_t)cd.Height;
+                        prevIn.depthW = (uint32_t)pdd.Width; prevIn.depthH = pdd.Height;
+                        prevIn.mvW = (uint32_t)pmd.Width; prevIn.mvH = pmd.Height;
+                        prevIn.jx = prev.jx; prevIn.jy = prev.jy;
+                        prevIn.mvScaleX = toPxScale(prev.mvScaleX, (UINT)pmd.Width);
+                        prevIn.mvScaleY = toPxScale(prev.mvScaleY, pmd.Height);
+                        prevIn.frameRenderTimeMs = frameMs;
+
+                        TwoRadeonXeFg::FrameInput nextIn{};
+                        nextIn.color = curColor; nextIn.depth = curDepth; nextIn.mv = curMv;
+                        nextIn.colorW = (uint32_t)cd.Width; nextIn.colorH = (uint32_t)cd.Height;
+                        nextIn.depthW = (uint32_t)cdd.Width; nextIn.depthH = cdd.Height;
+                        nextIn.mvW = (uint32_t)cmd.Width; nextIn.mvH = cmd.Height;
+                        nextIn.jx = cur.jx; nextIn.jy = cur.jy;
+                        nextIn.mvScaleX = toPxScale(cur.mvScaleX, (UINT)cmd.Width);
+                        nextIn.mvScaleY = toPxScale(cur.mvScaleY, cmd.Height);
+                        nextIn.frameRenderTimeMs = frameMs;
+
+                        bool allOk = true;
+                        for (uint32_t fi = 1; fi <= numInterp; ++fi) {
+                            if (!g_xefgEngine.RecordInterpolateOne(cl, prevIn, nextIn, setIdx, fi, numInterp, false)) {
+                                allOk = false;
+                                break;
+                            }
+                        }
+                        if (allOk && SUCCEEDED(cl->Close())) {
+                            const UINT64 waitFv = (job.composeFv >= prev.composeFv) ? job.composeFv : prev.composeFv;
+                            if (waitFv > 0 && g_worker.fe) {
+                                g_fgQ->Wait(g_worker.fe.Get(), waitFv);
+                            }
+                            if (trayBpFv > 0 && g_bpFe) {
+                                g_fgQ->Wait(g_bpFe.Get(), trayBpFv);
+                            }
+                            ID3D12CommandList* lists[] = { cl };
+                            g_fgQ->ExecuteCommandLists(1, lists);
+                            execFv = g_fgFv + 1;
+                            if (SUCCEEDED(g_fgQ->Signal(g_fgFe.Get(), execFv))) {
+                                g_fgFv = execFv;
+                                g_fgAi = fgBatch;
+                                g_fgAlFv[fgBatch] = execFv;
+                                if (execFv > g_bSlotFgFv[prevSlot]) g_bSlotFgFv[prevSlot] = execFv;
+                                if (execFv > g_bSlotFgFv[curSlot])  g_bSlotFgFv[curSlot]  = execFv;
+                                okSubmit = true;
+                            }
+                        }
+                    }
+                }
+
+                if (okSubmit && execFv > 0) {
+                    WaitFenceBounded(g_fgFe.Get(), execFv, 120);
+                    const double genDoneSec = g_presPacer.NowSec();
+                    // curSlot is no longer needed until the next pair; prevSlot stays pinned for PresentThread's N frame!
+                    g_bSlotPin[curSlot].fetch_sub(1, std::memory_order_release);
+
+                    BformPresPacket pkt{};
+                    pkt.isPassthrough = false;
+                    pkt.setIdx = setIdx;
+                    pkt.realSlot = prevSlot;
+                    pkt.realColor = prevColor;
+                    pkt.numInterp = numInterp;
+                    pkt.mult = mult;
+                    pkt.m0Sec = g_fgPrevMomentSec;
+                    pkt.m1Sec = curMomentSec;
+                    pkt.prevArrivalSec = g_fgPrevArrivalSec;
+                    pkt.prevArrivalQpc = prev.srcArrivalQpc;
+                    pkt.hudStartQpc = prev.hudStartQpc;
+                    pkt.genDoneSec = genDoneSec;
+                    pkt.genWaitMs = (genDoneSec - tGenStart) * 1000.0;
+                    pkt.uiEpoch = cur.uiEpoch;
+                    pkt.modeEpoch = cur.modeEpoch;
+                    BformPushPresPacket(pkt);
+                    {
+                        static LONG s_lastReclaim = 0;
+                        const LONG curReclaim = InterlockedCompareExchange(&g_r28CntReclaimReady, 0, 0);
+                        const bool hadDrop = (curReclaim != s_lastReclaim);
+                        s_lastReclaim = curReclaim;
+                        const auto tm = Timing::Get();
+                        g_gameFpsLimiter.UpdateAutoBudget(g_worker.lastMs, tm.perReal, pkt.genWaitMs,
+                                                          g_fgJobPending.load(std::memory_order_relaxed), hadDrop);
+                    }
+                    pushedXeFg = true;
+                } else {
+                    g_bSlotPin[prevSlot].fetch_sub(1, std::memory_order_release);
+                    g_bSlotPin[curSlot].fetch_sub(1, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(g_presMtx);
+                        g_presTrayBusy[setIdx] = false;
+                    }
+                    g_presTrayCv.notify_all();
+                    g_bpStatSkipExec.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                g_bpStatSkipExec.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            g_bpStatSkipGuide.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        g_bpStatSkipExec.fetch_add(1, std::memory_order_relaxed);
+    }
+
+after_xefg:
+    if (!pushedXeFg) {
+        pushPassthrough();
+    }
+
+    // Keep curSlot pinned as the next pair's prevSlot (swap pin from old prevSlot -> curSlot)
+    if (g_fgPrevValid && g_fgPrevSlot >= 0 && g_fgPrevSlot < kBCompSlots) {
+        g_bSlotPin[g_fgPrevSlot].fetch_sub(1, std::memory_order_release);
+    }
+    g_bSlotPin[curSlot].fetch_add(1, std::memory_order_acq_rel);
+    g_fgPrevSlot = curSlot;
+    g_fgPrevStamp = cur;
+    g_fgPrevMomentSec = curMomentSec;
+    g_fgPrevArrivalSec = curArrivalSec;
+    g_fgPrevValid = true;
+}
+
+static void BformPresProcessPacket(const BformPresPacket& pkt) {
+    auto releaseResources = [&](bool unpinSlot) {
+        if (unpinSlot && pkt.realSlot >= 0 && pkt.realSlot < kBCompSlots) {
+            g_bSlotPin[pkt.realSlot].fetch_sub(1, std::memory_order_release);
+        }
+        if (!pkt.isPassthrough && pkt.setIdx < 2) {
+            {
+                std::lock_guard<std::mutex> lk(g_presMtx);
+                g_presTrayBpFv[pkt.setIdx] = g_bpFv;
+                g_presTrayBusy[pkt.setIdx] = false;
+            }
+            g_presTrayCv.notify_all();
+        }
+    };
+
+    const auto stillValid = [&]() -> bool {
+        return !g_presStopFlag && !g_bpAbort.load(std::memory_order_acquire) &&
+               UiGateAllowsNr() && g_bformOn && g_bpReady && !g_bpSyncBroken &&
+               pkt.uiEpoch == BformUiEpoch() &&
+               pkt.modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0);
+    };
+    if (!stillValid()) {
+        releaseResources(true);
+        return;
+    }
+
+    if (pkt.isPassthrough) {
+        // 单次断帧直出不再清空 g_presPacer 或 g_presLastOutSec，避免把已学好的 delay 归零诱发 0.2ms 砸盘死循环
+        if (pkt.realColor) {
+            if (g_presLastOutSec > 0.0) {
+                g_presPacer.WaitUntilSec(g_presLastOutSec + 0.002, g_bpAbort);
+            }
+            const double t0 = g_presPacer.NowSec();
+            if (BformPresentTexture(pkt.realColor, D3D12_RESOURCE_STATE_COMMON, pkt.waitWorkerFv, pkt.realSlot, false)) {
+                const INT64 endQpc = TwoRadeonXeFg::BoundedPacer::NowQpc();
+                double cpuDeltaMs = 0.0;
+                if (pkt.hudStartQpc > 0 && endQpc > pkt.hudStartQpc) {
+                    static LARGE_INTEGER fq{};
+                    if (!fq.QuadPart) QueryPerformanceFrequency(&fq);
+                    if (fq.QuadPart > 0)
+                        cpuDeltaMs = (double)(endQpc - pkt.hudStartQpc) * 1000.0 / (double)fq.QuadPart;
+                }
+                g_hudAddLat.RecordMs((std::max)(cpuDeltaMs, (double)g_worker.lastMs + 2.0));
+            }
+            const double t1 = g_presPacer.NowSec();
+            g_presLastOutSec = t0;
+            g_bpStatPresCallSum += (t1 - t0) * 1000.0;
+            ++g_bpStatPresCallN;
+        }
+        releaseResources(true);
+        return;
+    }
+
+    BformEnsureBpBufferCount(pkt.mult);
+
+    const int qt = std::clamp(g_xefgQueueTarget.load(std::memory_order_relaxed), 0, 2);
+    const double delaySec = g_presPacer.UpdateDelay(
+        pkt.m0Sec, pkt.m1Sec, pkt.prevArrivalSec, pkt.genDoneSec, pkt.mult, qt);
+    const double spanSec = (std::max)(0.002, pkt.m1Sec - pkt.m0Sec);
+    const double stepSec = spanSec / (double)(std::max)(pkt.mult, 1);
+    const double minGapSec = stepSec * 0.35; // gentle anti-0.2ms-burst floor anchored to Present START (t0), never adds on top of presCall
+
+    // 1. Present real frame N FIRST at (m0 + delay), then immediately unpin N's slot!
+    bool slotUnpinned = false;
+    {
+        double target0 = pkt.m0Sec + delaySec;
+        if (g_presLastOutSec > 0.0 && target0 < g_presLastOutSec + minGapSec) {
+            target0 = g_presLastOutSec + minGapSec;
+        }
+        g_presPacer.WaitUntilSec(target0, g_bpAbort);
+        if (stillValid() && pkt.realColor) {
+            const double t0 = g_presPacer.NowSec();
+            if (BformPresentTexture(pkt.realColor, D3D12_RESOURCE_STATE_COMMON, 0, pkt.realSlot, false) &&
+                pkt.hudStartQpc > 0) {
+                g_hudAddLat.RecordQpcDelta(pkt.hudStartQpc, TwoRadeonXeFg::BoundedPacer::NowQpc());
+            }
+            const double t1 = g_presPacer.NowSec();
+            g_presLastOutSec = t0;
+            g_bpStatPresCallSum += (t1 - t0) * 1000.0;
+            ++g_bpStatPresCallN;
+        }
+        if (pkt.realSlot >= 0 && pkt.realSlot < kBCompSlots) {
+            g_bSlotPin[pkt.realSlot].fetch_sub(1, std::memory_order_release);
+            slotUnpinned = true;
+        }
+    }
+
+    // 2. Present interpolated frames N.1 .. N.(M-1) at (m0 + (s/M)*span + delay)
+    //    If a newer real-frame packet is already queued (g_presPendingCount > 0), skip remaining old interp frames
+    //    immediately so PresentThread NEVER back-pressures GenThread / WorkerMain into dropping real frames!
+    for (uint32_t s = 1; s <= pkt.numInterp; ++s) {
+        if (!stillValid()) break;
+        if (g_presPendingCount.load(std::memory_order_acquire) > 0) {
+            g_bpStatPresDrop.fetch_add(pkt.numInterp - s + 1, std::memory_order_relaxed);
+            break;
+        }
+        double targetS = pkt.m0Sec + ((double)s / (double)pkt.mult) * spanSec + delaySec;
+        if (g_presLastOutSec > 0.0 && targetS < g_presLastOutSec + minGapSec) {
+            targetS = g_presLastOutSec + minGapSec;
+        }
+        g_presPacer.WaitUntilSec(targetS, g_bpAbort);
+        if (!stillValid()) break;
+        if (g_presPendingCount.load(std::memory_order_acquire) > 0) {
+            g_bpStatPresDrop.fetch_add(pkt.numInterp - s + 1, std::memory_order_relaxed);
+            break;
+        }
+        ID3D12Resource* interpTex = g_xefgEngine.Output(pkt.setIdx, s - 1);
+        if (interpTex) {
+            const double t0 = g_presPacer.NowSec();
+            BformPresentTexture(interpTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, -1, false);
+            const double t1 = g_presPacer.NowSec();
+            g_presLastOutSec = t0;
+            g_bpStatPresCallSum += (t1 - t0) * 1000.0;
+            ++g_bpStatPresCallN;
+        }
+    }
+
+    releaseResources(!slotUnpinned);
+
+    const uint32_t runCnt = g_bpStatRun.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_bpStatGenWaitSum += pkt.genWaitMs;
+    ++g_bpStatGenWaitN;
+
+    const uint32_t skipDisc = g_bpStatSkipDisc.load(std::memory_order_relaxed);
+    const uint32_t skipGuide = g_bpStatSkipGuide.load(std::memory_order_relaxed);
+    const uint32_t skipExec = g_bpStatSkipExec.load(std::memory_order_relaxed);
+    const uint32_t statTotal = runCnt + skipDisc + skipGuide + skipExec;
+    if (statTotal >= 150) {
+        const auto t = Timing::Get();
+        const double avgGenWait = g_bpStatGenWaitN ? (g_bpStatGenWaitSum / g_bpStatGenWaitN) : 0.0;
+        const double avgPresCall = g_bpStatPresCallN ? (g_bpStatPresCallSum / g_bpStatPresCallN) : 0.0;
+        const uint32_t presSkip = g_bpStatPresSkip.exchange(0, std::memory_order_relaxed);
+        const uint32_t fgDrop = g_bpStatFgDrop.exchange(0, std::memory_order_relaxed);
+        const uint32_t presDrop = g_bpStatPresDrop.exchange(0, std::memory_order_relaxed);
+        Log("XeFG 统计(近%u批): 成功=%u 跳过(不连续=%u 缺MV/D=%u 执行=%u) | every=%.2fms delay=%.2fms | genWait=%.2fms presCall=%.2fms buf=%u presSkip=%u presDrop=%u fgDrop=%u capAuto=%.1fFPS | GPU=%.2fms/插帧(%.2fms/实帧)",
+            statTotal, runCnt, skipDisc, skipGuide, skipExec,
+            g_fgPhaseClock.EveryMs(), g_presPacer.DelayMs(),
+            avgGenWait, avgPresCall, g_bpBufCount, presSkip, presDrop, fgDrop, g_gameFpsLimiter.AutoTargetFps(), t.perGenerated, t.perReal);
+        g_bpStatRun.store(0, std::memory_order_relaxed);
+        g_bpStatSkipDisc.store(0, std::memory_order_relaxed);
+        g_bpStatSkipGuide.store(0, std::memory_order_relaxed);
+        g_bpStatSkipExec.store(0, std::memory_order_relaxed);
+        g_bpStatGenWaitSum = g_bpStatPresCallSum = 0.0;
+        g_bpStatGenWaitN = g_bpStatPresCallN = 0;
+    }
+}
+
+static void BformFgGenThreadMain() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    for (;;) {
+        BformFgJob job{};
+        {
+            std::unique_lock<std::mutex> lk(g_fgMtx);
+            g_fgCv.wait(lk, [] { return g_fgStopFlag || g_fgJobCount > 0; });
+            if (g_fgStopFlag) break;
+            job = g_fgJobRing[g_fgJobHead];
+            g_fgJobHead = (g_fgJobHead + 1) & 3;
+            --g_fgJobCount;
+            g_fgJobPending.store(g_fgJobCount, std::memory_order_release);
+            g_fgBusy = true;
+        }
+        BformFgProcessJob(job);
+        {
+            std::lock_guard<std::mutex> lk(g_fgMtx);
+            g_fgBusy = false;
+        }
+        g_fgDoneCv.notify_all();
+    }
+    if (g_fgPrevValid && g_fgPrevSlot >= 0 && g_fgPrevSlot < kBCompSlots) {
+        g_bSlotPin[g_fgPrevSlot].fetch_sub(1, std::memory_order_release);
+    }
+    g_fgPrevValid = false;
+    g_fgPrevSlot = -1;
+}
+
+static void BformBpPresThreadMain() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    for (;;) {
+        BformPresPacket pkt{};
+        {
+            std::unique_lock<std::mutex> lk(g_presMtx);
+            g_presCv.wait(lk, [] { return g_presStopFlag || g_presCount > 0; });
+            if (g_presStopFlag) break;
+            pkt = g_presRing[g_presHead];
+            g_presHead = (g_presHead + 1) & 3;
+            --g_presCount;
+            g_presPendingCount.store(g_presCount, std::memory_order_release);
+            g_presBusy = true;
+        }
+        BformPresProcessPacket(pkt);
+        {
+            std::lock_guard<std::mutex> lk(g_presMtx);
+            g_presBusy = false;
+        }
+        g_presDoneCv.notify_all();
+    }
+}
+
+static bool BformBpThreadEnqueue(int slot, UINT64 composeFv, int mult) {
+    {
+        std::lock_guard<std::mutex> lk(g_presMtx);
+        if (!g_presRunning) {
+            g_presStopFlag = false;
+            g_presHead = g_presTail = g_presCount = 0;
+            g_presPendingCount.store(0, std::memory_order_release);
+            g_presBusy = false;
+            g_presTrayBusy[0] = g_presTrayBusy[1] = false;
+            g_presTrayBpFv[0] = g_presTrayBpFv[1] = 0;
+            g_bpAbort.store(false, std::memory_order_release);
+            g_bpPresThread = std::thread(BformBpPresThreadMain);
+            g_presRunning = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_fgMtx);
+        if (!g_fgRunning) {
+            g_fgStopFlag = false;
+            g_fgJobHead = g_fgJobTail = g_fgJobCount = 0;
+            g_fgBusy = false;
+            g_bpAbort.store(false, std::memory_order_release);
+            g_fgGenThread = std::thread(BformFgGenThreadMain);
+            g_fgRunning = true;
+        }
+        g_bpAbort.store(false, std::memory_order_release);
+        if (g_fgJobCount >= 4) {
+            g_fgJobHead = (g_fgJobHead + 1) & 3;
+            --g_fgJobCount;
+            g_bpStatFgDrop.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_fgJobRing[g_fgJobTail] = { slot, composeFv, mult };
+        g_fgJobTail = (g_fgJobTail + 1) & 3;
+        ++g_fgJobCount;
+        g_fgJobPending.store(g_fgJobCount, std::memory_order_release);
+        g_fgCv.notify_one();
+    }
+    return true;
+}
+
+static void BformBpThreadDrain() {
+    g_bpAbort.store(true, std::memory_order_release);
+    {
+        std::unique_lock<std::mutex> lk(g_fgMtx);
+        if (g_fgRunning) {
+            g_fgJobHead = g_fgJobTail = g_fgJobCount = 0;
+            g_fgJobPending.store(0, std::memory_order_release);
+            g_fgCv.notify_all();
+            g_presTrayCv.notify_all();
+            g_fgDoneCv.wait_for(lk, std::chrono::milliseconds(500), [] { return !g_fgBusy && g_fgJobCount == 0; });
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lk(g_presMtx);
+        if (g_presRunning) {
+            while (g_presCount > 0) {
+                const BformPresPacket& old = g_presRing[g_presHead];
+                if (old.realSlot >= 0 && old.realSlot < kBCompSlots)
+                    g_bSlotPin[old.realSlot].fetch_sub(1, std::memory_order_release);
+                if (!old.isPassthrough && old.setIdx < 2) g_presTrayBusy[old.setIdx] = false;
+                g_presHead = (g_presHead + 1) & 3;
+                --g_presCount;
+            }
+            g_presPendingCount.store(0, std::memory_order_release);
+            g_presCv.notify_all();
+            g_presTrayCv.notify_all();
+            g_presDoneCv.wait_for(lk, std::chrono::milliseconds(500), [] { return !g_presBusy && g_presCount == 0; });
+        }
+        g_presTrayBusy[0] = g_presTrayBusy[1] = false;
+        g_presTrayBpFv[0] = g_presTrayBpFv[1] = 0;
+    }
+    if (g_fgPrevValid && g_fgPrevSlot >= 0 && g_fgPrevSlot < kBCompSlots) {
+        g_bSlotPin[g_fgPrevSlot].fetch_sub(1, std::memory_order_release);
+    }
+    g_fgPrevValid = false;
+    g_fgPrevSlot = -1;
+    g_fgPhaseClock.Reset();
+    g_presPacer.Reset();
+    g_presLastOutSec = 0.0;
+}
+
+static void BformBpThreadStop() {
+    g_bpAbort.store(true, std::memory_order_release);
+    std::thread genJoin, presJoin;
+    {
+        std::lock_guard<std::mutex> lk(g_fgMtx);
+        if (g_fgRunning) {
+            g_fgStopFlag = true;
+            g_fgJobHead = g_fgJobTail = g_fgJobCount = 0;
+            g_fgJobPending.store(0, std::memory_order_release);
+            g_fgCv.notify_all();
+            genJoin = std::move(g_fgGenThread);
+            g_fgRunning = false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_presMtx);
+        if (g_presRunning) {
+            g_presStopFlag = true;
+            while (g_presCount > 0) {
+                const BformPresPacket& old = g_presRing[g_presHead];
+                if (old.realSlot >= 0 && old.realSlot < kBCompSlots)
+                    g_bSlotPin[old.realSlot].fetch_sub(1, std::memory_order_release);
+                if (!old.isPassthrough && old.setIdx < 2) g_presTrayBusy[old.setIdx] = false;
+                g_presHead = (g_presHead + 1) & 3;
+                --g_presCount;
+            }
+            g_presPendingCount.store(0, std::memory_order_release);
+            g_presCv.notify_all();
+            g_presTrayCv.notify_all();
+            presJoin = std::move(g_bpPresThread);
+            g_presRunning = false;
+        }
+    }
+    if (genJoin.joinable()) genJoin.join();
+    if (presJoin.joinable()) presJoin.join();
+    for (int i = 0; i < kBCompSlots; ++i) g_bSlotPin[i].store(0, std::memory_order_relaxed);
+    g_presTrayBusy[0] = g_presTrayBusy[1] = false;
+    g_presTrayBpFv[0] = g_presTrayBpFv[1] = 0;
+    g_fgPrevValid = false;
+    g_fgPrevSlot = -1;
+    g_fgPhaseClock.Reset();
+    g_presPacer.Reset();
+    g_presLastOutSec = 0.0;
+}
+
 // ---------- D0-OBS (observability only): MV identity probes ----------
 //   raw pointer values only: no AddRef, no ComPtr, no keep-alive of the game's MV resource.
 static ID3D12Resource* g_initMv  = nullptr;   // first MV ever bound into kSrvMvCur
@@ -6979,8 +8119,8 @@ static bool BuildResources(ID3D12Device* dev, ID3D12Resource* color,
     D3D12_RESOURCE_DESC od = outp->GetDesc();
     g_cw = (UINT)cd.Width; g_ch = cd.Height; g_cfmt = cd.Format;
     g_outW = (UINT)od.Width; g_outH = od.Height;
-    Log("pColor %ux%u fmt=%d | pOutput %ux%u fmt=%d | 槽位=%d 延迟=%d 帧",
-        g_cw, g_ch, (int)g_cfmt, g_outW, g_outH, (int)od.Format, K, g_kDelay);
+    Log("pColor %ux%u fmt=%d | pOutput %ux%u fmt=%d | 槽位=%d",
+        g_cw, g_ch, (int)g_cfmt, g_outW, g_outH, (int)od.Format, K);
 
     for (int i = 0; i < K; ++i) {
         g_slots[i].color = MakeTex(dev, g_cw, g_ch, g_cfmt, D3D12_RESOURCE_STATE_COPY_DEST, true);   // ★true=带 UAV（跑马灯要往上画）
@@ -7448,6 +8588,7 @@ static volatile LONG  g_bbFrame = -1;               // 对应帧号
 static bool g_bbRayReconstruction = false;
 static bool g_rrActive = false;
 static LONG g_rrPresentFrame = -1;  // protected by g_c4Lock; each RR frame allows one Present
+static int  g_rrMissRun = 0;        // protected by g_c4Lock; consecutive Presents without RR before hiding overlay
 static ComPtr<ID3D12CommandAllocator>    g_bbAl[3];    // compute list 分配器（2026-11-13 方案2 C4三套轮转：单套会在上一帧没跑完时 Reset 失败 → 整帧丢弃）
 static ComPtr<ID3D12GraphicsCommandList> g_bbCl[3];    // 我们的 compute 转换 list（提交到 present 队列；2026-11-13 方案2 C4三套轮转）
 static int      g_bbAi = 0;                            // 3 套轮转指针（2026-11-13 方案2 C4三套轮转，沿用 g_xqAi 先例）
@@ -7647,6 +8788,7 @@ static void ClearC4State() {
     InterlockedExchange(&g_bbPending, 0);
     g_bbFrame = -1;
     g_rrPresentFrame = -1;
+    g_rrMissRun = 0;
     // g_bbTex 是 addon 交来的原生句柄，本文件从未 AddRef 它
     // ⇒ 只能断引用，不能像设计伪代码那样 Release()（那会过度释放别人的资源）。
     g_bbTex = nullptr;
@@ -9078,10 +10220,16 @@ extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigne
     AcquireSRWLockExclusive(&g_c4Lock);
     if (g_rrActive && g_rrPresentFrame < 0) {
         InterlockedExchange(&g_bbPending, 0);
+        const int miss = ++g_rrMissRun;
         ReleaseSRWLockExclusive(&g_c4Lock);
-        BformPresentShow(false);
+        // 单帧 Present/Evaluate 并发交错不应撕掉覆盖层；连续 4 帧无 RR 才判为真实切入非游戏画面
+        if (miss >= 4) {
+            if (miss == 4) Log("OpenRR: 连续 %d 帧无 RR 输出，暂卸覆盖层切回直通（恢复后自动重挂）", miss);
+            BformPresentShow(false);
+        }
         return 1;
     }
+    g_rrMissRun = 0;
     g_bbTex = tex;
     g_bbRayReconstruction = g_rrActive;
     g_bbFrame = g_rrActive ? g_rrPresentFrame : (LONG)(g_frame - 1);
@@ -9091,6 +10239,44 @@ extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigne
     static int n = 0;
     if ((n++ % 60) == 0) Log("C4-S2: BbHandoff tex=%p frame=%u cl=%p", tex, frameTag, cl);
     return 1;   // 成功（compute 由 C4Kick 在 present 队列上录）
+}
+
+extern "C" __declspec(dllexport) int AmdNrIsBformSwapChain(void* sc) {
+    return (sc && g_bpSc.Get() == sc) ? 1 : 0;
+}
+
+// Present 出口高精度原帧锁帧（无锁、不经过 AmdNrBbHandoff/g_bpAbort 门控，等效 RTSS / OptiScaler 锁帧）
+extern "C" __declspec(dllexport) void AmdNrOnPostPresent() {
+    static std::atomic<bool> s_neverAbort{false};
+    const int capMode = g_xefgFpsCapMode.load(std::memory_order_relaxed);
+    const bool allowManual = (capMode == 2);
+    const bool allowAuto = (capMode == 1 &&
+                            BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed)) >= 2 &&
+                            g_nrOn && !g_disabled && UiGateAllowsNr());
+    if (!allowManual && !allowAuto) {
+        g_gameFpsLimiter.Reset();
+        return;
+    }
+    const int manualFps = g_xefgFpsCapManual.load(std::memory_order_relaxed);
+    const double sleptMs = g_gameFpsLimiter.Pace(capMode, manualFps, s_neverAbort);
+
+    static uint32_t s_cnt = 0;
+    static double s_sleepSum = 0.0;
+    static int64_t s_winStartQpc = 0;
+    const int64_t nowQpc = TwoRadeonXeFg::BoundedPacer::NowQpc();
+    if (s_winStartQpc == 0) s_winStartQpc = nowQpc;
+    s_sleepSum += sleptMs;
+    if (++s_cnt >= 120) {
+        LARGE_INTEGER fq{}; QueryPerformanceFrequency(&fq);
+        const double elapsedSec = (fq.QuadPart > 0) ? ((double)(nowQpc - s_winStartQpc) / (double)fq.QuadPart) : 0.0;
+        const double actualFps = (elapsedSec > 0.01) ? ((double)s_cnt / elapsedSec) : 0.0;
+        const double targetFps = (capMode == 2) ? (double)std::clamp(manualFps, 20, 120) : g_gameFpsLimiter.AutoTargetFps();
+        Log("FpsCap: mode=%d target=%.1fFPS actual=%.1fFPS avgSleep=%.2fms (120帧)",
+            capMode, targetFps, actualFps, s_sleepSum / (double)s_cnt);
+        s_cnt = 0;
+        s_sleepSum = 0.0;
+        s_winStartQpc = nowQpc;
+    }
 }
 extern "C" __declspec(dllexport) void AmdNrBbSlotFree(unsigned frameTag) {
     static int n = 0;
@@ -9142,8 +10328,10 @@ static bool RebuildNetResolution(UINT wantW, UINT wantH, ID3D12Resource* color,
     for (auto& mh : g_mvHist) mh.Reset();
     for (auto& dh : g_depthHist) dh.Reset();
     g_depthPacked.Reset(); g_depthPackReady = false;
+    BformBpThreadDrain();
     g_bformReady = false; g_bTexReady = false;
-    g_bTexC.Reset(); g_bTexM.Reset(); g_bTexD.Reset();
+    g_bTexC.Reset();
+    for (int i = 0; i < kBCompSlots; ++i) { g_bTexM[i].Reset(); g_bTexD[i].Reset(); }
     g_upBuf.Reset(); g_upBufW.Reset(); g_upHeap.Reset(); g_upHeapW.Reset();
     g_bDsReady = false; g_bDs1080.Reset(); g_bDs1080Pq.Reset();
     g_bCompReady = false; g_bState.Reset(); g_bStateCleared = false;
@@ -9256,20 +10444,6 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     const AdapterFloat2 guideMvScale = adapterDesc ? AdapterFloat2{adapterDesc->mvScaleX, adapterDesc->mvScaleY} : AdapterFloat2{};
     if (adapterDesc && adapterDesc->flagsKnown)
         g_depthInverted.store(adapterDesc->depthInverted, std::memory_order_relaxed);
-    {   // 读 ring 开关（一次性）
-        static bool ringDone = false;
-        if (!ringDone) {
-            ringDone = true;
-            std::string rp = ModuleDir() + "xess_proxy.ring.txt";
-            FILE* rf = nullptr; char rb[8] = { 0 };
-            if (fopen_s(&rf, rp.c_str(), "r") == 0 && rf) {
-                if (fgets(rb, sizeof(rb), rf) && rb[0] == '0') g_ringOn = false;
-                fclose(rf);
-            }
-            g_feedLagEff = kFeedLag;   // RE2 原样：固定 2
-            Log("跨卡缓冲寻址: %s ; 喂帧滞后(有效)=%d", g_ringOn ? "K 段环" : "单段(RE2)", g_feedLagEff);
-        }
-    }
     NrStartFromFile();          // ★ 可选：xess_proxy.nrstart.txt=0 → 初始不接管 NR（进场景后按 F10 再开）
     R28ReadCfg();               // r28 块1：开机读一次 xess_proxy.r28.txt，在 g_r28Mode_live() 检查之前调
     Fn real = (Fn)g_realDispatchFn;
@@ -9445,7 +10619,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         ProxyImGuiInit();
         g_worker.th = std::thread(WorkerMain);
         inited = true;
-        Log("初始化完成（B 形态：槽位%d / 喂帧滞后%d / 呈现延迟%d / 余量%d 帧）", K, kFeedLag, (int)g_kDelay, (int)g_kDelay - kFeedLag);
+        Log("初始化完成（纯 B 形态：R28 %d 槽环形队列 / 异步解耦出画与步调）", K);
     }
     // ★ 自适应：目标尺寸/格式变化（游戏内切超分档位、切全屏、改分辨率）→ 重建尺寸相关资源
     if (inited && color && outp) {
@@ -10898,6 +12072,15 @@ static void ProxyImGuiDrawUnlocked(ID3D12GraphicsCommandList* cl, ID3D12Resource
 
 static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible,
                            D3D12_RESOURCE_STATES outputState) {
+    const bool overlayOn = (InterlockedCompareExchange(&g_overlayApplied, 0, 0) != 0);
+    if (!overlayOn) {
+        g_hudInFps.Tick();
+        if (g_hudOn.load(std::memory_order_relaxed) && cl && rt && g_dev) {
+            static int s_aHudRing = 0;
+            const TwoRadeonHud::HudPayload hudPayload = BformBuildHudPayload(false, 0);
+            g_aHudOverlay.Draw(g_dev.Get(), cl, rt, outputState, (s_aHudRing++) & 7, hudPayload);
+        }
+    }
     const bool needWarmup = g_menuOpen && g_imguiInited && !g_imguiFail && (!g_imguiComposePso || !g_imguiTex);
     UiGateBusyGuard menuWarmupGuard(needWarmup);
     std::lock_guard<std::mutex> lk(g_imguiMtx);
@@ -10906,7 +12089,12 @@ static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bo
 
 extern "C" __declspec(dllexport) void AmdNrDrawMenuOnPresent(void* clRaw, void* bbRaw) {
 #ifndef TWO_RADEON_NR_VULKAN_WORKER
-    if (!clRaw || !bbRaw || !g_rrActive || !g_menuOpen || !g_imguiInited || g_imguiFail) return;
+    const bool wantHud = g_hudOn.load(std::memory_order_relaxed) && (InterlockedCompareExchange(&g_overlayApplied, 0, 0) == 0);
+    if (!clRaw || !bbRaw || !g_rrActive) return;
+    if (!g_menuOpen && !wantHud) return;
+    if (g_menuOpen && (!g_imguiInited || g_imguiFail)) {
+        if (!wantHud) return;
+    }
     auto* cl = static_cast<ID3D12GraphicsCommandList*>(clRaw);
     auto* bb = static_cast<ID3D12Resource*>(bbRaw);
     ID3D12Device* bbDev = nullptr;
@@ -10956,7 +12144,13 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
     EnsureStartupSavedParamsLoaded();
     int prevMenuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
     int prevNrVk   = g_hotkeys.nrVk.load(std::memory_order_relaxed);
+    int prevHudVk  = g_hotkeys.hudVk.load(std::memory_order_relaxed);
+    int prevHudDetVk = g_hotkeys.hudDetailVk.load(std::memory_order_relaxed);
+    int prevXefgVk = g_hotkeys.xefgVk.load(std::memory_order_relaxed);
     bool pDel = false;
+    bool pHud = false;
+    bool pHudDet = false;
+    bool pXefg = false;
     bool previousPlus = false;
     ULONGLONG captureStarted = 0;
     while (true) {
@@ -10969,6 +12163,40 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
         const bool captureBusy = g_hotkeys.IsCaptureBusy();
         const int menuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
         const int nrVk   = g_hotkeys.nrVk.load(std::memory_order_relaxed);
+        const int hudVk  = g_hotkeys.hudVk.load(std::memory_order_relaxed);
+        const int hudDetVk = g_hotkeys.hudDetailVk.load(std::memory_order_relaxed);
+        const int xefgVk = g_hotkeys.xefgVk.load(std::memory_order_relaxed);
+
+        const bool dXefg = (xefgVk > 0) && ((GetAsyncKeyState(xefgVk) & 0x8000) != 0);
+        if (captureBusy || xefgVk != prevXefgVk) {
+            pXefg = dXefg;
+        } else if (dXefg && !pXefg) {
+            BformToggleXeFgHotkey(xefgVk);
+        }
+        pXefg = dXefg;
+        prevXefgVk = xefgVk;
+
+        const bool dHud = (hudVk > 0) && ((GetAsyncKeyState(hudVk) & 0x8000) != 0);
+        if (captureBusy || hudVk != prevHudVk) {
+            pHud = dHud;
+        } else if (dHud && !pHud) {
+            const bool next = !g_hudOn.load(std::memory_order_relaxed);
+            g_hudOn.store(next, std::memory_order_relaxed);
+            Log("*** %s: 角落帧率浮层 %s ***", TwoRadeonNrKeyName(hudVk).c_str(), next ? "开" : "关");
+        }
+        pHud = dHud;
+        prevHudVk = hudVk;
+
+        const bool dHudDet = (hudDetVk > 0) && ((GetAsyncKeyState(hudDetVk) & 0x8000) != 0);
+        if (captureBusy || hudDetVk != prevHudDetVk) {
+            pHudDet = dHudDet;
+        } else if (dHudDet && !pHudDet) {
+            const bool next = !g_hudDetail.load(std::memory_order_relaxed);
+            g_hudDetail.store(next, std::memory_order_relaxed);
+            Log("*** %s: 角落浮层切换为 %s ***", TwoRadeonNrKeyName(hudDetVk).c_str(), next ? "详细模式" : "精简模式");
+        }
+        pHudDet = dHudDet;
+        prevHudDetVk = hudDetVk;
 
         const bool dDel = (menuVk > 0) && ((GetAsyncKeyState(menuVk) & 0x8000) != 0);
         if (captureBusy || menuVk != prevMenuVk) {

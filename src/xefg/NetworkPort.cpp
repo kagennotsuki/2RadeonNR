@@ -1,0 +1,1917 @@
+#include "NetworkPort.h"
+#include "D3D12Vtables.h"
+#include "Log.h"
+#include "shaders/PortCoarse.h"
+#include "shaders/PortCoop.h"
+#include "shaders/PortConvAgs.h"
+#include "shaders/PortConvLinAlg.h"
+#include "shaders/PortConvRdna3.h"
+#include "shaders/PortRefine.h"
+#include "shaders/PortRefineLinAlg.h"
+#include "shaders/PortRefineRdna3.h"
+#include "shaders/PortUNetAgs.h"
+#include "shaders/PortUNetLinAlg.h"
+#include "shaders/PortUNetRdna3.h"
+#ifdef WMMA_EMULATION
+#include "shaders/PortConvRdna3Emu.h"
+#include "shaders/PortRefineRdna3Emu.h"
+#include "shaders/PortUNetRdna3Emu.h"
+#endif
+#include "shaders/PortUNetUp.h"
+#include "shaders/XeFGFlowUp.h"
+#include "shaders/XeFGSplatPadded.h"
+
+#include <Windows.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <format>
+#include <initializer_list>
+#include <map>
+#include <mutex>
+#include <ranges>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+using Path = WaveMatrix::Path;
+
+namespace
+{
+	// XeFG 1.3.4's shaders the port replaces, by size and FNV-1a 64 hash of the whole blob. The flow nets' shaders come
+	// in two sets, XeFG creates one by the DXGI adapter's vendor (AMD, any other): same dispatches, bindings, constants
+	// and weights, and the same outputs, only the shader code differs. The heads and the U-Net's are the same blobs in
+	// both. The size comments are those of the AMD set
+	enum class Layer : uint8_t
+	{
+		CoarseIn,    // 6468
+		CoarseDown,  // 11764
+		CoarseConv,  // 12068
+		CoarseHead,  // 6972
+		RefineIn,    // 16432
+		RefineDown,  // 20336
+		RefineConv,  // 20832
+		RefineHead,  // 5860
+		UNet0,       // 47728, the fusion U-Net's layers in XeFG's order (35852 is layers 9 and 11)
+		UNet1,       // 53304
+		UNet2,       // 54196
+		UNet3,       // 54224
+		UNet4,       // 56256
+		UNet5,       // 57376
+		UNet6,       // 56280
+		UNet7,       // 57372
+		UNet8,       // 35316
+		UNet9,       // 35852
+		UNet10,      // 28764
+		FlowUp,      // 3892, not ported: replaced by XeFGFlowUp.hlsl, which scales the flows
+	};
+
+	struct Known
+	{
+		size_t size;
+		uint64_t hash;
+		Layer layer;
+		uint32_t clamp; // of the sums before requantizing
+	};
+
+	constexpr Known KnownShaders[] = {
+		{ 6468, 0x021b07c6f988f1b3, Layer::CoarseIn, 65536 },
+		{ 11764, 0xd4442f2667a7866c, Layer::CoarseDown, 131072 },
+		{ 12068, 0x1f938761d8d596fb, Layer::CoarseConv, 65536 },
+		{ 12068, 0xff2addc12427364c, Layer::CoarseConv, 131072 },
+		{ 6972, 0x230a9c2c11eaaf3e, Layer::CoarseHead, 131072 },
+		{ 16432, 0x060fddff6d47a1b9, Layer::RefineIn, 131072 },
+		{ 20336, 0x84c9f8bc7a65a6e8, Layer::RefineDown, 131072 },
+		{ 20832, 0x8fa295ed29c0e8fe, Layer::RefineConv, 65536 },
+		{ 20832, 0x4716f16ed792e49f, Layer::RefineConv, 131072 },
+		{ 5860, 0x70ecb216a19116ad, Layer::RefineHead, 131072 },
+		{ 7004, 0xba22b3367bf2b905, Layer::CoarseIn, 65536 },
+		{ 13592, 0x2c92381e99dfe77d, Layer::CoarseDown, 131072 },
+		{ 13704, 0x11e9e499a6cc469e, Layer::CoarseConv, 65536 },
+		{ 13704, 0xf751af3965a7e809, Layer::CoarseConv, 131072 },
+		{ 18264, 0x39a241b9b28c52e6, Layer::RefineIn, 131072 },
+		{ 23508, 0xce3d0c05362738f7, Layer::RefineDown, 131072 },
+		{ 23912, 0xadd67a1f7bdd508a, Layer::RefineConv, 65536 },
+		{ 23912, 0xacdcb7bf292678d8, Layer::RefineConv, 131072 },
+		{ 47728, 0xe1baf9b34c7b55d1, Layer::UNet0, 0 },
+		{ 53304, 0xc186d009be4ccbd1, Layer::UNet1, 0 },
+		{ 54196, 0x10c80c9b41dc5a1f, Layer::UNet2, 0 },
+		{ 54224, 0x4aad591e03412844, Layer::UNet3, 0 },
+		{ 56256, 0x48ee9d2890e51bd3, Layer::UNet4, 0 },
+		{ 57376, 0x7f5d33a6c12587b0, Layer::UNet5, 0 },
+		{ 56280, 0xa363875501e17d22, Layer::UNet6, 0 },
+		{ 57372, 0x82deeaebb53c1497, Layer::UNet7, 0 },
+		{ 35316, 0xcab87d4c156b9173, Layer::UNet8, 0 },
+		{ 35852, 0x1f9af5ebb3b64e33, Layer::UNet9, 0 },
+		{ 28764, 0xb162cac2c4a02dad, Layer::UNet10, 0 },
+		{ 3892, 0x0b7ec63a601e6fc4, Layer::FlowUp, 0 },
+	};
+
+	// Where XeFG's root signature puts a register: root parameter and descriptor offset in its table
+	struct Range
+	{
+		D3D12_DESCRIPTOR_RANGE_TYPE type;
+		UINT base, count, space, offset;
+	};
+
+	struct Param
+	{
+		D3D12_ROOT_PARAMETER_TYPE type;
+		UINT reg = 0, space = 0;
+		std::vector<Range> ranges;
+	};
+
+	struct Shader
+	{
+		Layer layer;
+		uint32_t clamp;
+		std::vector<Param> params;
+		// Held so that no other pipeline gets its address while it's known (XeFG recreates its pipelines with its
+		// context)
+		ComPtr<ID3D12PipelineState> pso;
+	};
+
+	// A root argument as XeFG set it
+	struct Arg
+	{
+		D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		uint64_t value = 0; // GPU descriptor handle or virtual address
+		std::vector<uint32_t> constants;
+	};
+
+	// One of XeFG's dispatches that wasn't recorded
+	struct Capture
+	{
+		const Shader* shader = nullptr;
+		ID3D12RootSignature* rootSignature = nullptr;
+		ID3D12PipelineState* pso = nullptr;
+		std::map<UINT, Arg> args;
+		UINT groups[3]{};
+	};
+
+	// The layers by part: coarse flow net, refinement flow net, fusion U-Net
+	constexpr uint32_t Parts = 3;
+	constexpr uint32_t PartOf(Layer layer)
+	{
+		return layer <= Layer::CoarseHead ? 0 : layer <= Layer::RefineHead ? 1 : 2;
+	}
+	constexpr const char* PathName(Path path)
+	{
+		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices" : "AMD intrinsics";
+	}
+	constexpr const char* PartNames[Parts] = { "coarse flow net", "refinement flow net", "fusion U-Net" };
+	constexpr const char* LayerNames[] = { "CoarseIn", "CoarseDown", "CoarseConv", "CoarseHead", "RefineIn", "RefineDown",
+		"RefineConv", "RefineHead", "UNet0", "UNet1", "UNet2", "UNet3", "UNet4", "UNet5", "UNet6", "UNet7", "UNet8", "UNet9",
+		"UNet10", "FlowUp" };
+
+	// Every compute pipeline XeFG created, by blob size and hash: what a part that didn't match should have found
+	struct Seen
+	{
+		size_t size;
+		uint64_t hash;
+		bool known;
+	};
+
+	std::mutex lock;
+	// Never destroyed, as the port below
+	auto& shaders = *new std::unordered_map<ID3D12PipelineState*, Shader>;
+	auto& seen = *new std::vector<Seen>;
+	constexpr size_t MaxSeen = 512;
+	std::atomic_bool off = false;
+
+	// XeFG's motion vector splat (4000 bytes) and the dll's padded one for the same root signature, which takes its
+	// place on a list while padSplat is set (shaders/XeFGSplatPadded.hlsl). splatLock is its own lock: the hook that
+	// reads the pairs also runs for pipelines the port sets while it holds lock
+	constexpr size_t SplatSize = 4000;
+	constexpr uint64_t SplatHash = 0xde5e3e4d72bb12dc;
+	struct Splat
+	{
+		ComPtr<ID3D12PipelineState> xefg, padded;
+	};
+	auto& splats = *new std::vector<Splat>;
+	std::mutex splatLock;
+	thread_local bool padSplat = false;
+
+	// A part that didn't match runs XeFG's shaders for good, its dispatches aren't captured any more
+	std::atomic_bool partOff[Parts];
+
+	// Command list methods, hooked process wide; they only do something on the list and thread XeFG records into
+	using SetPipelineStateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
+	using SetRootSignatureFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
+	using SetTableFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+	using SetConstantFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+	using SetConstantsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const void*, UINT);
+	using SetViewFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+	using DispatchFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+	using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+
+	// The original methods of each command list class XeFG has recorded into, by vtable. Entries are filled before
+	// classCount covers them and never change after
+	enum Method { SetPipelineState, SetRootSignature, SetTable, SetConstant, SetConstants, SetCbv, SetSrv, SetUav,
+		Dispatch, Barrier, Methods };
+	struct ListClass
+	{
+		void** vtable;
+		void* original[Methods];
+	};
+	constexpr size_t MaxListClasses = 8;
+	ListClass listClasses[MaxListClasses];
+	std::atomic_size_t classCount = 0;
+
+	// Calls a list's original method, whichever class it is of
+	template <class F, Method M> struct Original;
+	template <class R, class... Args, Method M>
+	struct Original<R(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, Args...), M>
+	{
+		using F = R(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, Args...);
+		R operator()(ID3D12GraphicsCommandList* list, Args... args) const
+		{
+			auto vtable = *reinterpret_cast<void***>(list);
+			const size_t count = classCount;
+			size_t i = 0;
+			while (i + 1 < count && listClasses[i].vtable != vtable)
+				i++;
+			return reinterpret_cast<F>(listClasses[i].original[M])(list, args...);
+		}
+	};
+
+	constexpr Original<SetPipelineStateFn, SetPipelineState> setPipelineState;
+	constexpr Original<SetRootSignatureFn, SetRootSignature> setRootSignature;
+	constexpr Original<SetTableFn, SetTable> setTable;
+	constexpr Original<SetConstantFn, SetConstant> setConstant;
+	constexpr Original<SetConstantsFn, SetConstants> setConstants;
+	constexpr Original<SetViewFn, SetCbv> setCbv;
+	constexpr Original<SetViewFn, SetSrv> setSrv;
+	constexpr Original<SetViewFn, SetUav> setUav;
+	constexpr Original<DispatchFn, Dispatch> dispatch;
+	constexpr Original<BarrierFn, Barrier> barrier;
+
+	// What XeFG set on the list it records into, from Begin to End
+	struct Recording
+	{
+		ID3D12GraphicsCommandList* list = nullptr;
+		Path path = Path::None;
+		float time = 0.0f;         // the frame's interpolation time when the flows are scaled to it, 0: XeFG's nets get it
+		uint32_t retimed = 0;      // flow nets given 0.5 instead of time so far
+		ID3D12RootSignature* rootSignature = nullptr;
+		ID3D12PipelineState* pso = nullptr;
+		const Shader* shader = nullptr;
+		std::map<UINT, Arg> args;
+		std::vector<Capture> captured;
+
+		// Sharing the flow nets between the generated frames of a pair, see PairFlows
+		const void* pair = nullptr;    // the pair's key, null: not shared
+		bool reuse = false;            // the flow nets' dispatches are left out, XeFG's buffers hold the pair's flows
+		bool between = false;          // inside the flow nets: after the coarse net's first dispatch, before the flow upsample
+		bool left = false;             // the flow nets were left out in this evaluation
+		bool scaled = false;           // the flow upsample got its scales
+		uint32_t span = 0;             // dispatches of the flow nets: counted while they run, expected while left out
+		std::vector<Capture> skipped;  // the dispatches left out so far, should XeFG record something else than expected
+	};
+
+	thread_local Recording* recording = nullptr;
+
+	Recording* On(ID3D12GraphicsCommandList* list)
+	{
+		return recording && recording->list == list ? recording : nullptr;
+	}
+
+	// The port's kernels, buffers and repacked weights on one device
+	constexpr uint32_t Layers = 9;      // XeFG's dispatches per ported flow net
+	constexpr uint32_t UNetLayers = 12; // and of the U-Net
+
+	struct Kernel
+	{
+		ComPtr<ID3D12RootSignature> rootSignature;
+		ComPtr<ID3D12PipelineState> pso;
+	};
+
+	struct Tensor
+	{
+		ComPtr<ID3D12Resource> buffer;
+		uint32_t width = 0, height = 0, channels = 0, padded = 0, rows = 0; // padded: WP, pixels per buffer row; rows
+		                                                                // per channel block, halo included
+	};
+
+	// A ported part's repacked weights and params per layer and its tensors between the layers (ups: the U-Net's up
+	// layers' inputs)
+	struct Part
+	{
+		ComPtr<ID3D12Resource> weights[UNetLayers], params[UNetLayers];
+		Tensor tensors[UNetLayers], ups[UNetLayers];
+		bool repacked = false, logged = false;
+	};
+
+	// The 3x3 convs (PortConv*.h)
+	enum class ConvKind
+	{
+		In224,        // 12068
+		Stride2In112, // 11764
+		In64,         // 20832
+		Stride2In32,  // 20336
+	};
+
+	struct Blob
+	{
+		const uint8_t* data;
+		size_t size;
+	};
+
+	template <size_t N> constexpr Blob B(const uint8_t (&blob)[N]) { return { blob, N }; }
+
+	// Whether the GPU's cooperative matrices have the layout the Vulkan kernels are written for, AMD's of RDNA4
+	// (PortMatrixSelfTest.comp): asked once per device, in the game's command buffer, answered some frames later
+	enum class MatrixTest { NotRun, Recorded, Passed, Failed };
+
+	struct Port
+	{
+		ID3D12Device* device = nullptr;
+		UINT increment = 0;
+		std::map<const uint8_t*, Kernel> kernels; // the created ones, by blob
+		ComPtr<ID3D12Resource> magic;             // the AMD intrinsics' UAV
+		ComPtr<ID3D12Resource> matrixTestOut;     // the self-test's answer, mapped
+		MatrixTest matrixTest = MatrixTest::NotRun;
+		uint32_t matrixTestFrames = 0;            // recordings since the test's
+		Part coarse, refine, unet;
+		std::vector<ComPtr<ID3D12Resource>> retired; // tensors of other sizes, maybe still in flight
+		bool failed = false;
+	};
+
+	// Never destroyed: at process exit the device may be gone before static destructors run
+	Port& port = *new Port;
+
+	uint64_t Fnv(const void* data, size_t size)
+	{
+		uint64_t hash = 0xCBF29CE484222325;
+		for (size_t i = 0; i < size; i++)
+			hash = (hash ^ static_cast<const uint8_t*>(data)[i]) * 0x100000001B3;
+		return hash;
+	}
+
+	ComPtr<ID3D12Resource> CreateBuffer(uint64_t size)
+	{
+		D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+		D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+			D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+		ComPtr<ID3D12Resource> buffer;
+		// Committed resources start zeroed: the tensors' halos stay zero, the kernels never write them
+		if (FAILED(port.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+			nullptr, IID_PPV_ARGS(&buffer))))
+			return nullptr;
+		buffer->SetName(L"dlssg-to-xefg network port");
+		return buffer;
+	}
+
+	// The kernels a part needs are created on a worker thread; until they're all there the part runs XeFG's own shaders
+	struct Job
+	{
+		uint64_t generation;
+		ComPtr<ID3D12Device> device;
+		Blob blob;
+	};
+
+	struct Queue
+	{
+		std::mutex mutex; // never held together with lock the other way round: lock, then this
+		std::condition_variable wake, idle;
+		std::deque<Job> jobs;
+		std::set<std::pair<uint64_t, const uint8_t*>> pending; // queued or being created, by generation and blob
+		std::atomic_uint32_t total = 0, done = 0;              // of the work since the queue was last empty
+		bool started = false;
+		bool busy = false; // the worker holds a job
+	};
+
+	// Never destroyed, the worker waits on it for the life of the process
+	Queue& queue = *new Queue;
+	// Counts the port's devices: a job of an older one is dropped instead of written into the port
+	std::atomic_uint64_t generation = 0;
+
+	// Set while this thread creates one of the port's own pipelines, which OnPipeline then leaves alone
+	thread_local bool creatingKernel = false;
+
+	bool CreateKernel(const Job& job, Kernel& kernel)
+	{
+		const auto [data, size] = job.blob;
+		// DXIL carries its root signature, the SPIR-V kernels' are apart
+		Blob rootSignature = job.blob;
+		for (const auto& k : PortCoopKernels)
+			if (k.blob == data)
+				rootSignature = { k.rootSignature, k.size };
+
+		if (FAILED(job.device->CreateRootSignature(0, rootSignature.data, rootSignature.size,
+			IID_PPV_ARGS(&kernel.rootSignature))))
+			return false;
+
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{ kernel.rootSignature.Get(), { data, size } };
+		creatingKernel = true;
+		const HRESULT result = job.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&kernel.pso));
+		creatingKernel = false;
+		return SUCCEEDED(result);
+	}
+
+	void Work()
+	{
+		std::chrono::steady_clock::time_point started;
+		uint32_t created = 0;
+
+		for (;;)
+		{
+			Job job;
+			{
+				std::unique_lock guard(queue.mutex);
+				queue.wake.wait(guard, [] { return !queue.jobs.empty(); });
+				job = std::move(queue.jobs.front());
+				queue.jobs.pop_front();
+				queue.busy = true;
+			}
+
+			const bool stale = job.generation != generation;
+			Kernel kernel;
+			bool ok = true;
+			if (!stale)
+			{
+				if (!created)
+					started = std::chrono::steady_clock::now();
+				ok = CreateKernel(job, kernel);
+				created++;
+			}
+
+			{
+				std::scoped_lock guard(lock);
+				if (job.generation == generation)
+				{
+					if (ok)
+						port.kernels[job.blob.data] = std::move(kernel);
+					else
+						port.failed = true;
+				}
+			}
+
+			if (!ok && !stale)
+				Log::Error("Network port: creating a kernel failed, XeFG's shaders run");
+
+			// Nothing of the job's device is held once the worker is idle (Release waits for that)
+			job.device.Reset();
+			kernel = {};
+
+			bool drained;
+			{
+				std::scoped_lock guard(queue.mutex);
+				queue.pending.erase({ job.generation, job.blob.data });
+				queue.done++;
+				if (drained = queue.jobs.empty())
+					queue.total = queue.done = 0;
+				queue.busy = false;
+			}
+			queue.idle.notify_all();
+
+			if (drained && created)
+			{
+				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+				Log::Info("Network port: {} kernels created in {:.0f} ms", created, ms);
+				created = 0;
+			}
+		}
+	}
+
+	// Queues the kernels that aren't queued yet, with lock held. False: no worker
+	bool Enqueue(ID3D12Device* device, const std::vector<Blob>& blobs)
+	{
+		std::scoped_lock guard(queue.mutex);
+		if (!queue.started)
+		{
+			try
+			{
+				std::thread(Work).detach();
+			}
+			catch (const std::exception&)
+			{
+				return false;
+			}
+			queue.started = true;
+			// The worker runs dll code, which must stay mapped for as long as it does
+			HMODULE self;
+			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+				reinterpret_cast<LPCWSTR>(&Work), &self);
+		}
+
+		for (const auto& blob : blobs)
+			if (queue.pending.insert({ generation, blob.data }).second)
+			{
+				queue.jobs.push_back({ generation, device, blob });
+				queue.total++;
+			}
+		queue.wake.notify_one();
+		return true;
+	}
+
+	// The kernels are all created. The ones that aren't are queued, with lock held
+	bool Ready(ID3D12Device* device, const std::vector<Blob>& blobs)
+	{
+		std::vector<Blob> missing;
+		for (const auto& blob : blobs)
+			if (!port.kernels.contains(blob.data))
+				missing.push_back(blob);
+
+		if (missing.empty())
+			return true;
+
+		if (!Enqueue(device, missing))
+		{
+			Log::Error("Network port: starting its worker thread failed, XeFG's shaders run");
+			port.failed = true;
+		}
+		return false;
+	}
+
+	const Kernel& K(const uint8_t* blob) { return port.kernels.at(blob); }
+
+	// Size classes of the 3x3 convs by tensor width: 1/64 (coarse net) and 1/16 (refinement net) of about 1080p,
+	// 1440p, 4K
+	int CoarseSizeClass(uint32_t width) { return width <= 32 ? 0 : width <= 48 ? 1 : 2; }
+	int RefineSizeClass(uint32_t width) { return width <= 128 ? 0 : width <= 192 ? 1 : 2; }
+	// and of the U-Net by the pixels of its half-resolution input (1080p: 518400, 1440p: 921600, 4K: 2073600)
+	int UNetSizeClass(uint32_t width, uint32_t height)
+	{
+		const uint64_t pixels = uint64_t(width) * height;
+		return pixels <= 700000 ? 0 : pixels <= 1500000 ? 1 : 2;
+	}
+
+	struct ConvConfig
+	{
+		uint32_t MT, NT, WAVES, KSPLIT;
+	};
+
+	// As build.py compiles them
+	ConvConfig Config(Path path, ConvKind kind, int sizeClass)
+	{
+		if (path == Path::CooperativeMatrix)
+		{
+			const auto& conv = PortCoopConvs[int(kind)][sizeClass];
+			return { conv.MT, conv.NT, conv.WAVES, conv.KSPLIT };
+		}
+
+		const bool linAlg = path == Path::LinAlg;
+		if (kind == ConvKind::In224 || kind == ConvKind::Stride2In112)
+		{
+			constexpr ConvConfig configs[3] = { { 2, 2, 6, 3 }, { 1, 2, 4, 1 }, { 2, 2, 8, 1 } };
+			return sizeClass == 2 && linAlg ? ConvConfig{ 2, 2, 2, 1 } : configs[sizeClass];
+		}
+		constexpr ConvConfig stride2In32[2][3] = { { { 2, 1, 2, 1 }, { 2, 2, 2, 1 }, { 1, 4, 2, 1 } },
+			{ { 1, 2, 2, 1 }, { 2, 2, 2, 1 }, { 1, 2, 2, 1 } } };
+		constexpr ConvConfig in64[2][3] = { { { 2, 1, 2, 1 }, { 2, 2, 2, 1 }, { 2, 2, 2, 1 } },
+			{ { 2, 1, 2, 1 }, { 1, 2, 4, 1 }, { 1, 2, 2, 1 } } };
+		return (kind == ConvKind::In64 ? in64 : stride2In32)[linAlg][sizeClass];
+	}
+
+	Blob ConvBlob(Path path, ConvKind kind, int sizeClass)
+	{
+#define PORT_CONV(prefix, layer) \
+	{ { prefix##layer##Small, sizeof(prefix##layer##Small) }, { prefix##layer##Medium, sizeof(prefix##layer##Medium) }, \
+	  { prefix##layer##Large, sizeof(prefix##layer##Large) } }
+		static constexpr Blob ags[4][3] = { PORT_CONV(PortConvAgs, In224), PORT_CONV(PortConvAgs, Stride2In112),
+			PORT_CONV(PortConvAgs, In64), PORT_CONV(PortConvAgs, Stride2In32) };
+		static constexpr Blob linAlg[4][3] = { PORT_CONV(PortConvLinAlg, In224), PORT_CONV(PortConvLinAlg, Stride2In112),
+			PORT_CONV(PortConvLinAlg, In64), PORT_CONV(PortConvLinAlg, Stride2In32) };
+		static constexpr Blob rdna3[4][3] = { PORT_CONV(PortConvRdna3, In224), PORT_CONV(PortConvRdna3, Stride2In112),
+			PORT_CONV(PortConvRdna3, In64), PORT_CONV(PortConvRdna3, Stride2In32) };
+#ifdef WMMA_EMULATION
+		static constexpr Blob rdna3Emu[4][3] = { PORT_CONV(PortConvRdna3Emu, In224),
+			PORT_CONV(PortConvRdna3Emu, Stride2In112), PORT_CONV(PortConvRdna3Emu, In64),
+			PORT_CONV(PortConvRdna3Emu, Stride2In32) };
+#endif
+#undef PORT_CONV
+		if (path == Path::LinAlg)
+			return linAlg[int(kind)][sizeClass];
+		if (path == Path::CooperativeMatrix)
+			return { PortCoopConvs[int(kind)][sizeClass].blob, PortCoopConvs[int(kind)][sizeClass].size };
+		switch (WaveMatrix::Layout())
+		{
+		case WaveMatrix::AmdLayout::Rdna3:
+			return rdna3[int(kind)][sizeClass];
+#ifdef WMMA_EMULATION
+		case WaveMatrix::AmdLayout::Rdna3Emulated:
+			return rdna3Emu[int(kind)][sizeClass];
+#endif
+		default:
+			return ags[int(kind)][sizeClass];
+		}
+	}
+
+	// The AMD intrinsics' refinement input kernel for the register layout found
+	Blob RefineInBlob()
+	{
+		switch (WaveMatrix::Layout())
+		{
+		case WaveMatrix::AmdLayout::Rdna3:
+			return B(PortRefineInRdna3);
+#ifdef WMMA_EMULATION
+		case WaveMatrix::AmdLayout::Rdna3Emulated:
+			return B(PortRefineInRdna3Emu);
+#endif
+		default:
+			return B(PortRefineInAgs);
+		}
+	}
+
+	// The U-Net's kernels per size class and layer
+	const PortUNetVariant (*UNetVariants(Path path))[12]
+	{
+		if (path == Path::LinAlg)
+			return PortUNetLinAlgLayers;
+		if (path == Path::CooperativeMatrix)
+			return PortUNetCoopLayers;
+
+		switch (WaveMatrix::Layout())
+		{
+		case WaveMatrix::AmdLayout::Rdna3:
+			return PortUNetRdna3Layers;
+#ifdef WMMA_EMULATION
+		case WaveMatrix::AmdLayout::Rdna3Emulated:
+			return PortUNetRdna3EmuLayers;
+#endif
+		default:
+			return PortUNetAgsLayers;
+		}
+	}
+
+	// Moves the port to a device. Its kernels come from the worker as they're needed (Ready)
+	bool Prepare(ID3D12Device* device)
+	{
+		if (port.device == device)
+			return !port.failed;
+
+		port = Port{};
+		port.device = device;
+		generation++;
+		port.increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		if (!(port.magic = CreateBuffer(4096)))
+		{
+			port.failed = true;
+			Log::Error("Network port: creating its buffers failed, XeFG's shaders run");
+		}
+
+		return !port.failed;
+	}
+
+	// XeFG's descriptor for register reg of type type in the captured dispatch
+	D3D12_GPU_DESCRIPTOR_HANDLE Descriptor(const Capture& c, D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg)
+	{
+		for (UINT i = 0; i < c.shader->params.size(); i++)
+		{
+			const auto& p = c.shader->params[i];
+			auto arg = c.args.find(i);
+			if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || arg == c.args.end())
+				continue;
+			for (const auto& r : p.ranges)
+				if (r.type == type && r.space == 0 && reg >= r.base && reg - r.base < r.count)
+					return { arg->second.value + uint64_t(r.offset + reg - r.base) * port.increment };
+		}
+		return { 0 };
+	}
+
+	constexpr auto Srv = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	constexpr auto Uav = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+
+	// XeFG's root constants (b0) of the captured dispatch
+	const std::vector<uint32_t>* Constants(const Capture& c)
+	{
+		for (UINT i = 0; i < c.shader->params.size(); i++)
+		{
+			const auto& p = c.shader->params[i];
+			auto arg = c.args.find(i);
+			if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && p.reg == 0 && p.space == 0 && arg != c.args.end())
+				return &arg->second.constants;
+		}
+		return nullptr;
+	}
+
+	// XeFG's root constants of every captured dispatch, at least count words each
+	bool AllConstants(const std::vector<Capture>& c, const std::vector<uint32_t>* (&k)[Layers], const uint32_t (&count)[Layers])
+	{
+		for (uint32_t i = 0; i < Layers; i++)
+			if (k[i] = Constants(c[i]); !k[i] || k[i]->size() < count[i])
+				return false;
+		return true;
+	}
+
+	void UavBarrier(ID3D12GraphicsCommandList* list)
+	{
+		D3D12_RESOURCE_BARRIER b{ D3D12_RESOURCE_BARRIER_TYPE_UAV };
+		barrier(list, 1, &b);
+	}
+
+	void Use(ID3D12GraphicsCommandList* list, const Kernel& kernel)
+	{
+		setRootSignature(list, kernel.rootSignature.Get());
+		setPipelineState(list, kernel.pso.Get());
+	}
+
+	// The cooperative matrices of list's device have the kernels' layout. Until the self-test has answered they don't:
+	// it's recorded into list once its kernel is there, and read on a later recording, when the GPU has run it
+	bool MatricesTested(ID3D12GraphicsCommandList* list)
+	{
+		std::scoped_lock guard(lock);
+		ComPtr<ID3D12Device> device;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
+			return false;
+
+		constexpr uint32_t Words = 33, Sentinel = 0xD0E5 | 32 << 16, WaitFrames = 240;
+		if (port.matrixTest == MatrixTest::NotRun && Ready(device.Get(), { B(PortMatrixSelfTest) }))
+		{
+			D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_READBACK };
+			D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4096, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+				D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+			// Only D3D12OnVk takes a shader's writes into mapped memory, and only it has cooperative matrices
+			if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+				nullptr, IID_PPV_ARGS(&port.matrixTestOut))))
+			{
+				port.matrixTest = MatrixTest::Failed;
+				Log::Error("Network port: creating the matrix self-test's buffer failed, XeFG's shaders run");
+				return false;
+			}
+
+			Use(list, K(PortMatrixSelfTest));
+			setUav(list, 0, port.matrixTestOut->GetGPUVirtualAddress());
+			dispatch(list, 1, 1, 1);
+			UavBarrier(list);
+			port.matrixTest = MatrixTest::Recorded;
+		}
+		else if (port.matrixTest == MatrixTest::Recorded)
+		{
+			const uint32_t* words = nullptr;
+			if (FAILED(port.matrixTestOut->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint32_t**>(&words)))))
+				words = nullptr;
+
+			if (words && words[Words - 1] == Sentinel)
+			{
+				const bool ok = std::all_of(words, words + Words - 1, [](uint32_t w) { return w >> 16 == 0x600D; });
+				port.matrixTest = ok ? MatrixTest::Passed : MatrixTest::Failed;
+				if (ok)
+					Log::Info("Network port: cooperative matrices have the kernels' layout");
+				else
+					Log::Warn("Network port: cooperative matrices have another layout ({:08X} {:08X} .. {:08X}), XeFG's "
+						"shaders run", words[0], words[1], words[31]);
+			}
+			else if (!words || ++port.matrixTestFrames > WaitFrames)
+			{
+				port.matrixTest = MatrixTest::Failed;
+				Log::Warn("Network port: the cooperative matrix self-test never answered, XeFG's shaders run");
+			}
+		}
+
+		return port.matrixTest == MatrixTest::Passed;
+	}
+
+	// halo: rows of zeros around the image (the U-Net's pooling convs read 2 past it)
+	bool EnsureTensor(Tensor& t, uint32_t width, uint32_t height, uint32_t channels, uint32_t halo = 2)
+	{
+		if (t.buffer && t.width == width && t.height == height && t.channels == channels && t.rows == height + halo)
+			return true;
+		if (t.buffer)
+			port.retired.push_back(std::move(t.buffer));
+		t = { nullptr, width, height, channels, (width + 15) / 16 * 16 + 18, height + halo };
+		// The tail takes the reads of pixels past the image and the convs' stores of lanes outside it
+		t.buffer = CreateBuffer(uint64_t(channels / 16) * t.rows * t.padded * 16 + 65536);
+		return t.buffer != nullptr;
+	}
+
+	// One repacking dispatch (PortCoarse.hlsl KIND 10..15): count threads, XeFG's buffers t0 / t1 -> out
+	void Repack(ID3D12GraphicsCommandList* list, const Kernel& kernel, ID3D12Resource* out, uint32_t count,
+		uint32_t cout, uint32_t chunks, uint32_t group, D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1 = {})
+	{
+		Use(list, kernel);
+		const uint32_t constants[4] = { count, cout, chunks, group };
+		setConstants(list, 0, 4, constants, 0);
+		setTable(list, 1, t0);
+		setTable(list, 2, t1.ptr ? t1 : t0);
+		setUav(list, 3, out->GetGPUVirtualAddress());
+		dispatch(list, (count + 63) / 64, 1, 1);
+	}
+
+	bool CreateLayer(Part& part, uint32_t i, uint64_t weightBytes, uint64_t paramBytes)
+	{
+		part.weights[i] = CreateBuffer(weightBytes);
+		part.params[i] = CreateBuffer(paramBytes);
+		return part.weights[i] && part.params[i];
+	}
+
+	// The repacked buffers are read-only from here on: after each ExecuteCommandLists they decay to common and get
+	// promoted on reads
+	void ToRead(ID3D12GraphicsCommandList* list, Part& part)
+	{
+		std::vector<D3D12_RESOURCE_BARRIER> barriers;
+		for (uint32_t i = 0; i < UNetLayers; i++)
+			for (ID3D12Resource* r : { part.weights[i].Get(), part.params[i].Get() })
+				if (r)
+				{
+					D3D12_RESOURCE_BARRIER b{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
+					b.Transition = { r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+						D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+					barriers.push_back(b);
+				}
+		barrier(list, UINT(barriers.size()), barriers.data());
+		part.repacked = true;
+	}
+
+	// One of the port's 3x3 convs (PortConv.hlsl) from tensor src to dst, UAV barrier after it
+	void RecordConv(ID3D12GraphicsCommandList* list, Path path, const Kernel& kernel, const ConvConfig& cfg,
+		const Tensor& src, const Tensor& dst, ID3D12Resource* weights, ID3D12Resource* params, uint32_t posScale,
+		uint32_t shifts, uint32_t clamp)
+	{
+		Use(list, kernel);
+		const uint32_t unitsX = ((dst.width + 15) / 16 + cfg.MT - 1) / cfg.MT;
+		const uint32_t k[12] = { dst.width, dst.height, dst.padded, posScale, shifts, unitsX, src.height, src.padded,
+			clamp, 0, 0, 0 };
+		setConstants(list, 0, 12, k, 0);
+		setUav(list, 1, src.buffer->GetGPUVirtualAddress());
+		setSrv(list, 2, weights->GetGPUVirtualAddress());
+		setSrv(list, 3, params->GetGPUVirtualAddress());
+		setUav(list, 4, dst.buffer->GetGPUVirtualAddress());
+		if (path == Path::AmdIntrinsics)
+			setUav(list, 5, port.magic->GetGPUVirtualAddress());
+		const uint32_t perGroup = cfg.WAVES / cfg.KSPLIT;
+		dispatch(list, (unitsX * dst.height + perGroup - 1) / perGroup, dst.channels / 16 / cfg.NT, 1);
+		UavBarrier(list);
+	}
+
+	// XeFG's weights of the coarse net -> the port's layouts, on the GPU, once, in the game's list ahead of the chain
+	bool RepackCoarse(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c)
+	{
+		auto& part = port.coarse;
+		for (uint32_t i = 0; i < Layers; i++)
+		{
+			const auto& l = c[i];
+			const auto w = Descriptor(l, Srv, i == 8 ? 2 : 1);
+			const auto bias = Descriptor(l, Srv, i == 8 ? 3 : 2);
+			const auto neg = Descriptor(l, Srv, 3);
+			if (!w.ptr || !bias.ptr || (i < 8 && !neg.ptr))
+				return false;
+
+			const uint32_t cout = i == 0 ? 128 : i == 8 ? 20 : 224, chunks = i == 1 ? 7 : 14;
+			const uint64_t weightBytes = i == 0 ? 128 * 9 * 4 : i == 8 ? 20 * 56 * 4 : uint64_t(cout) * 9 * chunks * 16;
+			if (!CreateLayer(part, i, weightBytes, i == 8 ? 20 * 4 : cout * 8))
+				return false;
+
+			const uint32_t dwords = uint32_t(weightBytes / 4);
+			if (i == 0)
+				Repack(list, K(PortRepack6468), part.weights[i].Get(), dwords, cout, 0, 0, w);
+			else if (i == 8)
+				Repack(list, K(PortRepackHead), part.weights[i].Get(), dwords, cout, 0, 0, w);
+			else
+				Repack(list, K(PortRepackConv), part.weights[i].Get(), dwords, cout, chunks, 8, w);
+
+			if (i == 8)
+				Repack(list, K(PortRepackHeadBias), part.params[i].Get(), 20, 20, 0, 0, bias);
+			else
+				Repack(list, K(PortRepackParams), part.params[i].Get(), cout, cout, 0, 0, bias, neg);
+		}
+		ToRead(list, part);
+		return true;
+	}
+
+	// NotReady: kernels are still being created, nothing recorded
+	enum class Result { Failed, NotReady, Done };
+
+	// The captured coarse net, the port's way. Failed: nothing recorded
+	Result RecordCoarse(Recording& r)
+	{
+		// Before any descriptor offset: it sets the descriptor size
+		ComPtr<ID3D12Device> device;
+		if (FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
+			return Result::Failed;
+
+		const auto& c = r.captured;
+		const std::vector<uint32_t>* k[Layers];
+		const auto features = Descriptor(c[0], Srv, 0);
+		const auto flow = Descriptor(c[8], Uav, 0);
+		if (!AllConstants(c, k, { 12, 11, 11, 11, 11, 11, 11, 11, 9 }) || !features.ptr || !flow.ptr)
+			return Result::Failed;
+
+		const auto& k0 = *k[0];
+		const uint32_t w0 = k0[4], h0 = k0[5], w1 = (*k[1])[4], h1 = (*k[1])[5];
+		const int sizeClass = CoarseSizeClass(w1);
+		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In112, sizeClass);
+		const Blob conv = ConvBlob(r.path, ConvKind::In224, sizeClass);
+		if (!Ready(device.Get(), { B(PortCoarseIn), B(PortCoarseHead), B(PortRepack6468), B(PortRepackConv),
+			B(PortRepackParams), B(PortRepackHead), B(PortRepackHeadBias), convDown, conv }))
+			return Result::NotReady;
+
+		auto& part = port.coarse;
+		auto& t = part.tensors;
+		if (!EnsureTensor(t[0], w0, h0, 128))
+			return Result::Failed;
+		for (uint32_t i = 1; i < 8; i++)
+			if (!EnsureTensor(t[i], w1, h1, 224))
+				return Result::Failed;
+
+		auto list = r.list;
+		if (!part.repacked && !RepackCoarse(list, c))
+			return Result::Failed;
+
+		if (!part.logged)
+		{
+			part.logged = true;
+			Log::Info("Network port ({}): coarse flow net {}x{} -> {}x{} -> {}x{} on the port's kernels",
+				PathName(r.path), k0[2], k0[3], w0, h0, w1, h1);
+		}
+
+		UavBarrier(list);
+
+		// 6468: features + t -> 128 channels
+		Use(list, K(PortCoarseIn));
+		const uint32_t c0[12] = { w0, h0, t[0].padded, k0[9], k0[10], k0[2], k0[3], k0[6], k0[7], k0[11],
+			c[0].shader->clamp, 0 };
+		setConstants(list, 0, 12, c0, 0);
+		setTable(list, 1, features);
+		setSrv(list, 2, part.weights[0]->GetGPUVirtualAddress());
+		setSrv(list, 3, part.params[0]->GetGPUVirtualAddress());
+		setUav(list, 4, t[0].buffer->GetGPUVirtualAddress());
+		dispatch(list, (w0 * h0 + 63) / 64, 128 / 16, 1);
+		UavBarrier(list);
+
+		// 11764 and 12068 x6: 3x3 convs on wave matrices
+		for (uint32_t i = 1; i < 8; i++)
+			RecordConv(list, r.path, K(i == 1 ? convDown.data : conv.data),
+				Config(r.path, i == 1 ? ConvKind::Stride2In112 : ConvKind::In224, sizeClass), t[i - 1], t[i],
+				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp);
+
+		// 6972: head on (last + first 224-channel tensor) -> XeFG's flow buffer
+		const auto& kh = *k[8];
+		Use(list, K(PortCoarseHead));
+		const uint32_t ch[12] = { t[7].width, t[7].height, kh[2], kh[7], kh[8], t[7].padded, t[1].padded,
+			c[8].shader->clamp, 0, 0, 0, 0 };
+		setConstants(list, 0, 12, ch, 0);
+		setUav(list, 1, t[7].buffer->GetGPUVirtualAddress());
+		setUav(list, 2, t[1].buffer->GetGPUVirtualAddress());
+		setSrv(list, 3, part.weights[8]->GetGPUVirtualAddress());
+		setSrv(list, 4, part.params[8]->GetGPUVirtualAddress());
+		setTable(list, 5, flow);
+		dispatch(list, kh[2] / 2 * t[7].height, 1, 1);
+		UavBarrier(list);
+		return Result::Done;
+	}
+
+	// XeFG's weights of the refinement net's layers 0..7 -> the port's layouts (5860 reads XeFG's own)
+	bool RepackRefine(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c)
+	{
+		auto& part = port.refine;
+		for (uint32_t i = 0; i < 8; i++)
+		{
+			const auto w = Descriptor(c[i], Srv, 1), bias = Descriptor(c[i], Srv, 2), neg = Descriptor(c[i], Srv, 3);
+			if (!w.ptr || !bias.ptr || !neg.ptr)
+				return false;
+
+			const uint32_t cout = i == 0 ? 32 : 64, chunks = i == 1 ? 2 : 4;
+			const uint64_t weightBytes = i == 0 ? cout * 10 * 8 : uint64_t(cout) * 9 * chunks * 16;
+			if (!CreateLayer(part, i, weightBytes, cout * 8))
+				return false;
+
+			if (i == 0)
+				Repack(list, K(PortRepack16432), part.weights[i].Get(), uint32_t(weightBytes / 4), cout, 0, 0, w);
+			else
+				Repack(list, K(PortRepackConv), part.weights[i].Get(), uint32_t(weightBytes / 4), cout, chunks, 16, w);
+			Repack(list, K(PortRepackParams), part.params[i].Get(), cout, cout, 0, 0, bias, neg);
+		}
+		ToRead(list, part);
+		return true;
+	}
+
+	// The captured refinement net, the port's way. Failed: nothing recorded
+	Result RecordRefine(Recording& r)
+	{
+		ComPtr<ID3D12Device> device;
+		if (FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
+			return Result::Failed;
+
+		const auto& c = r.captured;
+		const std::vector<uint32_t>* k[Layers];
+		const auto flow = Descriptor(c[0], Srv, 0), features = Descriptor(c[0], Srv, 4);
+		const auto headWeights = Descriptor(c[8], Srv, 2), headBias = Descriptor(c[8], Srv, 3);
+		const auto out = Descriptor(c[8], Uav, 0);
+		if (!AllConstants(c, k, { 12, 11, 11, 11, 11, 11, 11, 11, 9 }) || !flow.ptr || !features.ptr ||
+			!headWeights.ptr || !headBias.ptr || !out.ptr)
+			return Result::Failed;
+
+		const auto& k0 = *k[0];
+		const uint32_t w0 = k0[4], h0 = k0[5], w1 = (*k[1])[4], h1 = (*k[1])[5];
+		for (uint32_t i = 2; i < 8; i++)
+			if ((*k[i])[4] != w1 || (*k[i])[5] != h1)
+				return Result::Failed;
+
+		const int sizeClass = RefineSizeClass(w1);
+		const Blob in = r.path == Path::LinAlg ? B(PortRefineInLinAlg)
+			: r.path == Path::CooperativeMatrix ? B(PortRefineInCoop) : RefineInBlob();
+		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
+		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
+		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), B(PortRepackConv), B(PortRepackParams), in,
+			convDown, conv }))
+			return Result::NotReady;
+
+		auto& part = port.refine;
+		auto& t = part.tensors;
+		if (!EnsureTensor(t[0], w0, h0, 32))
+			return Result::Failed;
+		for (uint32_t i = 1; i < 8; i++)
+			if (!EnsureTensor(t[i], w1, h1, 64))
+				return Result::Failed;
+
+		auto list = r.list;
+		if (!part.repacked && !RepackRefine(list, c))
+			return Result::Failed;
+
+		if (!part.logged)
+		{
+			part.logged = true;
+			Log::Info("Network port ({}): refinement flow net {}x{} -> {}x{} on the port's kernels",
+				PathName(r.path), w0, h0, w1, h1);
+		}
+
+		UavBarrier(list);
+
+		// 16432: warped features + 1/4 flow + t -> 32 channels, on wave matrices
+		Use(list, K(in.data));
+		uint32_t c0[16] = {};
+		std::copy_n(k0.begin(), 12, c0);
+		c0[12] = t[0].padded, c0[13] = (w0 + 15) / 16;
+		setConstants(list, 0, 16, c0, 0);
+		setTable(list, 1, flow);
+		setTable(list, 2, features);
+		setSrv(list, 3, part.weights[0]->GetGPUVirtualAddress());
+		setSrv(list, 4, part.params[0]->GetGPUVirtualAddress());
+		setUav(list, 5, t[0].buffer->GetGPUVirtualAddress());
+		if (r.path == Path::AmdIntrinsics)
+			setUav(list, 6, port.magic->GetGPUVirtualAddress());
+		dispatch(list, (c0[13] * h0 + 3) / 4, 1, 1);
+		UavBarrier(list);
+
+		// 20336 and 20832 x6
+		for (uint32_t i = 1; i < 8; i++)
+			RecordConv(list, r.path, K(i == 1 ? convDown.data : conv.data),
+				Config(r.path, i == 1 ? ConvKind::Stride2In32 : ConvKind::In64, sizeClass), t[i - 1], t[i],
+				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp);
+
+		// 5860: head on (last + first 64-channel tensor) -> XeFG's flow buffer
+		const auto& kh = *k[8];
+		Use(list, K(PortRefineHead));
+		uint32_t ch[16] = {};
+		std::copy_n(kh.begin(), (std::min)(kh.size(), size_t(12)), ch);
+		// XeFG's threads: 8 x 8 per group of its dispatch
+		const uint32_t gx = c[8].groups[0] * 8, gy = c[8].groups[1] * 8;
+		ch[12] = t[7].padded, ch[13] = t[1].padded, ch[14] = h1, ch[15] = gx | gy << 16;
+		setConstants(list, 0, 16, ch, 0);
+		setUav(list, 1, t[7].buffer->GetGPUVirtualAddress());
+		setUav(list, 2, t[1].buffer->GetGPUVirtualAddress());
+		setTable(list, 3, headWeights);
+		setTable(list, 4, headBias);
+		setTable(list, 5, out);
+		dispatch(list, (gx * (std::min)(kh[5] / 2, gy) * 4 + 63) / 64, 1, 1);
+		UavBarrier(list);
+		return Result::Done;
+	}
+
+	// The U-Net's layers: channels, kind, the layer whose output an up layer adds (-1: XeFG's input texture)
+	enum class UNetKind : uint8_t { Pool, Conv, Up };
+
+	struct UNetLayer
+	{
+		uint32_t cin, cout;
+		UNetKind kind;
+		int skip;
+	};
+
+	constexpr UNetLayer UNetDefs[UNetLayers] = {
+		{ 16, 16, UNetKind::Pool, 0 }, { 16, 32, UNetKind::Pool, 0 }, { 32, 64, UNetKind::Pool, 0 },
+		{ 64, 128, UNetKind::Pool, 0 }, { 128, 64, UNetKind::Conv, 0 }, { 64, 64, UNetKind::Up, 2 },
+		{ 64, 32, UNetKind::Conv, 0 }, { 32, 32, UNetKind::Up, 1 }, { 32, 16, UNetKind::Conv, 0 },
+		{ 16, 16, UNetKind::Up, 0 }, { 16, 16, UNetKind::Conv, 0 }, { 16, 16, UNetKind::Up, -1 },
+	};
+
+	// XeFG's U-Net weights -> the port's tiles, its scales and biases -> one buffer per layer (scale, then bias)
+	bool RepackUNet(ID3D12GraphicsCommandList* list, const std::vector<Capture>& c)
+	{
+		auto& part = port.unet;
+		for (uint32_t i = 0; i < UNetLayers; i++)
+		{
+			const auto w = Descriptor(c[i], Srv, 1), scale = Descriptor(c[i], Srv, 2), bias = Descriptor(c[i], Srv, 3);
+			if (!w.ptr || !scale.ptr || !bias.ptr)
+				return false;
+
+			const auto& d = UNetDefs[i];
+			const uint32_t dwords = d.cout * 9 * d.cin / 4;
+			if (!CreateLayer(part, i, uint64_t(dwords) * 4, d.cout * 8))
+				return false;
+
+			Repack(list, K(PortRepackUNet), part.weights[i].Get(), dwords, d.cout, d.cin, 0, w);
+			Repack(list, K(PortRepackUNetParams), part.params[i].Get(), 2 * d.cout, d.cout, 0, 0, scale, bias);
+		}
+		ToRead(list, part);
+		return true;
+	}
+
+	// The captured U-Net, the port's way: XeFG's input texture (R81, half resolution, 16 channels) -> its output
+	// texture, the 11 textures between them (read by nothing else) stay unwritten. Failed: nothing recorded
+	Result RecordUNet(Recording& r)
+	{
+		ComPtr<ID3D12Device> device;
+		if (FAILED(r.list->GetDevice(IID_PPV_ARGS(&device))) || !Prepare(device.Get()))
+			return Result::Failed;
+
+		const auto& c = r.captured;
+		const auto input = Descriptor(c[0], Srv, 0), output = Descriptor(c[11], Uav, 0);
+		const std::vector<uint32_t>* k[UNetLayers];
+		for (uint32_t i = 0; i < UNetLayers; i++)
+			if (k[i] = Constants(c[i]); !k[i] || k[i]->size() < 2)
+				return Result::Failed;
+		if (!input.ptr || !output.ptr)
+			return Result::Failed;
+
+		// Sizes from the input's: pooling halves (rounding up), up layers take their skip's; XeFG's constants hold each
+		// layer's input size for the pooling ones and the output size for the others
+		const uint32_t W = (*k[0])[0], H = (*k[0])[1];
+		const int sizeClass = UNetSizeClass(W, H);
+		const auto& variants = UNetVariants(r.path)[sizeClass];
+		auto& part = port.unet;
+		auto& t = part.tensors;
+		uint32_t widths[UNetLayers], heights[UNetLayers];
+		uint32_t w = W, h = H;
+		for (uint32_t i = 0; i < UNetLayers; i++)
+		{
+			const auto& d = UNetDefs[i];
+			if (d.kind == UNetKind::Pool && ((*k[i])[0] != w || (*k[i])[1] != h))
+				return Result::Failed;
+			if (d.kind == UNetKind::Pool)
+				w = (w + 1) / 2, h = (h + 1) / 2;
+			else if (d.kind == UNetKind::Up)
+				w = d.skip < 0 ? W : widths[d.skip], h = d.skip < 0 ? H : heights[d.skip];
+			if (d.kind != UNetKind::Pool && ((*k[i])[0] != w || (*k[i])[1] != h))
+				return Result::Failed;
+			widths[i] = w, heights[i] = h;
+		}
+
+		const bool coop = r.path == Path::CooperativeMatrix;
+		const Blob upKernel = coop ? B(PortUNetUpCoop) : B(PortUNetUp);
+		const Blob upTexKernel = coop ? B(PortUNetUpTexCoop) : B(PortUNetUpTex);
+		std::vector<Blob> wanted = { B(PortRepackUNet), B(PortRepackUNetParams), upKernel, upTexKernel };
+		for (const auto& v : variants)
+			wanted.push_back({ v.blob, v.size });
+		if (!Ready(device.Get(), wanted))
+			return Result::NotReady;
+
+		for (uint32_t i = 0; i < UNetLayers; i++)
+		{
+			const auto& d = UNetDefs[i];
+			if (d.kind == UNetKind::Up && !variants[i].fused && !EnsureTensor(part.ups[i], widths[i], heights[i], d.cin, 4))
+				return Result::Failed;
+			if (i < UNetLayers - 1 && !EnsureTensor(t[i], widths[i], heights[i], d.cout, 4))
+				return Result::Failed;
+		}
+
+		auto list = r.list;
+		if (!part.repacked && !RepackUNet(list, c))
+			return Result::Failed;
+
+		if (!part.logged)
+		{
+			part.logged = true;
+			Log::Info("Network port ({}): fusion U-Net {}x{} on the port's kernels",
+				PathName(r.path), W, H);
+		}
+
+		UavBarrier(list);
+
+		for (uint32_t i = 0; i < UNetLayers; i++)
+		{
+			const auto& d = UNetDefs[i];
+			const auto& v = variants[i];
+			const Tensor* in = i > 0 ? &t[i - 1] : nullptr;
+			const Tensor* skip = d.kind == UNetKind::Up && d.skip >= 0 ? &t[d.skip] : nullptr;
+
+			if (d.kind == UNetKind::Up && !v.fused)
+			{
+				// skip + upsampled previous output -> the conv's input
+				const Tensor& up = part.ups[i];
+				Use(list, K((skip ? upKernel : upTexKernel).data));
+				const uint32_t ku[12] = { up.width, up.height, up.padded, up.rows, in->padded, in->rows,
+					skip ? skip->padded : 0, skip ? skip->rows : 0, 0, 0, 0, 0 };
+				setConstants(list, 0, 12, ku, 0);
+				setUav(list, 1, in->buffer->GetGPUVirtualAddress());
+				setUav(list, 2, (skip ? skip : in)->buffer->GetGPUVirtualAddress());
+				setUav(list, 3, up.buffer->GetGPUVirtualAddress());
+				if (!skip)
+					setTable(list, 4, input);
+				dispatch(list, (up.width * up.height + 63) / 64, d.cin / 16, 1);
+				UavBarrier(list);
+				in = &up;
+			}
+
+			// Conv positions in units of MT x 16 pixels of a row, or (pooling, fused up) 16 pixels x MT rows
+			const bool pool = d.kind == UNetKind::Pool, vertical = pool || v.fused;
+			const uint32_t outW = widths[i], outH = heights[i];
+			const uint32_t convW = pool ? 2 * outW : outW, convH = pool ? 2 * outH : outH;
+			const uint32_t tilesX = (convW + 15) / 16;
+			const uint32_t unitsX = vertical ? tilesX : (tilesX + v.MT - 1) / v.MT;
+			const uint32_t unitsY = pool ? outH : vertical ? (convH + v.MT - 1) / v.MT : convH;
+			const Tensor* out = i < UNetLayers - 1 ? &t[i] : nullptr;
+			const uint32_t kc[12] = { convW, convH, out ? out->padded : 0, unitsX, in ? in->rows : 0, in ? in->padded : 0,
+				outW, outH, out ? out->rows : 0, unitsY, skip ? skip->padded : 0, skip ? skip->rows : 0 };
+			const auto params = part.params[i]->GetGPUVirtualAddress();
+			Use(list, K(v.blob));
+			setConstants(list, 0, 12, kc, 0);
+			setUav(list, 1, (in ? in->buffer : port.magic)->GetGPUVirtualAddress());
+			setSrv(list, 2, part.weights[i]->GetGPUVirtualAddress());
+			setSrv(list, 3, params);
+			setSrv(list, 4, params + d.cout * 4);
+			setUav(list, 5, (out ? out->buffer : port.magic)->GetGPUVirtualAddress());
+			UINT slot = 6;
+			if (i == 0 || (v.fused && !skip))
+				setTable(list, slot++, input);
+			else if (v.fused)
+				setUav(list, slot++, skip->buffer->GetGPUVirtualAddress());
+			if (!out)
+				setTable(list, slot++, output);
+			if (r.path == Path::AmdIntrinsics)
+				setUav(list, slot++, port.magic->GetGPUVirtualAddress());
+			dispatch(list, (unitsX * unitsY + v.WAVES - 1) / v.WAVES, d.cout / 16 / v.NT, 1);
+			UavBarrier(list);
+		}
+		return Result::Done;
+	}
+
+	void Apply(ID3D12GraphicsCommandList* list, ID3D12RootSignature* rootSignature, ID3D12PipelineState* pso,
+		const std::map<UINT, Arg>& args)
+	{
+		if (rootSignature)
+			setRootSignature(list, rootSignature);
+		for (const auto& [i, a] : args)
+		{
+			switch (a.type)
+			{
+			case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: setTable(list, i, { a.value }); break;
+			case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+				setConstants(list, i, UINT(a.constants.size()), a.constants.data(), 0);
+				break;
+			case D3D12_ROOT_PARAMETER_TYPE_CBV: setCbv(list, i, a.value); break;
+			case D3D12_ROOT_PARAMETER_TYPE_SRV: setSrv(list, i, a.value); break;
+			case D3D12_ROOT_PARAMETER_TYPE_UAV: setUav(list, i, a.value); break;
+			}
+		}
+		if (pso)
+			setPipelineState(list, pso);
+	}
+
+	// XeFG's own dispatches as captured, when the port can't take them
+	void Replay(Recording& r)
+	{
+		for (const auto& c : r.captured)
+		{
+			Apply(r.list, c.rootSignature, c.pso, c.args);
+			dispatch(r.list, c.groups[0], c.groups[1], c.groups[2]);
+			UavBarrier(r.list);
+		}
+	}
+
+	// The captured dispatches are a whole part: first, down, 6 convs, head (the head is the last one captured)
+	bool IsPart(const std::vector<Capture>& c, Layer first)
+	{
+		if (c.size() != Layers || c[0].shader->layer != first || c[1].shader->layer != Layer(int(first) + 1))
+			return false;
+		for (uint32_t i = 2; i < 8; i++)
+			if (c[i].shader->layer != Layer(int(first) + 2))
+				return false;
+		return true;
+	}
+
+	// The captured dispatches are the whole U-Net (the last one is its second 35852)
+	bool IsUNet(const std::vector<Capture>& c)
+	{
+		if (c.size() != UNetLayers)
+			return false;
+		for (uint32_t i = 0; i < UNetLayers; i++)
+			if (c[i].shader->layer != (i < 11 ? Layer(int(Layer::UNet0) + i) : Layer::UNet9))
+				return false;
+		return true;
+	}
+
+	// What XeFG recorded of a part that didn't match and every pipeline it created: no entry of the part's first shader's
+	// size means the pipelines never reached OnPipeline or are other blobs
+	void LogSeen(uint32_t part, const std::vector<Capture>& c)
+	{
+		// The sizes of the part's first layer, in every set
+		std::set<size_t> firsts;
+		const Layer first = Layer(part == 0 ? int(Layer::CoarseIn) : part == 1 ? int(Layer::RefineIn) : int(Layer::UNet0));
+		for (const auto& k : KnownShaders)
+			if (k.layer == first)
+				firsts.insert(k.size);
+
+		std::string layers;
+		for (const auto& cap : c)
+			layers += std::format("{}{}", layers.empty() ? "" : ", ", LayerNames[int(cap.shader->layer)]);
+
+		std::vector<Seen> list;
+		{
+			std::scoped_lock guard(lock);
+			list = seen;
+		}
+
+		const auto sameSize = std::ranges::count_if(list, [&](const Seen& s) { return firsts.contains(s.size); });
+		Log::Info("Network port: {} captured [{}], XeFG created {} distinct compute pipelines, {} of the first shader's sizes "
+			"(size:hash, ? unknown)", PartNames[part], layers, list.size(), sameSize);
+
+		std::string line;
+		uint32_t n = 0;
+		for (const auto& s : list)
+		{
+			line += std::format("{}{}:{:016x}{}", line.empty() ? "" : " ", s.size, s.hash, s.known ? "" : "?");
+			if (++n % 6 == 0 || n == list.size())
+			{
+				Log::Info("Network port: pipelines {}", line);
+				line.clear();
+			}
+		}
+	}
+
+	// A part that didn't match: its captured dispatches run as XeFG recorded them, from now on its shaders are left alone
+	void Fail(Recording& r, uint32_t part)
+	{
+		Log::Error("Network port: XeFG's {} wasn't as expected ({} dispatches), XeFG's shaders run from now on",
+			PartNames[part], r.captured.size());
+		LogSeen(part, r.captured);
+		partOff[part] = true;
+		Replay(r);
+		r.captured.clear();
+		// XeFG's state as it left it
+		Apply(r.list, r.rootSignature, r.pso, r.args);
+	}
+
+	// Set when the flow upsample runs XeFG's own shader, which can't scale
+	std::atomic<bool> flowUnscaled = false;
+
+	// With both flow nets at 0.5 their outputs don't depend on the generated frame: the coarse flow at 1/4 and the
+	// refinement's residual at 1/16 are the same for every frame of a pair, and nothing but the nets writes XeFG's two
+	// buffers that hold them. So only a pair's first evaluation runs the nets (with what feeds them: the coarse flow's
+	// upsamples and the feature warp), the others leave everything from the coarse net's first dispatch up to the flow
+	// upsample out and only scale the flows again. This is the pair whose flows the buffers hold
+	struct PairFlows
+	{
+		const void* key = nullptr;
+		uint32_t dispatches = 0; // of the flow nets in the first evaluation
+	};
+	PairFlows pairFlows;
+	// XeFG didn't record the flow nets the same way in a later evaluation: every evaluation runs them from then on
+	std::atomic<bool> shareOff = false;
+
+	// XeFG recorded something else than the first evaluation's flow nets: the dispatches left out run after all, as
+	// XeFG set them up (with the frame's own time, so its flows aren't scaled either)
+	void Unshare(Recording& r)
+	{
+		Log::Error("Network port: XeFG recorded {} dispatches where the pair's first evaluation had {} for its flow nets, "
+			"every generated frame runs them from now on", r.skipped.size(), r.span);
+		shareOff = true;
+		for (const auto& c : r.skipped)
+		{
+			Apply(r.list, c.rootSignature, c.pso, c.args);
+			dispatch(r.list, c.groups[0], c.groups[1], c.groups[2]);
+			UavBarrier(r.list);
+		}
+		r.skipped.clear();
+		r.reuse = r.between = false;
+		r.time = 0.0f;
+		// XeFG's state as it left it
+		Apply(r.list, r.rootSignature, r.pso, r.args);
+	}
+
+	// True for a dispatch of the flow nets that is left out. In the evaluation that runs them it only counts them
+	bool Shared(Recording& r, UINT x, UINT y, UINT z)
+	{
+		if (!r.pair)
+			return false;
+
+		const bool first = r.shader && r.shader->layer == Layer::CoarseIn;
+		const bool up = r.shader && r.shader->layer == Layer::FlowUp;
+
+		if (!r.reuse)
+		{
+			if (r.between && up)
+				r.between = false;
+			else if (r.between)
+				r.span++;
+			else if (first && r.span == 0)
+				r.between = true, r.span = 1;
+			return false;
+		}
+
+		if (r.between)
+		{
+			if (up)
+			{
+				r.between = false;
+				if (r.skipped.size() != r.span)
+					Unshare(r);
+				r.skipped.clear();
+				return false;
+			}
+
+			r.skipped.push_back({ r.shader, r.rootSignature, r.pso, r.args, { x, y, z } });
+			if (r.skipped.size() > r.span)
+				Unshare(r);
+			return true;
+		}
+
+		if (!first || r.left)
+			return false;
+
+		r.between = r.left = true;
+		r.skipped.push_back({ r.shader, r.rootSignature, r.pso, r.args, { x, y, z } });
+		return true;
+	}
+
+	// The time XeFG's flow nets take, as their first layers get it in word 11 of their root constants
+	constexpr uint32_t NetTime(float time) { return uint32_t(std::clamp(int(time * 127.0f), 0, 127)); }
+
+	// A time to scale the flows to: the first layer of both flow nets gets 0.5 instead, and the flow upsample the scales
+	// from the middle frame's flows to the time's. Just before the dispatch, when the shader and its constants are known
+	void Retime(Recording& r)
+	{
+		if (r.time <= 0.0f || !r.shader || flowUnscaled)
+			return;
+
+		const Layer layer = r.shader->layer;
+		const bool net = layer == Layer::CoarseIn || layer == Layer::RefineIn;
+		if (!net && layer != Layer::FlowUp)
+			return;
+
+		if (net)
+		{
+			// Without the upsample that scales, the nets keep the time
+			std::scoped_lock guard(lock);
+			if (std::ranges::none_of(shaders, [](const auto& s) { return s.second.layer == Layer::FlowUp; }))
+				return;
+		}
+
+		for (auto& [index, arg] : r.args)
+		{
+			if (arg.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+				continue;
+
+			if (net)
+			{
+				if (arg.constants.size() != 12 || arg.constants[11] != NetTime(r.time))
+					continue;
+				arg.constants[11] = NetTime(0.5f);
+				r.retimed++;
+			}
+			else
+			{
+				// Only flows of nets that ran at 0.5 are the middle frame's
+				if (arg.constants.size() != 13 || r.retimed != 2)
+					continue;
+				const float scales[2] = { 2.0f * r.time, 2.0f * (1.0f - r.time) };
+				memcpy(&arg.constants[1], &scales[0], sizeof(float));
+				memcpy(&arg.constants[5], &scales[1], sizeof(float));
+				r.scaled = true;
+
+				static bool logged = false;
+				if (!std::exchange(logged, true))
+					Log::Info("Interpolation time: XeFG's flow nets run at 0.5, their flows are scaled to the frame's time");
+			}
+
+			setConstants(r.list, index, UINT(arg.constants.size()), arg.constants.data(), 0);
+		}
+	}
+
+	void STDMETHODCALLTYPE HookSetPipelineState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
+	{
+		if (auto r = On(list))
+		{
+			r->pso = pso;
+			std::scoped_lock guard(lock);
+			auto it = shaders.find(pso);
+			r->shader = it == shaders.end() ? nullptr : &it->second;
+		}
+		if (padSplat)
+		{
+			std::scoped_lock guard(splatLock);
+			for (const auto& splat : splats)
+				if (splat.xefg.Get() == pso)
+					pso = splat.padded.Get();
+		}
+		setPipelineState(list, pso);
+	}
+
+	void STDMETHODCALLTYPE HookSetRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* rootSignature)
+	{
+		if (auto r = On(list))
+			r->rootSignature = rootSignature, r->args.clear();
+		setRootSignature(list, rootSignature);
+	}
+
+	void STDMETHODCALLTYPE HookSetTable(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE handle)
+	{
+		if (auto r = On(list))
+			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, handle.ptr };
+		setTable(list, i, handle);
+	}
+
+	void STDMETHODCALLTYPE HookSetConstant(ID3D12GraphicsCommandList* list, UINT i, UINT value, UINT offset)
+	{
+		if (auto r = On(list))
+		{
+			auto& a = r->args[i];
+			a.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+			if (a.constants.size() <= offset)
+				a.constants.resize(offset + 1);
+			a.constants[offset] = value;
+		}
+		setConstant(list, i, value, offset);
+	}
+
+	void STDMETHODCALLTYPE HookSetConstants(ID3D12GraphicsCommandList* list, UINT i, UINT count, const void* values,
+		UINT offset)
+	{
+		if (auto r = On(list))
+		{
+			auto& a = r->args[i];
+			a.type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+			if (a.constants.size() < offset + count)
+				a.constants.resize(offset + count);
+			memcpy(a.constants.data() + offset, values, count * 4);
+		}
+		setConstants(list, i, count, values, offset);
+	}
+
+	void STDMETHODCALLTYPE HookSetCbv(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_VIRTUAL_ADDRESS address)
+	{
+		if (auto r = On(list))
+			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_CBV, address };
+		setCbv(list, i, address);
+	}
+
+	void STDMETHODCALLTYPE HookSetSrv(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_VIRTUAL_ADDRESS address)
+	{
+		if (auto r = On(list))
+			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_SRV, address };
+		setSrv(list, i, address);
+	}
+
+	void STDMETHODCALLTYPE HookSetUav(ID3D12GraphicsCommandList* list, UINT i, D3D12_GPU_VIRTUAL_ADDRESS address)
+	{
+		if (auto r = On(list))
+			r->args[i] = { D3D12_ROOT_PARAMETER_TYPE_UAV, address };
+		setUav(list, i, address);
+	}
+
+	void STDMETHODCALLTYPE HookDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z)
+	{
+		auto r = On(list);
+		if (r && Shared(*r, x, y, z))
+			return;
+		if (r)
+			Retime(*r);
+
+		if (!r || r->path == Path::None)
+			return dispatch(list, x, y, z);
+
+		// A dispatch that isn't of the part being captured: the part is incomplete and must run before it
+		if (!r->captured.empty() &&
+			(!r->shader || PartOf(r->shader->layer) != PartOf(r->captured.front().shader->layer)))
+			Fail(*r, PartOf(r->captured.front().shader->layer));
+
+		if (!r->shader || r->shader->layer == Layer::FlowUp || partOff[PartOf(r->shader->layer)])
+			return dispatch(list, x, y, z);
+
+		r->captured.push_back({ r->shader, r->rootSignature, r->pso, r->args, { x, y, z } });
+		// The last dispatch of a part: a head, or the U-Net's second 35852
+		const Layer layer = r->shader->layer;
+		const bool unet = layer == Layer::UNet9 && r->captured.size() == UNetLayers;
+		if (layer != Layer::CoarseHead && layer != Layer::RefineHead && !unet)
+			return;
+
+		auto result = Result::Failed;
+		{
+			std::scoped_lock guard(lock);
+			if (!port.failed)
+				result = layer == Layer::CoarseHead ? IsPart(r->captured, Layer::CoarseIn) ? RecordCoarse(*r) : Result::Failed :
+					layer == Layer::RefineHead ? IsPart(r->captured, Layer::RefineIn) ? RecordRefine(*r) : Result::Failed :
+					IsUNet(r->captured) ? RecordUNet(*r) : Result::Failed;
+		}
+
+		if (result == Result::NotReady)
+		{
+			// The kernels are being created, XeFG's own shaders run meanwhile
+			Replay(*r);
+		}
+		else if (result == Result::Failed)
+		{
+			Fail(*r, PartOf(layer));
+			return;
+		}
+
+		r->captured.clear();
+		// XeFG's state as it left it
+		Apply(list, r->rootSignature, r->pso, r->args);
+	}
+
+	void Hook(ID3D12GraphicsCommandList* list)
+	{
+		// ponytail: patches the shared vtable of each command list class XeFG records into for good, other lists pass
+		// through
+		static std::mutex hookLock;
+		std::scoped_lock guard(hookLock);
+		auto vtable = *reinterpret_cast<void***>(list);
+		const size_t count = classCount;
+		for (size_t i = 0; i < count; i++)
+			if (listClasses[i].vtable == vtable)
+				return;
+		if (count == MaxListClasses)
+		{
+			Log::Warn("Network port: XeFG records into more than {} command list classes, not ported", MaxListClasses);
+			off = true;
+			return;
+		}
+
+		static constexpr std::pair<std::string_view, void*> hooks[Methods]{
+			{ "SetPipelineState", &HookSetPipelineState }, { "SetComputeRootSignature", &HookSetRootSignature },
+			{ "SetComputeRootDescriptorTable", &HookSetTable }, { "SetComputeRoot32BitConstant", &HookSetConstant },
+			{ "SetComputeRoot32BitConstants", &HookSetConstants }, { "SetComputeRootConstantBufferView", &HookSetCbv },
+			{ "SetComputeRootShaderResourceView", &HookSetSrv }, { "SetComputeRootUnorderedAccessView", &HookSetUav },
+			{ "Dispatch", &HookDispatch }, { "ResourceBarrier", nullptr },
+		};
+		size_t slots[Methods];
+		ListClass& entry = listClasses[count];
+		entry.vtable = vtable;
+		for (size_t m = 0; m < Methods; m++)
+		{
+			slots[m] = 0;
+			while (D3D12Vtables::GraphicsCommandListMethods[slots[m]] != hooks[m].first)
+				slots[m]++;
+			entry.original[m] = vtable[slots[m]];
+		}
+		// The originals are in place before any hook of this class can run
+		classCount = count + 1;
+		for (size_t m = 0; m < Methods; m++)
+		{
+			if (!hooks[m].second)
+				continue;
+			DWORD protection;
+			VirtualProtect(&vtable[slots[m]], sizeof(void*), PAGE_READWRITE, &protection);
+			vtable[slots[m]] = hooks[m].second;
+			VirtualProtect(&vtable[slots[m]], sizeof(void*), protection, &protection);
+		}
+		if (count > 0)
+			Log::Info("Network port: XeFG records into another command list class ({} so far)", count + 1);
+	}
+} // namespace
+
+void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t size)
+{
+	if (!pso || !blob || creatingKernel)
+		return;
+
+	const uint64_t hash = Fnv(blob, size);
+
+	if (size == SplatSize && hash == SplatHash)
+	{
+		// XeFG's shaders carry their root signature
+		ComPtr<ID3D12Device> device;
+		ComPtr<ID3D12RootSignature> rootSignature;
+		Splat splat{ pso };
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+		desc.CS = { XeFGSplatPadded, sizeof(XeFGSplatPadded) };
+		creatingKernel = true;
+		const bool created = SUCCEEDED(pso->GetDevice(IID_PPV_ARGS(&device))) &&
+			SUCCEEDED(device->CreateRootSignature(0, blob, size, IID_PPV_ARGS(&rootSignature))) &&
+			(desc.pRootSignature = rootSignature.Get(), true) &&
+			SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&splat.padded)));
+		creatingKernel = false;
+
+		if (!created)
+			Log::Warn("Padded motion vector splat: the pipeline couldn't be created, XeFG's own is used");
+		else
+		{
+			std::scoped_lock guard(splatLock);
+			splats.push_back(std::move(splat));
+		}
+
+		return;
+	}
+
+	if (off)
+		return;
+	const Known* known = nullptr;
+	for (const auto& k : KnownShaders)
+		if (k.size == size && !known && hash == k.hash)
+			known = &k;
+
+	{
+		std::scoped_lock guard(lock);
+		if (seen.size() < MaxSeen && !std::ranges::any_of(seen, [&](const Seen& s) { return s.size == size && s.hash == hash; }))
+			seen.push_back({ size, hash, known != nullptr });
+	}
+
+	if (!known)
+		return;
+
+	Shader shader{ known->layer, known->clamp, {}, pso };
+	ComPtr<ID3D12VersionedRootSignatureDeserializer> deserializer;
+	const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
+	if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(blob, size, IID_PPV_ARGS(&deserializer))) ||
+		FAILED(deserializer->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc)))
+		return;
+
+	for (UINT i = 0; i < desc->Desc_1_1.NumParameters; i++)
+	{
+		const auto& rp = desc->Desc_1_1.pParameters[i];
+		Param param{ rp.ParameterType };
+		if (rp.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+		{
+			UINT offset = 0;
+			for (UINT k = 0; k < rp.DescriptorTable.NumDescriptorRanges; k++)
+			{
+				const auto& range = rp.DescriptorTable.pDescriptorRanges[k];
+				if (range.OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+					offset = range.OffsetInDescriptorsFromTableStart;
+				param.ranges.push_back({ range.RangeType, range.BaseShaderRegister, range.NumDescriptors,
+					range.RegisterSpace, offset });
+				offset += range.NumDescriptors;
+			}
+		}
+		else if (rp.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+			param.reg = rp.Constants.ShaderRegister, param.space = rp.Constants.RegisterSpace;
+		else
+			param.reg = rp.Descriptor.ShaderRegister, param.space = rp.Descriptor.RegisterSpace;
+		shader.params.push_back(std::move(param));
+	}
+
+	std::scoped_lock guard(lock);
+	shaders[pso] = std::move(shader);
+}
+
+void NetworkPort::Release(ID3D12Device* device)
+{
+	{
+		std::scoped_lock guard(lock);
+		if (port.device != device)
+			return;
+
+		port = Port{};
+		generation++;
+		shaders.clear();
+	}
+
+	// The kernels still queued are that device's, and so is the one the worker may be creating
+	std::unique_lock guard(queue.mutex);
+	queue.jobs.clear();
+	queue.pending.clear();
+	queue.total = queue.done = 0;
+	queue.idle.wait(guard, [] { return !queue.busy; });
+}
+
+NetworkPort::KernelProgress NetworkPort::Progress()
+{
+	const uint32_t total = queue.total, done = (std::min)(uint32_t(queue.done), total);
+	return { done, total };
+}
+
+std::span<const uint8_t> NetworkPort::Replacement(const void* blob, size_t size)
+{
+	if (!blob || flowUnscaled)
+		return {};
+
+	for (const auto& k : KnownShaders)
+		if (k.layer == Layer::FlowUp && k.size == size && Fnv(blob, size) == k.hash)
+			return XeFGFlowUp;
+
+	return {};
+}
+
+void NetworkPort::ReplacementFailed()
+{
+	flowUnscaled = true;
+}
+
+void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat)
+{
+	static const bool ownSplat = []
+		{
+			char setting[8]{};
+			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_PADDED_SPLAT", setting, sizeof(setting)) && setting[0] == '0';
+			if (zero)
+				Log::Info("Half-res motion vectors: XeFG's own splat (DLSSG_TO_XEFG_PADDED_SPLAT=0)");
+			return zero;
+		}();
+
+	if (paddedSplat && !ownSplat && list)
+	{
+		Hook(list);
+		padSplat = true;
+
+		// Pairs XeFG released its pipeline of (only this list holds it): XeFG's previous contexts'
+		std::scoped_lock guard(splatLock);
+		std::erase_if(splats, [](const Splat& s) { s.xefg->AddRef(); return s.xefg->Release() == 1; });
+	}
+
+	{
+		// Whatever this evaluation turns out to record, a pair's first one ends the flows of the pair before
+		std::scoped_lock guard(lock);
+		if (pair.first || !pair.key)
+			pairFlows = {};
+	}
+
+	static const bool disabled = []
+		{
+			char setting[8]{};
+			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_PORT", setting, sizeof(setting)) && setting[0] == '0';
+			if (zero)
+				Log::Info("Network port: off (DLSSG_TO_XEFG_PORT=0)");
+			return zero;
+		}();
+
+	static const bool ownTime = []
+		{
+			char setting[8]{};
+			const bool zero = GetEnvironmentVariableA("DLSSG_TO_XEFG_FLOW_TIME", setting, sizeof(setting)) && setting[0] == '0';
+			if (zero)
+				Log::Info("Interpolation time: XeFG's flow nets get the frame's time (DLSSG_TO_XEFG_FLOW_TIME=0)");
+			return zero;
+		}();
+
+	if (disabled)
+		path = Path::None;
+	if (ownTime)
+		time = 0.0f;
+
+	if (off || (path == Path::None && time <= 0.0f) || !list)
+		return;
+
+	Hook(list);
+	if (off)
+		return;
+
+	// Before XeFG sets anything on the list: the self-test leaves its own pipeline and root signature there
+	if (path == Path::CooperativeMatrix && !MatricesTested(list))
+		path = Path::None;
+	if (path == Path::None && time <= 0.0f)
+		return;
+
+	static thread_local Recording r;
+	r = Recording{ list, path, time };
+	recording = &r;
+
+	std::scoped_lock guard(lock);
+	if (time > 0.0f && !shareOff)
+	{
+		r.pair = pair.key;
+		// The buffers hold flows of nets that ran at 0.5, which is what the flow upsample scales
+		if (!pair.first && pair.key && pairFlows.key == pair.key && pairFlows.dispatches)
+			r.reuse = true, r.retimed = 2, r.span = pairFlows.dispatches;
+	}
+	// Pipelines XeFG released (only the map holds them): XeFG's previous contexts'
+	for (auto it = shaders.begin(); it != shaders.end();)
+	{
+		it->second.pso->AddRef();
+		it = it->second.pso->Release() == 1 ? shaders.erase(it) : std::next(it);
+	}
+	// Tensors of other sizes are surely done after a while
+	if (port.retired.size() > 64)
+		port.retired.erase(port.retired.begin(), port.retired.begin() + 32);
+}
+
+void NetworkPort::End()
+{
+	padSplat = false;
+
+	if (recording && recording->pair)
+	{
+		auto& r = *recording;
+		// XeFG never got to the flow upsample
+		if (r.reuse && r.between)
+			Unshare(r);
+
+		std::scoped_lock guard(lock);
+		if (!r.reuse && !r.between && r.span && r.retimed == 2 && r.scaled && !shareOff)
+			pairFlows = { r.pair, r.span };
+		else if (!r.left)
+			pairFlows = {};
+	}
+
+	if (recording && !recording->captured.empty())
+	{
+		// XeFG stopped in the middle of a ported part: that part is XeFG's from here on, the others stay
+		Log::Error("Network port: {} of XeFG's dispatches left over, recording them", recording->captured.size());
+		partOff[PartOf(recording->captured.front().shader->layer)] = true;
+		Replay(*recording);
+		Apply(recording->list, recording->rootSignature, recording->pso, recording->args);
+	}
+	recording = nullptr;
+}

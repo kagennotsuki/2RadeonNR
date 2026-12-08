@@ -4,32 +4,32 @@
 > 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
 > 许可：**PolyForm Noncommercial License 1.0.0**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
-**基于 OptiScaler / FSR / REFramework 注入采集游戏渲染帧数据：渲染与超分 / OpenRR 光线重建由主卡执行，AMD 副卡仅独立执行 Neural Radiance（NR）推理与合成，并通过 DComp 透明覆盖层直接呈现在副卡显示器上的双卡协同方案。**
+**核心能力：由主卡负责游戏渲染与超分 / 光线重建，AMD 副卡基于主卡传入的完整运动矢量（MV）与深度（Depth）引导数据，独立完成两大核心工作——① Neural Radiance（NR）神经网络画质推理，与 ② 后置 XeFG 多倍帧生成（`2x–6x`），并通过 DComp 透明覆盖层直接呈现在副卡显示器上。**
 
-项目已全面完成 **`2RadeonNR` 全量更名**（迁移 `cogpu_*` 文件名、宏与导出符号至 `2radeonnr*`），支持 **DX12**（如《赛博朋克 2077》）、**RE 引擎 / REFramework**（如 RE9）与 **Vulkan**（如《明日方舟：终末地》）三条路线，并提供**三分包离线图形安装器（`2RadeonNR-Installer.exe`）**。
+其余能力（DX12 / RE 引擎 / Vulkan 三路线跨卡采集、锁相步调与双线程解耦、Present 原帧锁帧、角落性能浮层、UI 自动直通、统一热键及离线图形安装器）均围绕上述两大副卡核心展开，用于保障稳定接管、画面节奏与开箱即用。
 
 ---
 
-## 本版更新要点（`v2026.12.08` · 基于 `v2026.12.02` 以来全部更新）
+## 核心能力与架构定位
 
-- **B 形态副卡后置 XeFG 多倍帧生成（`2x–6x`）与双线程锁相架构（DX12 / RE 引擎）**：
-  - 集成并适配 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（GPL-3.0）底层直调、`Model 18`、AMD RDNA4/RDNA3 INT8 WMMA、`NetworkPort` 自研光流/U-Net 核、`ShareFlows`、半分辨率 MV/Depth 与 `XeFGSplatPadded`，运行时动态加载本地 `libxess_fg.dll`（包内不夹带 Intel 专有 DLL）；
-  - 重构为 `GenThread` + `PresentThread` 真双线程解耦 Ping-Pong 输出池与 6 槽引脚池，结合自研 `PhaseClock` + `MomentDelayPacer` 锁相步调器（`Queue target` / `Even pacing`）、`FLIP_DISCARD`、`DXGI_PRESENT_DO_NOT_WAIT` 防倒灌与 `Auto backpressure` 自适应防丢帧背压。
-- **全端原帧锁帧器（`GameFpsLimiter`）与角落帧率/延迟浮层（HUD）**：
-  - 在 DX12、RE 引擎与 Vulkan 主交换链 `Present` 出口适配高精度原帧锁帧器（支持 **关闭（默认）/ 自动贴合副卡 / 手动固定 `20–120 FPS`**，并隔离副卡合成交换链防止错锁跌帧）；
-  - 新增无锁角落性能浮层（兼容 SDR / HDR10 PQ / scRGB 与 Vulkan 原生直通画面），支持精简/详细模式，展示主卡输入帧率、副卡 NR+FG 输出帧率、副卡+补帧附加延迟（`B+FG`）与估算 `PCL`。
-- **全端统一热键与 `Home` 一键开关 XeFG**：
-  - 将 DX12 / RE 引擎 / Vulkan 默认快捷键统一为 **`Del` 独立面板 / `End` 开关 NR / `Home` 开关 XeFG（在 `1x` 与上次记忆倍率间切换，默认 `2x`）/ `Page Up` 浮层开关 / `Page Down` 浮层精简详细**，全部支持面板内单键重绑与保存；
-  - 清理 A 形态残留与误导日志，修复 OpenRR 单帧竞态误卸覆盖层、`PatchIatEntry` SEH 防《巫师3》等进程按 `Del` 闪退，以及首次打开菜单触发 UI Gate 短暂退 NR 误判。
-- **全新三分包离线图形安装器（`installer/`，`2RadeonNR-Installer.exe`）**：
-  - 按「Part 1 跨卡 NR 与安装器 / Part 2 DX12 与 Vulkan（RedOtter）/ Part 3 RE 引擎（OpenNR）」拆分为 3 个可合并解压至同一目录的压缩包，界面与许可清单同步标注 `dlssg-to-xefg`（GPL-3.0）及所有上游来源；
-  - 将 **OptiScaler（支持显式选择 RedOtter vs OpenNR）**、**安装 OptiPatcher（可选）**、**OpenRR**、**跨卡 NR** 拆分为独立勾选层，解除游戏适配名单与硬件门槛灰锁并支持自定义 `.exe` 列表持久化与移除；
-  - **OpenRR 强前置检查**：安装 OpenRR 前强制要求本机提供 `nvngx_dlssd.dll (>= 310.9.1)`，RE 引擎目录替换前自动备份并在卸载/关闭时还原；
-  - **跨卡 NR 硬性权重检查与安装器目录缓存**：未提供权重时禁止安装跨卡 NR；支持已有 `CC_*.bin` 目录或选择 `nvngx_dlssnr.dll` 自动离线提取与量化生成（**`310.8.0` 仅允许使用 Silver 模型**并部署全 Silver 档位权重；**`310.9.16` 自动一并提取并部署 Silver + Small 两套全部 7 个权重**，进游戏可自由互切）；安装包已完整内置 Silver/Small 优化档位目录与 RDNA3 偏置资源，提取后的 `CC_*.bin` 会留存在安装器同级目录 `dlssnr-amd\`，后续安装无需重复提取；
-  - 自动检测并清理旧版 `cogpu_*` 遗留，卸载时彻底移除游戏目录内由安装器写入的模型权重与缓存，同时保留安装器目录缓存。
-- **RDNA3（RX 7000 系）`20261204-ultra-new` 模型优化 & RE 引擎 / Vulkan 完善**：
-  - 解锁 RX 7000 系 Silver 与 Small 全套优化档位并新增 **实验版超级性能（`Layers = 4`）**，默认开启 `NR_TCHAIN=1`，修复 `block62` / `block63` 偏置噪点；
-  - 新增 `prebuilt/reframework/plugins/2radeonnr.dll` 支持 RE 引擎，内置 UI Gate v4 自动直通、`RenoDX` 默认处理与 `agx` 曲线同步。
+1. **核心一：AMD 副卡独立执行带运动矢量与深度引导的 NR 推理（`dlssnr_core.dll`）**
+   - 从游戏超分入口零阻塞采集当前渲染帧颜色、**运动矢量（MV）**、**深度（Depth）**、抖动（Jitter）、曝光及 HDR（`HDR10 PQ` / `scRGB FP16`）数据，通过 6 槽环形队列跨卡传给 AMD 副卡独立推理，主卡不承担 NR 算力开销。
+   - 接入 `DLSSNR-AMD 0.1.0-hotfix` 处理管线（现行处理 / `wilsjo2` / `RenoDX`）与 P1–P6 防闪烁校正（子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复），支持 RDNA4 及 RDNA3 `20261204-ultra-new`（`Layers = 4` 等全优化档位）。
+2. **核心二：AMD 副卡后置 XeFG 多倍帧生成（`2x–6x`）**
+   - 紧接副卡 NR 推理之后，复用同一份已对齐的彩色帧 + **MV + Depth** 引导数据在副卡上直接执行 **XeFG 2x–6x** 多倍补帧，主卡只需输出原帧即可享受多倍顺滑帧率。
+   - 基于 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（GPL-3.0）底层直调（运行时动态加载本地 `libxess_fg.dll`，锁定 `Model 18` 与 AMD Residency 补丁，兼容 SDR / HDR10 PQ），启用 RDNA4/RDNA3 INT8 `WaveMatrix`（WMMA）、`NetworkPort` 自研光流/U-Net 内核、`ShareFlows`、半分辨率 MV/Depth 与 `XeFGSplatPadded`。
+   - **配套输出管线**：拆分为 `GenThread`（专职计算）+ `PresentThread`（专职呈交）真双线程 Ping-Pong 池与 6 槽引脚池，结合 `PhaseClock` + `MomentDelayPacer` 锁相步调器、`FLIP_DISCARD`、`DXGI_PRESENT_DO_NOT_WAIT` 防倒灌与 `Auto backpressure` 自适应防丢帧背压。
+
+---
+
+## 本版更新要点（`v2026.12.08` · 基于 `v2026.12.02` 以来）
+
+- **聚焦两大核心升级**：在全端稳态跑通**副卡带 MV/Depth 引导的 NR 推理**基础上，正式合入**副卡后置 XeFG 多倍帧生成（`2x–6x`）**、WMMA/`NetworkPort` 加速与真双线程锁相 Ping-Pong 架构，彻底消除早期单线程丢实帧与果冻现象。
+- **围绕核心的配套增强与修复**：
+  - **跨接口全覆盖**：同时打通 **DX12**（`2radeonnr.asi`）、**RE 引擎 / REFramework**（`2radeonnr.dll`）与 **Vulkan**（`2radeonnr_vk.asi` + `2radeonnr_vulkan_worker.dll`，含原生直通 HUD 与 Unity Y 轴翻转修正）。
+  - **稳态调优辅助**：新增 Present 出口高精度 **原帧锁帧器**（关闭 / 自动贴合副卡 / 手动 `20–120 FPS`，并隔离副卡交换链）、无锁 **角落帧率/延迟浮层 (HUD)**（含真实 `B+FG` 附加延迟与估算 `PCL`）及 **UI 自动直通（UI Gate v4）**。
+  - **交互与稳定性**：全端热键统一为 **`Del` 菜单 / `End` NR / `Home` XeFG / `Page Up` 浮层 / `Page Down` 浮层精简详细**（均可单键重绑），修复 OpenRR 竞态误卸覆盖层与 `PatchIatEntry` SEH 防《巫师3》等进程按 `Del` 闪退。
+  - **三分包安装器升级**：安装器拆分为三块并标注 `dlssg-to-xefg`（GPL-3.0）等全量来源，支持 `OptiScaler` 版本选择（RedOtter vs OpenNR）、可选 `OptiPatcher`、`OpenRR` DLSSD 校验与 `nvngx_dlssnr.dll` 权重离线提取/缓存。
 
 ---
 
@@ -46,27 +46,19 @@
 
 ---
 
-## 核心特性 / Features
+## 配套支撑特性 / Supporting Features
 
-- **DX12 + RE 引擎 + Vulkan 三路线原生支持**：
-  - **DX12 路线**：OptiScaler ASI 插件 (`OptiScaler/plugins/2radeonnr.asi`)（旧版 FFX 独立代理已弃用）；
-  - **RE 引擎 / REFramework 路线**：`reframework/plugins/2radeonnr.dll`（导出 `reframework_plugin_initialize`）+ `OpenNR`（`OptiScaler 0.7.1-opennr` + `OpenNrRrRuntime.dll`）或 `RedOtter`；
-  - **Vulkan 路线**：OptiScaler Vulkan Provider (`OptiScaler/plugins/2radeonnr_vk.asi`) + 独立 Worker (`2radeonnr_vulkan_worker.dll`)，支持 DXCore / Vulkan LUID 双卡选卡，内置 Unity Vulkan 引擎的 `MV / Depth / Jitter` Y 轴垂直翻转修复与失焦覆盖层保留开关。
-- **纯神经卡 DComp 直出架构**：
-  - 超分钩子仅提取当前帧 `MV`、`Depth`、曝光与 HDR 信息给神经卡，游戏主卡原版超分与 UI 零干扰；
-  - **双卡显示器摆放提示**：游戏窗口请放在**神经副卡直连显示器**上，避免 Windows DWM 跨卡回拷 4K 画面。
-- **接入 `DLSSNR-AMD 0.1.0-hotfix` 双处理方式与原始 HDR 管线**：
-  - 菜单可直接切换 **现行处理 / `wilsjo2` / `RenoDX`**，支持 `HDR10 PQ` 与 `scRGB FP16` 原始 HDR 输入输出及 Windows SDR 白点查询；
-  - 支持 `CC_SILVER_AARDWOLD_OPTIMIZED`、`CC_SMALL_FP8_OPTIMIZED`、逐模型 `Layers` 优化档位、RDNA3 `实验版超级性能 (Layers = 4)`、`Style Grade` Acceleration、`Interleaved 预设 2 (低频稳定)`，以及 `Pre history / Post history / New noise every frame` 时域与引导控制。
-- **P1–P6 防闪烁与画质稳定核心**：
-  - 修正 `DepthInverted` 标志位、`+Inf → 65504.0` 高亮保护、NGX MV/Depth 子矩形与独立 X/Y 轴缩放、250 ms 陈旧历史清零、动态分辨率防抖、10%–90% 截尾直方图自动曝光、3×3 细节时域稳定与 SDR/HDR 低阈值黑位恢复。
-- **副卡后置 XeFG 帧生成与高精度原帧锁帧 / 性能浮层**：
-  - B 形态支持在副卡 NR 完成后接续执行 **XeFG 2x–6x 多倍帧生成**（双线程解耦 Ping-Pong 输出池 + 锁相步调器 `PhaseClock` / `MomentDelayPacer` + 自适应防丢帧背压 `Auto backpressure`），支持 `WaveMatrix`（WMMA）、`NetworkPort` 与 `ShareFlows`；
-  - 内置 **Present 边界原帧锁帧器**（关闭 / 自动贴合副卡 / 手动固定 `20–120 FPS`）与 **角落帧率/延迟浮层 (HUD)**（DX12 / RE 引擎 / Vulkan 全端可用，展示原生帧率、NR+FG 帧率、`B+FG` 附加延迟与估算 `PCL`）。
-- **全汉化可折叠独立菜单 & 全端统一热键**：
-  - DX12 / RE 引擎 / Vulkan 共用全中文可折叠独立面板与统一热键：**`Del` 独立面板 / `End` 开关 NR / `Home` 一键开关 XeFG / `Page Up` 浮层开关 / `Page Down` 浮层精简详细**；全部热键支持单键重绑并持久化至 `xess_proxy.saved.ini`；
-  - 默认启动关闭 NR（`xess_proxy.nrstart.txt = 0`）与关闭 XeFG（`1x`），进游戏后按 `End` 开启 NR、按 `Home` 开启 XeFG；
-  - 关闭菜单时自动恢复游戏原有 `ClipCursor` 鼠标窗口锁定框（兼容 Unity 单点锁框）。
+*(以下特性均围绕 **「副卡带 MV/Depth 数据的 NR 推理 + 副卡后置 XeFG 多倍帧生成」** 两大核心展开：)*
+
+- **三图形路径引导数据采集（DX12 + RE 引擎 + Vulkan）**：
+  - **DX12 路线**：OptiScaler ASI 插件 (`OptiScaler/plugins/2radeonnr.asi`)；
+  - **RE 引擎 / REFramework 路线**：`reframework/plugins/2radeonnr.dll` + `OpenNR` 或 `RedOtter`；
+  - **Vulkan 路线**：OptiScaler Vulkan Provider (`OptiScaler/plugins/2radeonnr_vk.asi`) + Worker (`2radeonnr_vulkan_worker.dll`)，含 DXCore / Vulkan LUID 双卡选卡与 Unity Vulkan `MV / Depth / Jitter` Y 轴翻转修正。
+- **DComp 独立覆盖层直出与 UI 自动直通**：
+  - 副卡推理与补帧完成后通过 DComp 透明覆盖层直接显示（游戏窗口请放在**神经副卡直连显示器**上避免跨卡回拷）；打开游戏内 UI/菜单时自动退回原生直通，关闭 UI 后自动恢复。
+- **围绕核心的稳态辅助：原帧锁帧、角落性能浮层与统一热键**：
+  - 内置 **Present 边界原帧锁帧器**（关闭 / 自动贴合副卡 / 手动 `20–120 FPS`）与 **角落性能浮层 (HUD)**（DX12 / RE / Vulkan 全端可用，展示原生 FPS、NR+FG FPS、`B+FG` 延迟与估算 `PCL`）；
+  - 全汉化独立面板与统一热键：**`Del` 独立面板 / `End` 开关 NR / `Home` 一键开关 XeFG / `Page Up` 浮层开关 / `Page Down` 浮层精简详细**（默认启动关闭 NR 与 XeFG，热键均可单键重绑并写入 `xess_proxy.saved.ini`），关闭菜单自动恢复 `ClipCursor` 鼠标框。
 
 ---
 

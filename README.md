@@ -8,13 +8,15 @@
 
 其余能力（DX12 / RE 引擎 / Vulkan 三路线跨卡采集、锁相步调与双线程解耦、Present 原帧锁帧、角落性能浮层、UI 自动直通、统一热键及离线图形安装器）均围绕上述两大副卡核心展开，用于保障稳定接管、画面节奏与开箱即用。
 
+[下载最新版 v2026.12.10](https://github.com/kagennotsuki/2RadeonNR/releases/tag/v2026.12.10)
+
 ---
 
 ## 核心能力与架构定位
 
 1. **核心一：AMD 副卡独立执行带运动矢量与深度引导的 NR 推理（`dlssnr_core.dll`）**
    - 从游戏超分入口零阻塞采集当前渲染帧颜色、**运动矢量（MV）**、**深度（Depth）**、抖动（Jitter）、曝光及 HDR（`HDR10 PQ` / `scRGB FP16`）数据，通过 6 槽环形队列跨卡传给 AMD 副卡独立推理，主卡不承担 NR 算力开销。
-   - 接入 `DLSSNR-AMD 0.1.0-hotfix` 处理管线（现行处理 / `wilsjo2` / `RenoDX`）与 P1–P6 防闪烁校正（子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复），支持 RDNA4 及 RDNA3 `20261204-ultra-new`（`Layers = 4` 等全优化档位）。
+   - 使用 `DLSSNR-AMD 0.1.0-hotfix` 处理管线（现行处理 / `wilsjo2` / `RenoDX`），并移植 0.1.1 的部分交错和运动矢量改动。P1–P6 防闪烁校正涵盖子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复。支持 RDNA4 及 RDNA3 `20261204-ultra-new`（`Layers = 4` 等全优化档位）。
 2. **核心二：AMD 副卡后置 XeFG 多倍帧生成（`2x–6x`）**
    - 紧接副卡 NR 推理之后，复用同一份已对齐的彩色帧 + **MV + Depth** 引导数据在副卡上直接执行 **XeFG 2x–6x** 多倍补帧，主卡只需输出原帧即可享受多倍顺滑帧率。
    - 基于 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（GPL-3.0）底层直调（运行时动态加载本地 `libxess_fg.dll`，锁定 `Model 18` 与 AMD Residency 补丁，兼容 SDR / HDR10 PQ），启用 RDNA4/RDNA3 INT8 `WaveMatrix`（WMMA）、`NetworkPort` 自研光流/U-Net 内核、`ShareFlows`、半分辨率 MV/Depth 与 `XeFGSplatPadded`。
@@ -22,14 +24,16 @@
 
 ---
 
-## 本版更新要点（`v2026.12.08` · 基于 `v2026.12.02` 以来）
+## 本版更新要点（`v2026.12.10`）
 
-- **聚焦两大核心升级**：在全端稳态跑通**副卡带 MV/Depth 引导的 NR 推理**基础上，正式合入**副卡后置 XeFG 多倍帧生成（`2x–6x`）**、WMMA/`NetworkPort` 加速与真双线程锁相 Ping-Pong 架构，彻底消除早期单线程丢实帧与果冻现象。
-- **围绕核心的配套增强与修复**：
-  - **跨接口全覆盖**：同时打通 **DX12**（`2radeonnr.asi`）、**RE 引擎 / REFramework**（`2radeonnr.dll`）与 **Vulkan**（`2radeonnr_vk.asi` + `2radeonnr_vulkan_worker.dll`，含原生直通 HUD 与 Unity Y 轴翻转修正）。
-  - **稳态调优辅助**：新增 Present 出口高精度 **原帧锁帧器**（关闭 / 自动贴合副卡 / 手动 `20–120 FPS`，并隔离副卡交换链）、无锁 **角落帧率/延迟浮层 (HUD)**（含真实 `B+FG` 附加延迟与估算 `PCL`）及 **UI 自动直通（UI Gate v4）**。
-  - **交互与稳定性**：全端热键统一为 **`Del` 菜单 / `End` NR / `Home` XeFG / `Page Up` 浮层 / `Page Down` 浮层精简详细**（均可单键重绑），修复 OpenRR 竞态误卸覆盖层与 `PatchIatEntry` SEH 防《巫师3》等进程按 `Del` 闪退。
-  - **三分包安装器升级**：安装器拆分为三块并标注 `dlssg-to-xefg`（GPL-3.0）等全量来源，支持 `OptiScaler` 版本选择（RedOtter vs OpenNR）、可选 `OptiPatcher`、`OpenRR` DLSSD 校验与 `nvngx_dlssnr.dll` 权重离线提取/缓存。
+- DX12 独立 NR 菜单移到交换链 Present 阶段，修复《鸣潮》使用 DLSS 时打开菜单可能导致的设备失效。Vulkan 副卡菜单也使用独立的绘制资源。
+- 移植 Mochizuki 0.1.1 两个交错预设的深度感知背景填补，以及 wilsjo2 运动矢量重复缩放修正。2077 DX12 交错模式已通过实机验收。Vulkan 两个预设的专项画面对比和非 1 倍模型分辨率的运动对齐仍待验证，跨卡设置仍待接入 `WorkingScale`。
+- 支持 RE9 光线重建的 `R9G9B9E5_SHAREDEXP` 线性 HDR 输入与输出，已通过实机验收。
+- v25 三分包通过 DX12、Vulkan、RE 引擎的全新安装、从 v24 覆盖升级和卸载验证。
+
+DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为**实验功能，游戏内未测试**。它们已通过独立探针，v25 安装器未提供这两类安装选项。
+
+[完整更新说明与三分包](https://github.com/kagennotsuki/2RadeonNR/releases/tag/v2026.12.10)
 
 ---
 
@@ -40,7 +44,7 @@
 - **最初架构思路启发**：[**maohgad-web / Neural-coprocessor**](https://github.com/maohgad-web/Neural-coprocessor)（MIT License；另社区分支如 [NO1950/Neural-coprocessor](https://github.com/NO1950/Neural-coprocessor)）
   - “渲染主卡负责常规光栅/超分、第二张 GPU 作为协处理器执行终端神经后处理与呈现”的双卡协作思想最初受其启发，并重构为面向 AMD 副卡、D3D12↔Vulkan 共享句柄零拷贝与 DComp 直出的原生实现。
 - **副卡后置 XeFG 帧生成核心参考**：[**FakeMichau / dlssg-to-xefg**](https://github.com/FakeMichau/dlssg-to-xefg)（GNU General Public License v3.0，完整许可见 [`Licenses/dlssg-to-xefg-GPL3-LICENSE.txt`](Licenses/dlssg-to-xefg-GPL3-LICENSE.txt)）
-  - 本项目 `src/xefg/` 移植自其 `XeFG` 底层直调、`WaveMatrix` AMD INT8 WMMA 加速、`NetworkPort` 光流与融合 U-Net 内核、`ShareFlows`、`HalfInputs` 与 GPU Timestamp 计时模块，运行时动态加载本地 `libxess_fg.dll`（不随仓分发专有运行库），并结合自研双线程 Ping-Pong 池与锁相步调器运行于 B 形态副卡管线。
+  - 本项目 `src/xefg/` 移植自其 `XeFG` 底层直调、`WaveMatrix` AMD INT8 WMMA 加速、`NetworkPort` 光流与融合 U-Net 内核、`ShareFlows`、`HalfInputs` 与 GPU Timestamp 计时模块，并结合双线程 Ping-Pong 池与锁相步调器运行于 B 形态副卡管线。运行时动态加载 `libxess_fg.dll`，v25 的 RedOtter 和 OpenNR 组件均随附 Intel XeSS FG 1.3.1.78。该运行库的许可见安装包内的 `Licenses/RedOtter/XeSS_LICENSE.txt`。
 - **RedOtter（原 TheAutomatic）**：[**TheAutomatic / OpenRR-ASI**](https://github.com/TheAutomatic/OpenRR-ASI) · [**TheAutomatic / DLSSNR-AMD**](https://github.com/TheAutomatic/DLSSNR-AMD) · [**TheAutomatic / dlss-5-amd-project**](https://github.com/TheAutomatic/dlss-5-amd-project)（PolyForm Noncommercial 1.0.0；安装器集成 `OptiScaler 10.0.0-dev`、DX12 `openrr-amd`、Vulkan FFX 库与 `modeltools`）。
 - **OpenNR（RE 引擎包）与 REFramework**：[**zmodelerlover / OpenNR-Installer**](https://github.com/zmodelerlover/OpenNR-Installer) · [**MatheusFerreiraS / OpenNR-OptiScaler**](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler)（GPL-3.0）· [**OpenNeuralRendering / OpenRR**](https://github.com/OpenNeuralRendering/OpenRR)（MIT）· [**praydog / REFramework**](https://github.com/praydog/REFramework)（MIT）。
 
@@ -66,9 +70,11 @@
 
 ```text
 2RadeonNR/
-├── src/                         # 核心源码（C++/HLSL/NGX Feature18 适配/DX12、REFramework 与 Vulkan 双端）
+├── src/                         # 核心源码（C++/HLSL/NGX Feature18 适配/DX12、REFramework 与 Vulkan）
 │   ├── vulkan/                  # Vulkan Provider、Compute 打包桥与独立菜单界面
-│   └── stage1_dlssnr_core/      # DLSSNR-AMD 0.1.0-hotfix 无头 dlssnr_core.dll 构建与资产脚本
+│   ├── dx11/                    # 实验性 DX11 原生 OptiScaler 与 ReShade 入口
+│   ├── optiscaler_host/         # 跨卡 Present 与引导数据的 OptiScaler 宿主补丁
+│   └── stage1_dlssnr_core/      # 无头 dlssnr_core.dll 构建与交错着色器脚本
 ├── installer/                   # C# WinForms 离线安装器源码与 Build-Installer.ps1 分包构建脚本
 ├── third_party/                 # Dear ImGui v1.90.9 (MIT)、MinHook、OptiScaler Plugin SDK、Vulkan 许可
 ├── scripts/                     # 一键编译脚本（DX12 ASI / Vulkan Provider & Worker / SPIR-V / RDNA3 同步）
@@ -90,24 +96,26 @@
 
 ### 方式 A：图形安装器（推荐，三分包合并解压）
 
-从 [Releases](https://github.com/kagennotsuki/2RadeonNR/releases) 下载对应分包，**解压合并到同一个普通文件夹**后运行 `2RadeonNR-Installer.exe`：
+从 [Releases](https://github.com/kagennotsuki/2RadeonNR/releases) 下载同一版本的三个分包，**解压合并到同一个文件夹**，再运行 `2RadeonNR-Installer.exe`。
 - **Part 1 — 跨卡 NR 与安装器**（必需）：`2RadeonNR-1-Core-and-Installer-*.zip`
 - **Part 2 — DX12 与 Vulkan（RedOtter）**（常规 DX12 / Vulkan 游戏需要）：`2RadeonNR-2-DX12-Vulkan-RedOtter-*.zip`
 - **Part 3 — RE 引擎（OpenNR）**（RE 引擎游戏需要）：`2RadeonNR-3-RE-Engine-OpenNR-*.zip`
 
 安装器使用要点：
 1. 定位游戏主程序（支持扫描与手动选游戏），确认图形接口。
-2. **OptiScaler**、**安装 OpenRR**、**安装 跨卡 NR** 三个开关相互独立：
+2. 按所选图形接口选择 **OptiScaler**、**安装 OpenRR** 和 **安装跨卡 NR**。
    - 选 **OptiScaler 版本**：按界面提示，**RE 引擎选 OpenNR，其他游戏选 RedOtter**；
-   - 勾选 **安装 OpenRR**：需提供本机 `nvngx_dlssd.dll (>= 310.9.1)`；RE 引擎替换前自动备份原版并在卸载或关闭时恢复；
+   - 安装器为普通 DX12 和 RE 引擎提供 **安装 OpenRR** 选项，需提供本机 `nvngx_dlssd.dll (>= 310.9.1)`。RE 引擎替换前自动备份原文件，卸载或关闭 OpenRR 时恢复。
    - 勾选 **安装 跨卡 NR**：必须提供本地权重——可选已有 `CC_*.bin` 目录，或直接选择 `nvngx_dlssnr.dll` 自动提取并量化生成（`310.8.0` 仅允许 **Silver**，`310.9.16` 支持 **Silver / Small**）；首次提取后 `CC_*.bin` 会自动留存在安装器同级目录 `dlssnr-amd\` 下，后续无需重复提取。
 3. 支持一键接管清理旧版 `cogpu_*` 遗留，以及按清单完整卸载（一并彻底移除游戏目录内的模型权重与空目录、保留安装包自身 `dlssnr-amd\` 缓存区权重并恢复原文件）。
 
 ### 方式 B：手工部署（进阶用户）
 
+使用同一发行包中的宿主、插件、核心和 `dlssnr-amd/` 着色器资产。将本地模型权重放入该版本的 `dlssnr-amd/`，覆盖升级时一并更新着色器。
+
 #### 1. DX12 游戏（如《赛博朋克 2077》）
 
-1. **准备 OptiScaler 与模型权重**：放入 OptiScaler Nightly（`dxgi.dll`）与本地提取的 `dlssnr-amd\`（含 `CC_*.bin` 与 `shaders/`）；若存在单卡版 `OptiScaler\plugins\dlssnr-amd.asi` **必须删除**以免冲突。
+1. **准备 OptiScaler 与模型权重**：从第 2 包取 `payload/redotter/host/OptiScaler.dll`，按游戏代理入口放置（2077 常用 `dxgi.dll`）。准备该版本的 `dlssnr-amd/` 资产和本地权重。如已安装单卡版 `OptiScaler/plugins/dlssnr-amd.asi`，先移除该插件以免冲突。
 2. **复制 2RadeonNR 产物**：
    - `prebuilt/dlssnr_core.dll` → `<游戏.exe目录>\dlssnr_core.dll`
    - `prebuilt/OptiScaler/plugins/2radeonnr.asi` → `<游戏.exe目录>\OptiScaler\plugins\2radeonnr.asi`
@@ -127,13 +135,13 @@
 
 #### 2. RE 引擎 / REFramework 游戏（如 RE9）
 
-1. 在游戏目录准备好 **REFramework**（`dinput8.dll`）、**OpenNR**（`OptiScaler 0.7.1-opennr` + `OpenNrRrRuntime.dll`）与本地 `dlssnr-amd\` 权重。
+1. 从第 3 包准备 **REFramework**（`dinput8.dll`）和 **OpenNR**（`payload/opennr/rehost/OptiScaler.dll`）。按需要部署 OpenNR OpenRR 组件，并准备该版本的 `dlssnr-amd/` 资产和本地权重。
 2. 复制 `prebuilt/dlssnr_core.dll` → `<游戏.exe目录>\dlssnr_core.dll`，复制 `prebuilt/reframework/plugins/2radeonnr.dll` → `<游戏.exe目录>\reframework\plugins\2radeonnr.dll`（切勿同时安装 `OptiScaler\plugins\2radeonnr.asi`）。
 3. 搭配 OpenNR OpenRR 时在 `OptiScaler.ini` 保持 `Dx12Upscaler = opennr-rr`；否则使用 `ffx`。
 
 #### 3. Vulkan 游戏（如《明日方舟：终末地》）
 
-1. **准备宿主与权重**：在游戏 `.exe` 目录准备好支持 `2RadeonNR Vulkan` Present 扩展的 OptiScaler 宿主，以及配套 `dlssnr-amd\` 目录（含 `CC_*.bin` 与 `shaders/wilsjo2/`）。
+1. **准备宿主与权重**：从第 1 包取 `payload/2radeonnr/vkhost/OptiScaler.dll`，按游戏代理入口放置在 `.exe` 目录（终末地用 `d3d12.dll`）。同时准备该版本的 `dlssnr-amd/` 资产和本地权重。
 2. **覆盖本仓库产物**（`2radeonnr_vk.asi` 与 `2radeonnr_vulkan_worker.dll` 必须成对替换）：
    - `prebuilt/dlssnr_core.dll` → `<游戏.exe目录>\dlssnr_core.dll`
    - `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` → `<游戏.exe目录>\2radeonnr_vulkan_worker.dll`
@@ -173,11 +181,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_2radeonnr_asi.ps1
 
 # Vulkan SPIR-V 着色器 + Provider + Worker
 python .\scripts\build_vk_shaders.py
-powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_provider.ps1 -VulkanInclude <VulkanHeadersInclude>
-powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -VulkanInclude <VulkanHeadersInclude>
+$vkInclude = 'C:\Vulkan-Headers\include' # 替换为本机的 Vulkan Headers 路径
+powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_provider.ps1 -VulkanInclude $vkInclude
+powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -VulkanInclude $vkInclude
 ```
 
-0.1.0-hotfix 无头核心 `dlssnr_core.dll` 构建请参考 [`src/stage1_dlssnr_core/build_dlssnr_core_010.py`](src/stage1_dlssnr_core/build_dlssnr_core_010.py) 与 [`prepare_assets_010.ps1`](src/stage1_dlssnr_core/prepare_assets_010.ps1)；安装器打包构建请参考 [`installer/Build-Installer.ps1`](installer/Build-Installer.ps1)。
+无头核心 `dlssnr_core.dll` 以 0.1.0-hotfix 为基线，构建入口见 [`build_dlssnr_core_010.py`](src/stage1_dlssnr_core/build_dlssnr_core_010.py)。资产和 0.1.1 交错着色器通过 [`prepare_assets_010.ps1`](src/stage1_dlssnr_core/prepare_assets_010.ps1) 与 [`build_interleaved_011.ps1`](src/stage1_dlssnr_core/build_interleaved_011.ps1) 准备。Vulkan 宿主与实验性 DX11 入口分别由 [`build_cross_gpu_optiscaler.ps1`](scripts/build_cross_gpu_optiscaler.ps1) 和 [`build_dx11_provider.ps1`](scripts/build_dx11_provider.ps1) 构建。安装器源码和基础打包脚本见 [`installer/`](installer/)，经过安装回归的正式三分包见 [Releases](https://github.com/kagennotsuki/2RadeonNR/releases)。
 
 ---
 
@@ -187,11 +196,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `5,628,928` | `D419C79B9A44D298DC02AEB00521499387FCDF9BF8E8CA8918E394AA2D99FC98` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `5,628,928` | `D419C79B9A44D298DC02AEB00521499387FCDF9BF8E8CA8918E394AA2D99FC98` |
-| `prebuilt/dlssnr_core.dll` | `6,514,582` | `46D8DCA6A667725FBA5E7F1E7A426944FEE645E84C51DFAE497DDDB1847088B8` |
-| `prebuilt/vulkan/2radeonnr_vk.asi` | `282,624` | `01E728CD8E389389CE4405E23B9D329FC60FCFA53336288483E2E8CF8DD19870` |
-| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `5,554,688` | `A6610F82C4626AF1826F69997889E3EF7F965C20B8607E2E27059E3417A111F1` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `5,643,776` | `4BDAA70A271020222392EED3FFFB9DF1C29A7ACFFCEEDB8A29D6782C0938E5E2` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `5,643,776` | `4BDAA70A271020222392EED3FFFB9DF1C29A7ACFFCEEDB8A29D6782C0938E5E2` |
+| `prebuilt/dlssnr_core.dll` | `6,514,070` | `54C292309156AC537EB61119FEBABAFC7E0E69657F5D49C95A44773381FB7C92` |
+| `prebuilt/vulkan/2radeonnr_vk.asi` | `285,184` | `78E48B445323FF0069E308C41267532641ED5C809752273679A514F358311179` |
+| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `5,554,688` | `641A9E688F1AA9123FE153F78581FAFAEA9BADE7E00A881431F1E1DD7309709B` |
 
 ---
 

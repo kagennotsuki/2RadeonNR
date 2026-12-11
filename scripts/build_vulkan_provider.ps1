@@ -1,12 +1,14 @@
 ﻿param(
     [Parameter(Mandatory = $true)][string]$VulkanInclude,
     [string]$Out = (Join-Path $PSScriptRoot '..\out\vulkan-provider'),
-    [switch]$Probe
+    [switch]$Probe,
+    [string]$VulkanLibrary
 )
 
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $VulkanInclude = (Resolve-Path -LiteralPath $VulkanInclude).Path
+if ($VulkanLibrary) { $VulkanLibrary = (Resolve-Path -LiteralPath $VulkanLibrary).Path }
 if (-not (Test-Path -LiteralPath (Join-Path $VulkanInclude 'vulkan\vulkan.h') -PathType Leaf)) {
     throw "Vulkan headers not found in $VulkanInclude"
 }
@@ -37,18 +39,25 @@ try {
     $command = '"{0}" >nul && cl {1}' -f $vcvars,$args
     & cmd.exe /c $command
     if ($LASTEXITCODE -ne 0) { throw "Vulkan provider compile failed ($LASTEXITCODE)." }
-    if ($Probe) {
+    if ($Probe -or $VulkanLibrary) {
+        $probeName = 'vulkan_interop_probe'
+        $probeLibrary = ''
+        if ($VulkanLibrary) {
+            $probeName = 'vulkan_rr_guides_probe'
+            $probeLibrary = '"{0}"' -f $VulkanLibrary
+        }
         $probeArgs = @(
             '/nologo /O2 /MT /EHsc /W4 /std:c++20 /utf-8'
             '/DNOMINMAX /DWIN32_LEAN_AND_MEAN /DVK_USE_PLATFORM_WIN32_KHR'
             "/I""$src"" /I""$src\vulkan"" /I""$VulkanInclude"""
-            """$project\verification\vulkan_interop_probe.cpp"" ""$src\vulkan\vulkan_compute.cpp"" ""$src\vulkan\vulkan_shared_resources.cpp"" ""$src\vulkan\vulkan_present_copy.cpp"" ""$src\vulkan\vulkan_interop.cpp"""
+            """$project\verification\$probeName.cpp"" ""$src\vulkan\vulkan_compute.cpp"" ""$src\vulkan\vulkan_shared_resources.cpp"" ""$src\vulkan\vulkan_present_copy.cpp"" ""$src\vulkan\vulkan_interop.cpp"""
             '/link /MACHINE:x64 dxgi.lib dxcore.lib d3d12.lib user32.lib'
-            "/OUT:""$Out\vulkan_interop_probe.exe"""
+            $probeLibrary
+            "/OUT:""$Out\$probeName.exe"""
         ) -join ' '
         $probeCommand = '"{0}" >nul && cl {1}' -f $vcvars,$probeArgs
         & cmd.exe /c $probeCommand
-        if ($LASTEXITCODE -ne 0) { throw "Vulkan interop probe compile failed ($LASTEXITCODE)." }
+        if ($LASTEXITCODE -ne 0) { throw "Vulkan probe compile failed ($LASTEXITCODE)." }
     }
 } finally {
     Pop-Location

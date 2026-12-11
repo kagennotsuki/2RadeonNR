@@ -1061,6 +1061,12 @@ void lvgeo(uint l, float2 p, uint2 sz, out int2 c[4], out int wx, out float2 t) 
     c[2] = clamp(i0 + int2(0, 1), int2(0, 0), hi); c[3] = clamp(i0 + int2(1, 1), int2(0, 0), hi);
     wx = int(w.x);
 }
+// Depth weight from Mochizuki 0.1.1. Coarser levels span a wider depth range.
+float il_depth_weight(uint l, float nk, float nearVal) {
+    if (nk <= 0.0 || nearVal <= 0.0) return nk < 0.0 ? 0.0 : 1.0;
+    const float r = log(nk / nearVal), sg = 0.03 * float(l);
+    return exp(-r * r / (2.0 * sg * sg));
+}
 float4 lvw(uint l, float2 p, uint2 sz, float nearVal) {
     int2 c[4]; int wx; float2 t;
     lvgeo(l, p, sz, c, wx, t);
@@ -1068,8 +1074,7 @@ float4 lvw(uint l, float2 p, uint2 sz, float nearVal) {
     [unroll] for (int k = 0; k < 4; ++k) {
         float2 dn = dlv_read(l, c[k]);
         float nk = (dn.y > 1e-6) ? (dn.x / dn.y) : -1.0;
-        float rel = (nk < 0.0) ? 1.0 : (abs(nk - nearVal) / max(max(nk, nearVal), 1e-7));
-        wb[k] *= 1.0 - smoothstep(0.05, 0.2, rel);
+        wb[k] *= il_depth_weight(l, nk, nearVal);
     }
     return wb;
 }
@@ -1080,18 +1085,54 @@ float4 lvb_ex(uint l, uint i, float2 p, uint2 sz, bool bil, float4 wb) {
     float4 a = lv_read(l, c[0] + off), b = lv_read(l, c[1] + off);
     float4 cc = lv_read(l, c[2] + off), d = lv_read(l, c[3] + off);
     if (!bil) return lerp(lerp(a, b, t.x), lerp(cc, d, t.x), t.y);
-    float sw = wb.x + wb.y + wb.z + wb.w;
-    return (sw > 1e-4) ? ((a * wb.x + b * wb.y + cc * wb.z + d * wb.w) / max(sw, 1e-4) * min(sw * 4.0, 1.0)) : float4(0, 0, 0, 0);
+    return a * wb.x + b * wb.y + cc * wb.z + d * wb.w;
 }
-float3 pull_inc(uint i, float2 p, uint2 sz, bool bil, float4 wl[6]) {
-    float4 top0 = lvb_ex(6u, i, p, sz, false, float4(0, 0, 0, 0));
-    float4 topd = bil ? lvb_ex(6u, i, p, sz, true, wl[5]) : top0;
-    float4 top = (topd.a > 1e-4) ? topd : top0;
-    float3 e = (top.a > 1e-4) ? (top.rgb / top.a) : float3(0, 0, 0);
+// Quadratic B-spline weights keep the estimate continuous as the window moves.
+float il_bq(float d) {
+    d = abs(d);
+    return d < 0.5 ? 0.75 - d * d : d < 1.5 ? 0.5 * (1.5 - d) * (1.5 - d) : 0.0;
+}
+float4 il_lvq(uint l, uint i, float2 p, uint2 sz, float nearVal, int s, bool depthWeight) {
+    uint2 w = sz;
+    for (uint k = 0u; k < l; ++k) w = (w + 1u) / 2u;
+    const float2 f = (p / float(1u << l) - 0.5) / float(s);
+    const int2 m0 = int2(floor(f + 0.5));
+    float4 acc = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int2 m = m0 + int2(dx, dy), c = m * s;
+            if (any(c < 0) || any(c >= int2(w))) continue;
+            float g = il_bq(float(m.x) - f.x) * il_bq(float(m.y) - f.y);
+            if (g <= 0.0) continue;
+            if (depthWeight) {
+                const float2 dn = dlv_read(l, c);
+                g *= il_depth_weight(l, dn.y > 1e-6 ? dn.x / dn.y : -1.0, nearVal);
+            }
+            acc += g * lv_read(l, c + int2(int(i) * int(w.x), 0));
+        }
+    }
+    return acc;
+}
+float3 pull_inc(uint i, float2 p, uint2 sz, bool bil, float nearVal, float4 wl[6]) {
+    float4 t[3];
+    float confidence[3];
+    int k = 0;
+    for (int s = 1; s <= 4; s *= 2, ++k) {
+        t[k] = il_lvq(6u, i, p, sz, nearVal, s, bil);
+        confidence[k] = t[k].a > 1e-6 ? min(t[k].a * 16.0, 1.0) : 0.0;
+        if (confidence[k] >= 1.0) break;
+    }
+    float3 e = 0.0;
+    if (k == 3) {
+        const float4 t0 = il_lvq(6u, i, p, sz, nearVal, 4, false);
+        e = t0.a > 1e-6 ? t0.rgb / t0.a : float3(0, 0, 0);
+        k = 2;
+    }
+    for (; k >= 0; --k) {
+        if (t[k].a > 1e-6) e = lerp(e, t[k].rgb / t[k].a, confidence[k]);
+    }
     for (uint l = 5u; l >= 1u; --l) {
-        float4 m0 = lvb_ex(l, i, p, sz, false, float4(0, 0, 0, 0));
-        float4 md = bil ? lvb_ex(l, i, p, sz, true, wl[l - 1u]) : m0;
-        float4 m = (md.a > 1e-4) ? md : m0;
+        const float4 m = lvb_ex(l, i, p, sz, bil, wl[l - 1u]);
         e = m.rgb + (1.0 - m.a) * e;
     }
     return e;
@@ -1150,9 +1191,9 @@ void main(uint3 id : SV_DispatchThreadID) {
             return;
         }
         bool bil = (flags & 67108864u) != 0u;
+        const float nearVal = bil ? gDepthCur.Load(int3(ip, 0)).r : 0.0;
         float4 wl[6];
         if (bil) {
-            float nearVal = gDepthCur.Load(int3(ip, 0)).r;
             [unroll] for (uint l = 1u; l <= 6u; ++l) {
                 wl[l - 1u] = lvw(l, float2(id.xy) + 0.5, sz, nearVal);
             }
@@ -1162,7 +1203,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 z = saturate(IlClean3(gProxy.Load(int3(ip, 0)).rgb));
         for (uint i = 0u; i < n; ++i) {
             float4 curD = gSInc.Load(int4(ip, int(i), 0));
-            float3 fill = pull_inc(i, float2(id.xy) + 0.5, sz, bil, wl);
+            float3 fill = pull_inc(i, float2(id.xy) + 0.5, sz, bil, nearVal, wl);
             float3 v = lerp(fill, curD.rgb, trust);
             gDInc[uint3(id.xy, i)] = float4(v, curD.a);
             if (i < slot && ((warmMask & (1u << i)) != 0u)) {

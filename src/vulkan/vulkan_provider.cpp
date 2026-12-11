@@ -212,10 +212,10 @@ const TwoRadeonNrVkPresentCallbacks* GetPresentCallbacks() {
 
 void* Resolve(void*, const char* name) {
     if (!name) return nullptr;
+    if (std::strcmp(name, "OptiGetVulkanPresentCallbacks") == 0) return reinterpret_cast<void*>(GetPresentCallbacks);
     std::call_once(backendLoad, LoadBackend);
     if (!ffx.create) return nullptr;
     if (std::strcmp(name, "OptiGetFfxBackendModule") == 0) return reinterpret_cast<void*>(GetFfxBackendModule);
-    if (std::strcmp(name, "OptiGetVulkanPresentCallbacks") == 0) return reinterpret_cast<void*>(GetPresentCallbacks);
     if (std::strcmp(name, "ffxCreateContext") == 0) return reinterpret_cast<void*>(Create);
     if (std::strcmp(name, "ffxDispatch") == 0) return reinterpret_cast<void*>(Dispatch);
     if (std::strcmp(name, "ffxDestroyContext") == 0) return reinterpret_cast<void*>(Destroy);

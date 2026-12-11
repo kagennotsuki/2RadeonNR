@@ -2,7 +2,9 @@ param(
     [Parameter(Mandatory)][string]$Package,
     [Parameter(Mandatory)][string]$BaseAssets,
     [Parameter(Mandatory)][string]$Out,
-    [string]$Config = (Join-Path $PSScriptRoot '../../configs/dlssnr-amd.ini')
+    [string]$Config = (Join-Path $PSScriptRoot '../../configs/dlssnr-amd.ini'),
+    [string]$Upstream,
+    [string]$Glslang
 )
 $ErrorActionPreference = 'Stop'
 $pkg = (Resolve-Path -LiteralPath $Package).Path
@@ -79,4 +81,6 @@ $rdna3Overlay = Join-Path $PSScriptRoot '../../assets/rdna3-ultra-new/dlssnr-amd
 if (Test-Path -LiteralPath $rdna3Overlay -PathType Container) {
     Copy-Item -Path (Join-Path $rdna3Overlay '*') -Destination $destData -Recurse -Force
 }
+& (Join-Path $PSScriptRoot 'build_interleaved_011.ps1') -Out (Join-Path $destData 'shaders/renodx') `
+    -Upstream $Upstream -Glslang $Glslang
 "Prepared and verified 0.1.0-hotfix resources: $outPath"

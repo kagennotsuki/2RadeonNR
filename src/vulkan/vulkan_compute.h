@@ -13,6 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct TwoRadeonNrVkRrGuides;
+
 namespace TwoRadeonNrVk {
 
 inline constexpr uint32_t kAuxNetW = 1920;
@@ -25,6 +27,8 @@ struct AuxPackSlot {
     bool submitted = false;
     bool hasMv = false;
     bool hasDepth = false;
+    bool usable = true;
+    bool fromRr = false;
     int frame = 0;
     uint32_t flags = 0;
     uint32_t createFlags = 0;
@@ -66,7 +70,10 @@ public:
 
     // B-mode: record MV + Depth downsample/pack.
     int RecordDispatchPack(const ffxDispatchDescUpscale& desc, uint32_t createFlags, int frameNumber,
-                           uint32_t netW = kAuxNetW, uint32_t netH = kAuxNetH);
+                           uint32_t netW = kAuxNetW, uint32_t netH = kAuxNetH,
+                           const TwoRadeonNrVkRrGuides* rr = nullptr);
+    void FinishRrGuides(VkCommandBuffer command, int capture, bool success);
+    void DiscardRrGuides(VkCommandBuffer command);
 
     // B-mode: strictly match an already-submitted aux slot by exact frame number.
     AuxPackSlot* FindSubmittedBSlot(int lastConsumedFrame, int maxFrame, uint32_t netW, uint32_t netH);
@@ -83,6 +90,7 @@ public:
     AuxPackSlot* Slot(int idx) { return (idx >= 0 && idx < kAuxRingCount) ? &slots_[idx] : nullptr; }
     int LatestCompletedSlot() const { return latestSubmittedSlot_; }
     uint32_t QueueFamily() const { return queueFamily_; }
+    VkDevice Device() const { return device_; }
 
 private:
     bool CreatePipelines(LogLine logFn);

@@ -3,7 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <cstdint>
 
-// Optional entry returned by a registered OptiScaler Vulkan FFX provider.
+// Optional entry returned by the registered 2RadeonNR Vulkan plugin.
 struct TwoRadeonNrVkPresentInfo {
     uint32_t size;
     VkPhysicalDevice physical;
@@ -22,6 +22,28 @@ struct TwoRadeonNrVkPresentInfo {
     uint32_t menuAllowed;
 };
 
+struct TwoRadeonNrVkRrImage {
+    VkImageView view;
+    VkExtent2D size;
+    VkOffset2D origin;
+};
+
+struct TwoRadeonNrVkRrGuides {
+    uint32_t size;
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    PFN_vkGetDeviceProcAddr deviceProc;
+    VkCommandBuffer command;
+    uint32_t queueFamily;
+    uintptr_t feature;
+    TwoRadeonNrVkRrImage motion, depth;
+    VkExtent2D renderSize, outputSize, colorSize;
+    float jitterX, jitterY, motionScaleX, motionScaleY;
+    uint32_t ngxFlags;
+    uint32_t reset;
+};
+
 struct TwoRadeonNrVkPresentCallbacks {
     uint32_t size;
     VkSemaphore (*capture)(const TwoRadeonNrVkPresentInfo*);
@@ -33,6 +55,10 @@ struct TwoRadeonNrVkPresentCallbacks {
     void (*finishSubmit)(void* token, VkResult result);
     // Optional (v3): release swapchain image views before the host destroys their images.
     void (*releaseMenu)(VkDevice device, VkSwapchainKHR swapchain);
+    // Optional (v4): record the NGX Ray Reconstruction guides and accept them on successful evaluation.
+    int (*recordRrGuides)(const TwoRadeonNrVkRrGuides*);
+    void (*finishRrGuides)(VkCommandBuffer command, int capture, bool success);
+    void (*discardRrGuides)(VkCommandBuffer command);
 };
 
 using TwoRadeonNrGetVkPresentCallbacks = const TwoRadeonNrVkPresentCallbacks* (*)();

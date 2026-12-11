@@ -238,22 +238,35 @@ extern "C" void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrO
     }
 }
 
+static ImguiGpuResources g_vkBMenuGpu;
+
 static bool VkStandaloneMenuDrawB(ID3D12GraphicsCommandList* cl, ID3D12Resource* buffer) {
     if (!g_menuOpen.load(std::memory_order_acquire)) return false;
     std::unique_lock lock(g_vkMenuRenderMutex, std::try_to_lock);
     if (!lock || !g_menuOpen.load(std::memory_order_acquire)) return false;
     VkMenuContextScope scope;
     ImGui::SetCurrentContext(g_vkBMenuContext);
-    const bool initialized = ProxyImGuiInit();
-    g_vkBMenuContext = ImGui::GetCurrentContext();
-    if (!initialized) {
-        g_vkMenuWanted.store(false, std::memory_order_release);
-        g_menuOpen.store(false, std::memory_order_release);
-        return false;
+    auto* dev = g_worker.dev.Get();
+    if (!g_vkBMenuContext) {
+        IMGUI_CHECKVERSION();
+        g_vkBMenuContext = ImGui::CreateContext();
+        ImGui::SetCurrentContext(g_vkBMenuContext);
+        if (!InitMenuGpu(g_vkBMenuGpu, dev, 4)) {
+            if (ImGui::GetIO().BackendRendererUserData) ImGui_ImplDX12_Shutdown();
+            ImGui::DestroyContext(g_vkBMenuContext);
+            g_vkBMenuContext = nullptr;
+            g_vkBMenuGpu = {};
+            g_vkMenuWanted.store(false, std::memory_order_release);
+            g_menuOpen.store(false, std::memory_order_release);
+            return false;
+        }
+        ImGui::StyleColorsDark();
+        ImGui::GetStyle().ScaleAllSizes(1.6f);
+        PatchInputIAT();
     }
     const auto desc = buffer->GetDesc();
-    if (!EnsureImguiOffscreenTarget(static_cast<UINT>(desc.Width), desc.Height) ||
-        !EnsureImguiComposePso(ImGuiUnwrapRtvFmt(desc.Format))) {
+    if (!EnsureImguiOffscreenTarget(g_vkBMenuGpu, dev, static_cast<UINT>(desc.Width), desc.Height) ||
+        !EnsureImguiComposePso(g_vkBMenuGpu, dev, ImGuiUnwrapRtvFmt(desc.Format))) {
         g_vkMenuWanted.store(false, std::memory_order_release);
         g_menuOpen.store(false, std::memory_order_release);
         return false;
@@ -261,7 +274,8 @@ static bool VkStandaloneMenuDrawB(ID3D12GraphicsCommandList* cl, ID3D12Resource*
     ImGui_ImplDX12_NewFrame();
     bool open = true;
     VkBuildMenuFrame(g_vkMenuWindow.load(std::memory_order_acquire), static_cast<unsigned>(desc.Width), desc.Height, open);
-    if (open) DrawImguiOffscreenAndComposite(cl, buffer, D3D12_RESOURCE_STATE_COMMON);
+    if (open) DrawImguiOffscreenAndComposite(g_vkBMenuGpu, dev, cl, buffer, D3D12_RESOURCE_STATE_COMMON,
+                                            g_bOutHdrMode.load(std::memory_order_relaxed), 203.0f);
     return open;
 }
 
@@ -275,14 +289,7 @@ static void VkStandaloneMenuResetB() {
         ImGui::DestroyContext(g_vkBMenuContext);
         g_vkBMenuContext = nullptr;
     }
-    g_imguiTex.Reset();
-    g_imguiComposePso.Reset();
-    g_imguiComposeRs.Reset();
-    g_imguiSrvHeap.Reset();
-    g_imguiRtvHeap.Reset();
-    g_imguiTexW = g_imguiTexH = 0;
-    g_imguiComposeFmt = DXGI_FORMAT_UNKNOWN;
-    g_imguiInited = g_imguiFail = false;
+    g_vkBMenuGpu = {};
 }
 
 #include "vulkan_menu_native.inl"

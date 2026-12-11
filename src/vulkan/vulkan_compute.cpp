@@ -1,4 +1,5 @@
 #include "vulkan_compute.h"
+#include "vulkan_present_host.h"
 #include "vulkan_shaders_spv.h"
 
 #include <windows.h>
@@ -359,17 +360,26 @@ void VulkanComputeBridge::DestroyImageView(VkImageView& view) {
 }
 
 int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, uint32_t createFlags,
-                                            int frameNumber, uint32_t netW, uint32_t netH) {
+                                            int frameNumber, uint32_t netW, uint32_t netH,
+                                            const TwoRadeonNrVkRrGuides* rr) {
     if (!ready_ || !desc.commandList) return -1;
+    if (rr && rr->queueFamily != queueFamily_) return -1;
     const bool mvDisp = (createFlags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0;
     const auto mvExtent = mvDisp ? desc.upscaleSize : desc.renderSize;
-    const uint32_t mvWidth = std::min(mvExtent.width, desc.motionVectors.description.width);
-    const uint32_t mvHeight = std::min(mvExtent.height, desc.motionVectors.description.height);
+    const uint32_t mvX = rr ? static_cast<uint32_t>(rr->motion.origin.x) : 0u;
+    const uint32_t mvY = rr ? static_cast<uint32_t>(rr->motion.origin.y) : 0u;
+    const uint32_t depthX = rr ? static_cast<uint32_t>(rr->depth.origin.x) : 0u;
+    const uint32_t depthY = rr ? static_cast<uint32_t>(rr->depth.origin.y) : 0u;
+    const uint32_t mvWidth = std::min(mvExtent.width, desc.motionVectors.description.width - mvX);
+    const uint32_t mvHeight = std::min(mvExtent.height, desc.motionVectors.description.height - mvY);
+    const uint32_t depthWidth = rr ? std::min(desc.renderSize.width, rr->depth.size.width - depthX) : desc.renderSize.width;
+    const uint32_t depthHeight = rr ? std::min(desc.renderSize.height, rr->depth.size.height - depthY) : desc.renderSize.height;
     const auto cmd = reinterpret_cast<VkCommandBuffer>(desc.commandList);
     if (!netW || !netH) { netW = kAuxNetW; netH = kAuxNetH; }
 
     for (auto& s : slots_) {
         if (s.readyForSubmit && !s.captureSubmitting && s.pendingCmd == cmd) {
+            if (rr || s.fromRr) return -1;
             s.readyForSubmit = false;
             s.pendingCmd = VK_NULL_HANDLE;
             DestroyImageView(s.mvInView);
@@ -389,12 +399,12 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
         idx = cand;
         break;
     }
-    if (idx < 0) {
+    if (idx < 0 && !rr) {
         // Reclaim any abandoned unsubmitted command buffer older than a full ring window.
         for (int offset = 0; offset < kAuxRingCount; ++offset) {
             const int cand = (nextSlot_ + offset) % kAuxRingCount;
             auto& s = slots_[cand];
-            if (!s.readyForSubmit || s.captureSubmitting || (frameNumber - s.frame) < kAuxRingCount) continue;
+            if (!s.readyForSubmit || s.captureSubmitting || s.fromRr || (frameNumber - s.frame) < kAuxRingCount) continue;
             if (!CaptureProducerComplete(s)) continue;
             if (s.retiredDx && s.retiredValue > 0) {
                 const UINT64 ret = s.retiredDx->GetCompletedValue();
@@ -413,11 +423,11 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
     DestroyImageView(slot.depInView);
     if (!EnsureBResources(idx, netW, netH, log_)) return -1;
 
-    const bool haveMv = (desc.motionVectors.resource != nullptr &&
+    const bool haveMv = rr || (desc.motionVectors.resource != nullptr &&
                          desc.motionVectors.description.width > 0 &&
                          desc.motionVectors.description.height > 0 &&
                          FfxSurfaceFormatToVk(desc.motionVectors.description.format) != VK_FORMAT_UNDEFINED);
-    const bool haveDep = (desc.depth.resource != nullptr &&
+    const bool haveDep = rr || (desc.depth.resource != nullptr &&
                           desc.depth.description.width > 0 &&
                           desc.depth.description.height > 0 &&
                           FfxSurfaceFormatToVk(desc.depth.description.format) != VK_FORMAT_UNDEFINED);
@@ -439,14 +449,21 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
 
     const uint32_t gx = (netW + 7) / 8;
     const uint32_t gy = (netH + 7) / 8;
+    if (rr) {
+        // Mochizuki reads the NGX views as shader inputs, including their mip, layer and swizzle.
+        const VkMemoryBarrier guideRead{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                        VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier_(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              0, 1, &guideRead, 0, nullptr, 0, nullptr);
+    }
 
     slot.hasMv = false;
     if (haveMv) {
         const VkImage mvImg = reinterpret_cast<VkImage>(desc.motionVectors.resource);
         const VkFormat mvFmt = FfxSurfaceFormatToVk(desc.motionVectors.description.format);
-        const VkImageLayout mvOrig = FfxStateToVkLayout(desc.motionVectors.state, false);
-        slot.mvInView = CreateImageView(mvImg, mvFmt, VK_IMAGE_ASPECT_COLOR_BIT);
-        const VkImageView mvInView = slot.mvInView;
+        const VkImageLayout mvOrig = rr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : FfxStateToVkLayout(desc.motionVectors.state, false);
+        if (!rr) slot.mvInView = CreateImageView(mvImg, mvFmt, VK_IMAGE_ASPECT_COLOR_BIT);
+        const VkImageView mvInView = rr ? rr->motion.view : slot.mvInView;
         const VkImageView mvOutView = slot.mvOutView;
         if (mvInView && mvOutView) {
             if (mvOrig != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -472,7 +489,7 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
 
             const uint32_t flipY = IsUnityVulkanProcess() ? 1u : 0u;
             const uint32_t pc[9] = {netW, netH, desc.motionVectors.description.width,
-                                    desc.motionVectors.description.height, 0, 0, mvWidth, mvHeight, flipY};
+                                    desc.motionVectors.description.height, mvX, mvY, mvWidth, mvHeight, flipY};
             vkCmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipePackMv_);
             vkCmdBindDescriptorSets_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plPackAux_, 0, 1, &setsMv_[idx], 0, nullptr);
             vkCmdPushConstants_(cmd, plPackAux_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
@@ -503,11 +520,11 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
         const VkImageLayout depOrig = FfxStateToVkLayout(desc.depth.state, isDepthAspect);
         const VkImageLayout depRead = isDepthAspect ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        slot.depInView = CreateImageView(depImg, depFmt, depAspect);
-        const VkImageView depInView = slot.depInView;
+        if (!rr) slot.depInView = CreateImageView(depImg, depFmt, depAspect);
+        const VkImageView depInView = rr ? rr->depth.view : slot.depInView;
         const VkImageView depOutView = slot.depthOutView;
         if (depInView && depOutView) {
-            if (depOrig != depRead) {
+            if (!rr && depOrig != depRead) {
                 barrierImg(depImg, depOrig, depRead, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                            depAspect, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -530,7 +547,7 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
 
             const uint32_t flipY = IsUnityVulkanProcess() ? 1u : 0u;
             const uint32_t pc[9] = {netW, netH, desc.depth.description.width, desc.depth.description.height,
-                                    0, 0, desc.renderSize.width, desc.renderSize.height, flipY};
+                                    depthX, depthY, depthWidth, depthHeight, flipY};
             vkCmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipePackDepth_);
             vkCmdBindDescriptorSets_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plPackAux_, 0, 1, &setsDepth_[idx], 0, nullptr);
             vkCmdPushConstants_(cmd, plPackAux_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
@@ -540,7 +557,7 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
                        VK_ACCESS_SHADER_WRITE_BIT, 0, VK_IMAGE_ASPECT_COLOR_BIT,
                        queueFamily_, VK_QUEUE_FAMILY_EXTERNAL,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-            if (depOrig != depRead) {
+            if (!rr && depOrig != depRead) {
                 barrierImg(depImg, depRead, depOrig, VK_ACCESS_SHADER_READ_BIT,
                            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, depAspect,
                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
@@ -554,6 +571,8 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
 
     slot.readyForSubmit = true;
     slot.submitted = false;
+    slot.usable = !rr;
+    slot.fromRr = rr != nullptr;
     slot.pendingCmd = cmd;
     slot.frame = frameNumber;
     const uint32_t flipY = IsUnityVulkanProcess() ? 1u : 0u;
@@ -589,8 +608,23 @@ int VulkanComputeBridge::RecordDispatchPack(const ffxDispatchDescUpscale& desc, 
     if (IsColorFormatHdr(desc.color.description.format) || (createFlags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE)) f |= 8u;
     if (desc.flags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ) f |= 32u;
     if (desc.reset) f |= 16u;
+    if (rr && (createFlags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)) f |= 64u;
     slot.flags = f;
     return idx;
+}
+
+void VulkanComputeBridge::FinishRrGuides(VkCommandBuffer command, int capture, bool success) {
+    auto* slot = Slot(capture);
+    if (slot && slot->fromRr && slot->readyForSubmit && slot->pendingCmd == command) slot->usable = success;
+}
+
+void VulkanComputeBridge::DiscardRrGuides(VkCommandBuffer command) {
+    for (auto& slot : slots_) {
+        if (slot.fromRr && slot.readyForSubmit && !slot.captureSubmitting && slot.pendingCmd == command) {
+            slot.readyForSubmit = false;
+            slot.pendingCmd = VK_NULL_HANDLE;
+        }
+    }
 }
 
 bool VulkanComputeBridge::PrepareSubmit(VkQueue queue, uint32_t count, const VkCommandBuffer* cmds,
@@ -631,7 +665,7 @@ void VulkanComputeBridge::FinishSubmit(const Batch& batch, VkResult result) {
             s.readyForSubmit = false;
             s.captureSubmitting = false;
             s.pendingCmd = VK_NULL_HANDLE;
-            s.submitted = success;
+            s.submitted = success && s.usable;
             if (success) {
                 s.initialized = true;
                 s.readyDx = batch.fence;

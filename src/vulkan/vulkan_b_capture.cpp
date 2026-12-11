@@ -993,7 +993,7 @@ bool PrepareSubmit(VkDevice device, VkQueue queue, uint32_t cmdCount, const VkCo
     }
     auto& state = State();
     std::lock_guard bridgeLock(state.bridgeMutex);
-    if (device != state.vkDevice || !state.bridge.IsReady()) return false;
+    if (device != state.bridge.Device() || !state.bridge.IsReady()) return false;
     std::unique_ptr<VulkanComputeBridge::Batch> batch(new(std::nothrow) VulkanComputeBridge::Batch{});
     if (!batch || !state.bridge.PrepareSubmit(queue, cmdCount, cmds, outSignalSem, outSignalValue, *batch)) return false;
     if (tracing) {
@@ -1036,6 +1036,80 @@ void FinishSubmit(void* token, VkResult result) {
     for (int n = 0; n < count; ++n) DeliverCapture(order[n]);
 }
 
+int RecordRrGuides(const TwoRadeonNrVkRrGuides* rr) {
+    if (!rr || rr->size < sizeof(*rr) || !rr->command || !rr->instance || !rr->physical || !rr->device ||
+        !rr->deviceProc || !rr->feature || !rr->renderSize.width || !rr->renderSize.height ||
+        !rr->outputSize.width || !rr->outputSize.height || !rr->colorSize.width || !rr->colorSize.height) return -1;
+    const auto hasView = [](const TwoRadeonNrVkRrImage& image) {
+        return image.view && image.origin.x >= 0 && image.origin.y >= 0 &&
+            uint32_t(image.origin.x) < image.size.width && uint32_t(image.origin.y) < image.size.height;
+    };
+    if (!hasView(rr->motion) || !hasView(rr->depth)) return -1;
+
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    if (!state.nrEnabled || rr->device == state.lostDevice ||
+        (state.vkDevice && state.vkDevice != rr->device) || state.PauseForCommitPressure()) return -1;
+    state.instance = rr->instance;
+    state.physical = rr->physical;
+    state.vkDevice = rr->device;
+    state.deviceProc = rr->deviceProc;
+    if (!EnsureBaseWorkerAndDevices(state, /*initBridge=*/true)) return -1;
+
+    void* context = reinterpret_cast<void*>(rr->feature);
+    const std::array<uint32_t, 6> shape{rr->outputSize.width, rr->outputSize.height,
+        rr->colorSize.width, rr->colorSize.height, rr->motion.size.width, rr->motion.size.height};
+    const bool changed = state.lastFfxContext != context || state.ffxShape != shape;
+    TwoRadeonNrVulkanExtent extent{};
+    if (!state.worker.applyExtent || FAILED(state.worker.applyExtent(context, rr->renderSize.width, rr->renderSize.height,
+            rr->colorSize.width, rr->colorSize.height, changed, &extent)) || extent.allocationPending) return -1;
+    state.lastFfxContext = context;
+    state.ffxShape = shape;
+    state.lastRenderW = extent.renderW;
+    state.lastRenderH = extent.renderH;
+    uint32_t netW{}, netH{};
+    QueryNetDims(state, extent.renderW, extent.renderH, netW, netH);
+    SyncActiveMode(state, netW, netH);
+
+    constexpr uint32_t ngxHdr = 1u << 0, ngxMvLowRes = 1u << 1, ngxDepthInverted = 1u << 3, ngxAutoExposure = 1u << 6;
+    uint32_t createFlags = 0;
+    if (rr->ngxFlags & ngxHdr) createFlags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
+    if (!(rr->ngxFlags & ngxMvLowRes)) createFlags |= FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
+    if (rr->ngxFlags & ngxDepthInverted) createFlags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+    if (rr->ngxFlags & ngxAutoExposure) createFlags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+
+    ffxDispatchDescUpscale pack{};
+    pack.commandList = rr->command;
+    pack.renderSize = {rr->renderSize.width, rr->renderSize.height};
+    pack.upscaleSize = {rr->outputSize.width, rr->outputSize.height};
+    pack.motionVectors.description.width = rr->motion.size.width;
+    pack.motionVectors.description.height = rr->motion.size.height;
+    pack.depth.description.width = rr->depth.size.width;
+    pack.depth.description.height = rr->depth.size.height;
+    pack.color.description.width = rr->colorSize.width;
+    pack.color.description.height = rr->colorSize.height;
+    pack.jitterOffset = {rr->jitterX, rr->jitterY};
+    pack.motionVectorScale = {rr->motionScaleX, rr->motionScaleY};
+    pack.reset = rr->reset || changed;
+
+    std::lock_guard bridgeLock(state.bridgeMutex);
+    const int slot = state.bridge.RecordDispatchPack(pack, createFlags, ++state.ffxFrameNumber, netW, netH, rr);
+    if (slot >= 0 && changed) state.Note("B-Aux guide source: NGX Vulkan Ray Reconstruction");
+    return slot;
+}
+
+void FinishRrGuides(VkCommandBuffer command, int capture, bool success) {
+    auto& state = State();
+    std::lock_guard lock(state.bridgeMutex);
+    state.bridge.FinishRrGuides(command, capture, success);
+}
+
+void DiscardRrGuides(VkCommandBuffer command) {
+    auto& state = State();
+    std::lock_guard lock(state.bridgeMutex);
+    state.bridge.DiscardRrGuides(command);
+}
+
 const TwoRadeonNrVkPresentCallbacks callbacks{
     sizeof(TwoRadeonNrVkPresentCallbacks),
     Capture,
@@ -1044,6 +1118,9 @@ const TwoRadeonNrVkPresentCallbacks callbacks{
     PrepareSubmit,
     FinishSubmit,
     ReleaseMenu,
+    RecordRrGuides,
+    FinishRrGuides,
+    DiscardRrGuides,
 };
 } // namespace
 

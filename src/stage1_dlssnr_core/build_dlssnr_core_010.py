@@ -271,6 +271,15 @@ def prepare_sources():
     for path in (CORE / "nr_runtime.cpp", CORE / "nr_renodx.cpp", PE / "nr_screenshot.cpp"):
         patched(path.name, m9_source(path))
 
+    # Mochizuki 0.1.1: the motion surface still uses the original frame's units.
+    wilsjo2_flow = (CORE / "nr_wilsjo2_flow.hpp").read_text(encoding="utf-8")
+    wilsjo2_flow = edit(wilsjo2_flow,
+                        "    call.mv_x = spatial ? 1.0f : f.mv_x * (float(work_w) / float(w));\n"
+                        "    call.mv_y = spatial ? 1.0f : f.mv_y * (float(work_h) / float(h));",
+                        "    call.mv_x = spatial ? 1.0f : f.mv_x;\n"
+                        "    call.mv_y = spatial ? 1.0f : f.mv_y;")
+    patched("nr_wilsjo2_flow.hpp", wilsjo2_flow)
+
     ini_net_hpp = (CORE / "nr_ini_network.hpp").read_text(encoding="utf-8")
     ini_net_hpp = edit(
         ini_net_hpp,

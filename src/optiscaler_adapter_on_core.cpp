@@ -37,7 +37,9 @@ extern "C" int  AmdNrNeedFinal();
 extern "C" int  AmdNrBbHandoff(void* cl, void* tex, unsigned frameTag);
 extern "C" void AmdNrSetPresentQueue(void* queue);
 extern "C" void AmdNrSetSwapChainHdrInfo(uint32_t bbFmt, int colorSpace, uint32_t outputHdr);
-extern "C" void AmdNrDrawMenuOnPresent(void* cl, void* bb);
+void AmdNrDrawHudOnPresent(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuffer);
+bool AmdNrWantsGameMenu();
+bool AmdNrSubmitGameMenu(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, HWND window, int hdrMode);
 extern "C" void AmdNrOnPostPresent();
 extern "C" int  AmdNrIsBformSwapChain(void* sc);
 extern "C" void* g_realDispatchFn;
@@ -622,9 +624,10 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
     }();
 
     if (tCopy.evals <= 3) {
-        Logf("Eval#%u id=%u render=%ux%u out=%ux%u color=%p mv=%p depth=%p j=(%.4f,%.4f) sub=(%u,%u)/(%u,%u)",
+        Logf("Eval#%u id=%u render=%ux%u out=%ux%u color=%p format=%u/%u ngxFlags=0x%X known=%d mv=%p depth=%p j=(%.4f,%.4f) sub=(%u,%u)/(%u,%u)",
              tCopy.evals, h->Id, rw, rh, ow, oh,
-             (void*)cur.color, (void*)cur.mv, (void*)cur.depth, cur.jx, cur.jy,
+             (void*)cur.color, unsigned(cd.Format), unsigned(od.Format), tCopy.createFlags, int(tCopy.flagsKnown),
+             (void*)cur.mv, (void*)cur.depth, cur.jx, cur.jy,
              GetUInt(p, "DLSS.Input.Color.Subrect.Base.X"),
              GetUInt(p, "DLSS.Input.Color.Subrect.Base.Y"),
              GetUInt(p, "DLSS.Output.Subrect.Base.X"),
@@ -736,6 +739,8 @@ namespace Step2bDxgi {
     static ID3D12GraphicsCommandList* volatile g_lastEvalCmd = nullptr;
     static ComPtr<ID3D12CommandQueue> g_fallbackDirectQueue;
     static std::atomic<bool> g_lateInitAttempted{false};
+    static IDXGISwapChain* g_menuDamageSwapChain = nullptr;
+    static UINT g_menuDamagePresents = 0;
 
     static thread_local int t_creating = 0;
     static thread_local int t_presentDepth = 0;
@@ -780,7 +785,6 @@ namespace Step2bDxgi {
                     DXGI_SWAP_CHAIN_DESC sd{};
                     if ((SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1 && SUCCEEDED(sc1->GetHwnd(&hwnd)) && hwnd) ||
                         (SUCCEEDED(sc->GetDesc(&sd)) && sd.OutputWindow)) {
-                        g_scQueues[sc] = g_fallbackDirectQueue;
                         queue = g_fallbackDirectQueue;
                     }
                 }
@@ -892,7 +896,7 @@ namespace Step2bDxgi {
             if (FAILED(g_bb.al[pi]->Reset()) || FAILED(g_bb.cl[pi]->Reset(g_bb.al[pi].Get(), nullptr))) return true;
 
             auto* cl = g_bb.cl[pi].Get();
-            AmdNrDrawMenuOnPresent(cl, bb.Get());
+            AmdNrDrawHudOnPresent(cl, bb.Get());
             TransitionRes(cl, bb.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
             TransitionRes(cl, g_bb.staging[pi].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
             cl->CopyResource(g_bb.staging[pi].Get(), bb.Get());
@@ -917,6 +921,41 @@ namespace Step2bDxgi {
         return true;
     }
 
+    // Capture takes its copy first so neither NR nor XeFG receives the controls.
+    static UINT SubmitGameMenuBeforePresent(IDXGISwapChain* sc) {
+        if (!AmdNrWantsGameMenu()) return 0;
+        ComPtr<ID3D12CommandQueue> queue;
+        int colorSpace = -1;
+        unsigned monitorHdr = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            const auto it = g_scQueues.find(sc);
+            // Only AdoptSwapChain knows the actual Present queue. The late capture heuristic
+            // may identify the Evaluate queue, which cannot order writes to the swapchain.
+            if (it == g_scQueues.end() || !it->second) return 0;
+            queue = it->second;
+            if (const auto cs = g_scColorSpaces.find(sc); cs != g_scColorSpaces.end()) colorSpace = cs->second;
+            if (const auto hdr = g_scOutputHdrCache.find(sc); hdr != g_scOutputHdrCache.end()) monitorHdr = hdr->second;
+        }
+        ComPtr<IDXGISwapChain3> sc3;
+        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))) return 0;
+        HWND window = nullptr;
+        if (FAILED(sc3->GetHwnd(&window)) || !window) return 0;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        if (FAILED(sc3->GetDesc1(&desc))) return 0;
+        ComPtr<ID3D12Resource> bb;
+        if (FAILED(sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb)))) return 0;
+        int hdrMode = 0;
+        if (colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+            (colorSpace < 0 && monitorHdr && desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM)) {
+            hdrMode = 2;
+        } else if (colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ||
+                   (colorSpace < 0 && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+            hdrMode = 1;
+        }
+        return AmdNrSubmitGameMenu(queue.Get(), bb.Get(), window, hdrMode) ? desc.BufferCount : 0;
+    }
+
     static void AdoptSwapChain(IUnknown* device, IDXGISwapChain* sc);
     static void AdoptFactory(void* fac);
 
@@ -927,6 +966,7 @@ namespace Step2bDxgi {
             bool isGameSc = false;
             if (outer && !(flags & DXGI_PRESENT_TEST) && !t_creating && !g_inside) {
                 isGameSc = CaptureBackbufferBeforePresent(sc);
+                if (isGameSc) SubmitGameMenuBeforePresent(sc);
             }
             using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
             const HRESULT hr = reinterpret_cast<Fn>(g_orig[kPresent][S])(sc, sync, flags);
@@ -939,11 +979,26 @@ namespace Step2bDxgi {
         static HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
             const bool outer = (t_presentDepth++ == 0);
             bool isGameSc = false;
+            bool fullDamage = false;
             if (outer && !(flags & DXGI_PRESENT_TEST) && !t_creating && !g_inside) {
                 isGameSc = CaptureBackbufferBeforePresent(sc);
+                if (isGameSc) {
+                    const UINT menuBuffers = SubmitGameMenuBeforePresent(sc);
+                    std::lock_guard<std::mutex> lock(g_mtx);
+                    if (menuBuffers) {
+                        g_menuDamageSwapChain = sc;
+                        g_menuDamagePresents = menuBuffers;
+                    }
+                    fullDamage = g_menuDamageSwapChain == sc && g_menuDamagePresents > 0;
+                }
             }
             using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
-            const HRESULT hr = reinterpret_cast<Fn>(g_orig[kPresent1][S])(sc, sync, flags, params);
+            const DXGI_PRESENT_PARAMETERS fullFrame{};
+            const HRESULT hr = reinterpret_cast<Fn>(g_orig[kPresent1][S])(sc, sync, flags, fullDamage ? &fullFrame : params);
+            if (fullDamage && hr == S_OK) {
+                std::lock_guard<std::mutex> lock(g_mtx);
+                if (g_menuDamageSwapChain == sc && g_menuDamagePresents > 0) --g_menuDamagePresents;
+            }
             if (isGameSc) {
                 AmdNrOnPostPresent();
             }

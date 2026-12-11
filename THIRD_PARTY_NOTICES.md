@@ -6,12 +6,14 @@ This repository incorporates or builds upon several open-source components and c
 
 ## 1. Upstream Inspirations & Core Runtime Reference
 
-### DLSSNR-AMD (v0.0.9 and v0.1.0-hotfix)
+### DLSSNR-AMD (v0.0.9, v0.1.0-hotfix, and selected v0.1.1 changes)
 - **Author / Repository**: `mochizuki0323` — <https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases>
 - **License**: **MIT License** (`Copyright (c) 2026 mochizuki0323`)
 - **Usage in This Project**:
   - Provides the AMD secondary-GPU neural rendering runtime. The headless builds use `src/stage1_dlssnr_core/build_dlssnr_core_009.py` or `src/stage1_dlssnr_core/build_dlssnr_core_010.py` with `nr_clean_ngx_stubs.cpp`.
   - The HLSL Interleaved Preset 2 correction in `src/fast_passes.h` adapts the MIT-licensed algorithm in `windows/shaders/renodx-fast/il.comp` from commit `c538883e79d0b13601f7ddd0d5e6e231bb619aa9`. The upstream license text is available in `third_party/dlssnr-amd-vulkan/LICENSE`.
+  - The 0.1.1 interleaved disocclusion correction updates both presets. `src/stage1_dlssnr_core/mochizuki_011_interleaved.patch` carries the `il.comp` and `il0.comp` changes, and `src/fast_passes.h` adapts the same correction in HLSL. The headless build also applies the corresponding wilsjo2 motion-scale correction. [Mochizuki 0.1.1 hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix) · [TheAutomatic mirror revision](https://github.com/TheAutomatic/DLSSNR-AMD/tree/ca359ee)
+  - The DX11 ReShade add-on follows `nr_reshade_addon.cpp` for the `DLSS5_Feed` input textures and their motion and depth conventions. The ReShade build uses the separately obtained [ReShade v6.7.3 SDK](https://github.com/crosire/reshade/tree/v6.7.3/include). [Upstream add-on source](https://github.com/TheAutomatic/DLSSNR-AMD/blob/ca359ee/windows/src/pe/nr_reshade_addon.cpp)
   - `src/vulkan/vulkan_menu_native.inl` adapts the Vulkan NR Control rendering from the same commit. The two GLSL files in `src/vulkan/menu_shaders/` retain the upstream composition shaders. See `third_party/dlssnr-amd-vulkan/LICENSE`.
   - `src/nr_processing_params.h` reuses the menu rows from the upstream `nr_wilsjo2_keys.hpp` and `nr_renodx_keys.hpp`. The headless worker calls the upstream wilsjo2 and RenoDX processing stages from the same commit. See `third_party/dlssnr-amd-vulkan/LICENSE`.
   - Default configuration `configs/dlssnr-amd.ini` originates from `DLSSNR-AMD`.
@@ -63,8 +65,8 @@ The fork records its additional contributions and upstream attribution in its [N
 - **Repository**: <https://github.com/optiscaler/OptiScaler> (Tested build from <https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261030>, also distributed unmodified inside `mochizuki0323/DLSSNR-AMD` v0.0.9)
 - **License**: **GNU General Public License v3.0 (GPL-3.0)**
 - **Integration Boundary**:
-  - `2RadeonNR` does **not** include, compile, or statically link OptiScaler GPL-3.0 source code, nor does this repository redistribute OptiScaler binaries (`dxgi.dll`, XeSS/FFX SDK DLLs).
-  - Instead, `2radeonnr.asi` implements the generic `InitializeASI` plugin entry and runtime NGX/DXGI interface, loaded dynamically by the user's own OptiScaler installation (`LoadAsiPlugins=true`).
+  - `2radeonnr.asi` implements the generic `InitializeASI` plugin entry and runtime NGX/DXGI interface, loaded dynamically by the user's own OptiScaler installation (`LoadAsiPlugins=true`).
+  - The separate GPL-3.0 [OptiScaler host patch](src/optiscaler_host/cross_gpu_present.patch) applies to [OptiScaler `a1e0e193`](https://github.com/optiscaler/OptiScaler/tree/a1e0e19335c1da2366d12ee2fdb9276daec7d080). The host build script compiles that external checkout and places the resulting DLL in the requested local output directory.
   - Please respect OptiScaler's GPL-3.0 terms when obtaining and using OptiScaler separately.
 
 ## 8. RedOtter Bundle & OpenRR-ASI (TheAutomatic)

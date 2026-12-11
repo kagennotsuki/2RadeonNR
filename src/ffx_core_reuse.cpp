@@ -103,11 +103,7 @@ static bool g_cpuIn = false;   // xess_proxy.cpuin.txt=1 → 强制 CPU 回读�
 static ComPtr<ID3D12Resource> g_xHdrUp;  // 头部上传缓冲
 static const UINT64 XHDR = 512;
 
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
 static std::atomic<bool> g_menuOpen{false};
-#else
-static volatile bool g_menuOpen = false;
-#endif
 static long g_cntCompose = 0, g_cntSkip = 0, g_cntMiss = 0;   // 速率统计用
 static volatile int g_baseFromPresent = 0;   // 1 = 用 Present 最终画面作底图
 static volatile int g_frameNow = 0;           // 当前帧号（FSR 节点写，Present 钩子读）
@@ -127,8 +123,6 @@ static int  g_rowPendingSlot = -1;          // 有待读的槽号（-1 = 无）
 static int  g_rowPendingFrame = -1;
 static long g_cntPaint = 0, g_cntPaintSkip = 0, g_cntPaintNoUav = 0, g_cntPaintNoPso = 0;   // 跑马灯涂标计数   // 菜单是否打开（提前声明，供 IAT hook 使用）
 static volatile float g_uiScale = 1.0f;          // 菜单界面缩放（0.6~2.5）
-static ImGuiStyle g_baseStyle;                    // 未缩放的基准样式
-static float g_uiApplied = -1.0f;                 // 已应用的缩放值
 static volatile float g_transfer = 1.0f;          // 官方细节强度 0..1（+64）
 static volatile float g_colorStr = 1.0f;          // 官方色彩强度 0..1（+68）
 static volatile bool  g_dejitter = false;      // NR 输入去抖动（用该帧 jitter 反向偏移降采样）
@@ -1401,6 +1395,12 @@ static UINT64 g_pendFv = 0;
 static bool   g_pendValid = false;
 static bool BformPresentInit();
 static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive = false);
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+static constexpr int kDiscardMenuCommands = -2;
+static std::atomic<ULONGLONG> g_dx12MenuFrameTick{0};
+static int DrawDx12BformMenu(ID3D12GraphicsCommandList* cl, ID3D12Resource* buffer, UINT64 completed);
+static void SignalDx12BformMenu(int slot, UINT64 fenceValue);
+#endif
 // 覆盖层可见性：关闭/切直通时把 DComp 视觉卸掉，避免留下一张冻结的 B 画面遮挡原生画面
 static void BformPresentShow(bool show);
 
@@ -5324,7 +5324,7 @@ static UINT FmtBytesCopyable(DXGI_FORMAT f) {
     case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
     case DXGI_FORMAT_R8G8B8A8_UINT:  case DXGI_FORMAT_R8G8B8A8_SINT:
     case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
     case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM:
     case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16_SINT:
     case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
@@ -5347,6 +5347,11 @@ static UINT FmtBytesCopyable(DXGI_FORMAT f) {
         return 0;
     }
 }
+static bool BformCanHoldLinearHdr(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R11G11B10_FLOAT ||
+           format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+}
+
 static int BformResolveInputHdrMode() {
     if (g_hdrOverride == 1) return 0;
     if (g_hdrOverride == 2) return 1;
@@ -5364,14 +5369,14 @@ static int BformResolveInputHdrMode() {
         if (fmt != 0) return 0;
         if ((apiHdr || g_bApiAutoExpFlag.load(std::memory_order_relaxed)) && g_outpRes) {
             const DXGI_FORMAT of = g_outpRes->GetDesc().Format;
-            if (of == DXGI_FORMAT_R16G16B16A16_FLOAT || of == DXGI_FORMAT_R11G11B10_FLOAT) return 1;
+            if (BformCanHoldLinearHdr(of)) return 1;
             if (apiHdr && outHdr && of == DXGI_FORMAT_R10G10B10A2_UNORM) return 2;
         }
         return 0;
     }
     if ((g_bApiHdrFlag.load(std::memory_order_relaxed) ||
          g_bApiAutoExpFlag.load(std::memory_order_relaxed)) &&
-        (g_cfmt == DXGI_FORMAT_R16G16B16A16_FLOAT || g_cfmt == DXGI_FORMAT_R11G11B10_FLOAT)) {
+        BformCanHoldLinearHdr(g_cfmt)) {
         return 1;
     }
     return 0;
@@ -7104,6 +7109,12 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     // The shared menu texture and CPU descriptors belong to the previous menu draw until its fence completes.
     const bool menuDrawn = g_vkBMenuFence <= done && VkStandaloneMenuDrawB(cl, bb.Get());
+#else
+    const int menuSlot = DrawDx12BformMenu(cl, bb.Get(), done);
+    if (menuSlot == kDiscardMenuCommands) {
+        cl->Close();
+        return false;
+    }
 #endif
     if (g_hudOn.load(std::memory_order_relaxed)) {
         const TwoRadeonHud::HudPayload hudPayload = BformBuildHudPayload(true, g_bOutHdrMode.load(std::memory_order_relaxed));
@@ -7140,6 +7151,9 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
             "iter=%ld value=%llu hr=0x%08lX present_fence=0x%llx side=w",
             g_tlIter, (unsigned long long)presentFv, (unsigned long)sigHr, BtPtr(g_bpFe.Get()));
     if (FAILED(sigHr)) {
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+        if (menuSlot >= 0) SignalDx12BformMenu(menuSlot, UINT64_MAX);
+#endif
         g_bpSyncBroken = true;
         BformReportPresentFailure("signal present copy", sigHr);
         NrHardFail("B1: present copy submitted without a fence");
@@ -7151,6 +7165,8 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
     if (outPresentFv) *outPresentFv = presentFv;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (menuDrawn) g_vkBMenuFence = presentFv;
+#else
+    if (menuSlot >= 0) SignalDx12BformMenu(menuSlot, presentFv);
 #endif
     if (slot >= 0 && slot < kBCompSlots && presentFv > g_bCompStamp[slot].lastPresentFv) {
         g_bCompStamp[slot].lastPresentFv = presentFv;
@@ -7196,6 +7212,7 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
     const UINT presFlags = (g_xefgMult.load(std::memory_order_relaxed) >= 2 && !keepalive)
         ? DXGI_PRESENT_DO_NOT_WAIT : 0u;
     const HRESULT hrPres = g_bpSc->Present(0, presFlags);
+    if (menuSlot >= 0 && hrPres == S_OK) g_dx12MenuFrameTick.store(GetTickCount64(), std::memory_order_relaxed);
     if (hrPres == DXGI_ERROR_WAS_STILL_DRAWING) {
         g_bpStatPresSkip.fetch_add(1, std::memory_order_relaxed);
         BtTrace("PRESENT_RETURN", g_tlFrame, "present", "iter=%ld hr=0x%08lX", g_tlIter, (unsigned long)hrPres);
@@ -8375,8 +8392,8 @@ static void BuildResidual(const Slot& S, std::vector<uint8_t>& enc) {
     }
 }
 
-static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible = false,
-                           D3D12_RESOURCE_STATES outputState = D3D12_RESOURCE_STATE_COMMON);
+static void DrawDx12DispatchHud(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt,
+                                D3D12_RESOURCE_STATES outputState);
 // ---------- IAT hook：菜单打开时让游戏"看不到"键盘 ----------
 typedef SHORT (WINAPI* PfnGaks)(int);
 typedef BOOL  (WINAPI* PfnGks)(PBYTE);
@@ -10170,8 +10187,6 @@ static bool MakeXBuf(UINT64 bytes, const char* tag,
     return true;
 }
 
-static bool ProxyImGuiInit();
-
 // 可选：游戏目录放 xess_proxy.nrstart.txt，内容 0 → 初始不接管 NR（进场景后按 F10 再开）
 static bool g_nrStartChecked = false;
 static void NrStartFromFile() {
@@ -10616,7 +10631,6 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         ApplyMissingPipelineDefaults(canAutoC4);
         g_bform4k = true;
         g_bformStage = 6;
-        ProxyImGuiInit();
         g_worker.th = std::thread(WorkerMain);
         inited = true;
         Log("初始化完成（纯 B 形态：R28 %d 槽环形队列 / 异步解耦出画与步调）", K);
@@ -10913,13 +10927,11 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
                     ID3D12DescriptorHeap* heaps4[] = { g_heap.Get() };
                     cl->SetDescriptorHeaps(1, heaps4);
                 }
-                // ★ B 形态下菜单要能被看见：B 显示的就是这张 4K 底图，
-                //   所以把 ImGui 画进 pOutput 再转换 → 菜单自然跟着底图跨卡上屏。
                 if (adapterDesc) {
                     g_bApiHdrFlag.store(adapterDesc->isHdr, std::memory_order_relaxed);
                     g_bApiAutoExpFlag.store(adapterDesc->autoExposure, std::memory_order_relaxed);
                 }
-                ProxyImGuiDraw(cl, outp, false, outState);
+                DrawDx12DispatchHud(cl, outp, outState);
                     const int par8 = (int)(g_frame & 1);   // 双缓冲：本帧写哪一份
                     XferEnsure();   // ★ 必须先建好围栏：否则钩子不 Signal → 拷永远不触发（逻辑死锁）
                     // ★ 旧转换要追踪轮换的 pOutput；C4 转换自己绑定 T_src，且不登记 A 阶段抓帧。
@@ -11071,7 +11083,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             g_bApiHdrFlag.store(adapterDesc->isHdr, std::memory_order_relaxed);
             g_bApiAutoExpFlag.store(adapterDesc->autoExposure, std::memory_order_relaxed);
         }
-        ProxyImGuiDraw(cl, outp, false, outState);
+        DrawDx12DispatchHud(cl, outp, outState);
     }
 
 
@@ -11088,14 +11100,14 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
 
 
 // ---------------- ImGui 覆盖层（Del 唤出，键盘导航） ----------------
-static ComPtr<ID3D12DescriptorHeap> g_imguiSrvHeap;
-static ComPtr<ID3D12DescriptorHeap> g_imguiRtvHeap;
-static ComPtr<ID3D12Resource>       g_imguiTex;
-static UINT                         g_imguiTexW = 0, g_imguiTexH = 0;
-static ComPtr<ID3D12RootSignature>  g_imguiComposeRs;
-static ComPtr<ID3D12PipelineState>  g_imguiComposePso;
-static DXGI_FORMAT                  g_imguiComposeFmt = DXGI_FORMAT_UNKNOWN;
-static bool g_imguiInited = false, g_imguiFail = false;
+struct ImguiGpuResources {
+    ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
+    ComPtr<ID3D12Resource> texture;
+    UINT width = 0, height = 0;
+    ComPtr<ID3D12RootSignature> composeRoot;
+    ComPtr<ID3D12PipelineState> composePso;
+    DXGI_FORMAT composeFormat = DXGI_FORMAT_UNKNOWN;
+};
 static WNDPROC g_origWndProc = nullptr;
 
 // 菜单打开时把键鼠消息吞掉，不传给游戏（OptiScaler 的做法）
@@ -11656,8 +11668,6 @@ static LRESULT CALLBACK ProxyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return g_origWndProc ? CallWindowProcW(g_origWndProc, h, m, w, l) : DefWindowProcW(h, m, w, l);
 }
-static bool g_menuVisible = false;
-
 static const char* kImguiComposeHlsl = R"HLSL(
 cbuffer ComposeCB : register(b0) { uint mode; float scale; float pad0; float pad1; };
 Texture2D<float4> menu : register(t0);
@@ -11710,13 +11720,10 @@ static DXGI_FORMAT ImGuiUnwrapRtvFmt(DXGI_FORMAT fmt) {
     }
 }
 
-static bool EnsureImguiOffscreenTarget(UINT w, UINT h) {
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-    const auto& g_dev = g_worker.dev;
-#endif
-    if (!g_dev || w == 0 || h == 0) return false;
-    if (g_imguiTex && g_imguiTexW == w && g_imguiTexH == h) return true;
-    g_imguiTex.Reset();
+static bool EnsureImguiOffscreenTarget(ImguiGpuResources& gpu, ID3D12Device* dev, UINT w, UINT h) {
+    if (!dev || w == 0 || h == 0) return false;
+    if (gpu.texture && gpu.width == w && gpu.height == h) return true;
+    gpu.texture.Reset();
     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     hp.CreationNodeMask = hp.VisibleNodeMask = 1;
     D3D12_RESOURCE_DESC rd{};
@@ -11725,38 +11732,31 @@ static bool EnsureImguiOffscreenTarget(UINT w, UINT h) {
     rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_CLEAR_VALUE cv{}; cv.Format = rd.Format;
-    if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, IID_PPV_ARGS(g_imguiTex.GetAddressOf())))) {
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, IID_PPV_ARGS(gpu.texture.GetAddressOf())))) {
         return false;
     }
-    g_imguiTexW = w; g_imguiTexH = h;
+    gpu.width = w; gpu.height = h;
     D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
     rtvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-    g_dev->CreateRenderTargetView(g_imguiTex.Get(), &rtvd, g_imguiRtvHeap->GetCPUDescriptorHandleForHeapStart());
+    dev->CreateRenderTargetView(gpu.texture.Get(), &rtvd, gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart());
 
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-    UINT srvInc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-#else
-    UINT srvInc = g_inc ? g_inc : g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-#endif
-    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = g_imguiSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    const UINT srvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = gpu.srvHeap->GetCPUDescriptorHandleForHeapStart();
     srvCpu.ptr += (SIZE_T)7 * srvInc;
     D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
     srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srvd.Texture2D.MipLevels = 1;
-    g_dev->CreateShaderResourceView(g_imguiTex.Get(), &srvd, srvCpu);
+    dev->CreateShaderResourceView(gpu.texture.Get(), &srvd, srvCpu);
     return true;
 }
 
-static bool EnsureImguiComposePso(DXGI_FORMAT rtvFmt) {
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-    const auto& g_dev = g_worker.dev;
-#endif
-    if (!g_dev) return false;
-    if (!g_imguiComposeRs) {
+static bool EnsureImguiComposePso(ImguiGpuResources& gpu, ID3D12Device* dev, DXGI_FORMAT rtvFmt) {
+    if (!dev) return false;
+    if (!gpu.composeRoot) {
         D3D12_DESCRIPTOR_RANGE rng{};
         rng.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         rng.NumDescriptors = 1; rng.BaseShaderRegister = 0;
@@ -11773,18 +11773,18 @@ static bool EnsureImguiComposePso(DXGI_FORMAT rtvFmt) {
         rsd.NumParameters = 2; rsd.pParameters = rp;
         ComPtr<ID3DBlob> sig, err;
         if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) return false;
-        if (FAILED(g_dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
-                IID_PPV_ARGS(g_imguiComposeRs.GetAddressOf())))) return false;
+        if (FAILED(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                IID_PPV_ARGS(gpu.composeRoot.GetAddressOf())))) return false;
     }
-    if (g_imguiComposePso && g_imguiComposeFmt == rtvFmt) return true;
-    g_imguiComposePso.Reset();
+    if (gpu.composePso && gpu.composeFormat == rtvFmt) return true;
+    gpu.composePso.Reset();
     ComPtr<ID3DBlob> vs, ps, err;
     if (FAILED(D3DCompile(kImguiComposeHlsl, strlen(kImguiComposeHlsl), "imgui_hdr_compose.hlsl", nullptr, nullptr,
             "vs", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &err))) return false;
     if (FAILED(D3DCompile(kImguiComposeHlsl, strlen(kImguiComposeHlsl), "imgui_hdr_compose.hlsl", nullptr, nullptr,
             "ps", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &err))) return false;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
-    pd.pRootSignature = g_imguiComposeRs.Get();
+    pd.pRootSignature = gpu.composeRoot.Get();
     pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
     pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
     pd.BlendState.RenderTarget[0].BlendEnable = TRUE;
@@ -11802,56 +11802,25 @@ static bool EnsureImguiComposePso(DXGI_FORMAT rtvFmt) {
     pd.NumRenderTargets = 1;
     pd.RTVFormats[0] = rtvFmt;
     pd.SampleDesc.Count = 1;
-    if (FAILED(g_dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(g_imguiComposePso.GetAddressOf())))) return false;
-    g_imguiComposeFmt = rtvFmt;
+    if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(gpu.composePso.GetAddressOf())))) return false;
+    gpu.composeFormat = rtvFmt;
     return true;
 }
 
-static void ImGuiComposeParams(DXGI_FORMAT rtvFmt, UINT& outMode, float& outScale) {
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-    const int outputHdr = g_bOutHdrMode.load(std::memory_order_relaxed);
-    outMode = outputHdr == 2 ? 3u : outputHdr == 1 ? 2u : 0u;
-    outScale = outputHdr == 2 ? 203.0f / 10000.0f : outputHdr == 1 ? 203.0f / 80.0f : 1.0f;
-    (void)rtvFmt;
-#else
-    const int bHdr = BformResolveInputHdrMode();
-    const float whiteNits = std::clamp(g_hdrPqWhiteNits, 80.0f, 1000.0f);
-    if (rtvFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rtvFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
-        outMode = 1u; outScale = 1.0f;
-    } else if (bHdr == 2) {
-        outMode = 3u; outScale = std::clamp(whiteNits / 10000.0f, 0.005f, 0.1f);
-    } else if (rtvFmt == DXGI_FORMAT_R16G16B16A16_FLOAT || rtvFmt == DXGI_FORMAT_R11G11B10_FLOAT ||
-               rtvFmt == DXGI_FORMAT_R32G32B32A32_FLOAT) {
-        outMode = 2u;
-        outScale = (bHdr == 1) ? std::clamp(whiteNits / 203.0f, 0.5f, 16.0f) : 1.0f;
-    } else {
-        outMode = 0u; outScale = 1.0f;
-    }
-#endif
-}
-
-static void DrawImguiOffscreenAndComposite(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt,
-                                           D3D12_RESOURCE_STATES outputState) {
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-    const auto& g_dev = g_worker.dev;
-#endif
+static void DrawImguiOffscreenAndComposite(ImguiGpuResources& gpu, ID3D12Device* dev,
+                                           ID3D12GraphicsCommandList* cl, ID3D12Resource* rt,
+                                           D3D12_RESOURCE_STATES outputState, int hdrMode, float whiteNits) {
     const auto desc = rt->GetDesc();
-    const UINT w = (UINT)desc.Width, h = desc.Height;
+    const UINT w = static_cast<UINT>(desc.Width), h = desc.Height;
     const DXGI_FORMAT rtvFmt = ImGuiUnwrapRtvFmt(desc.Format);
-    if (!EnsureImguiOffscreenTarget(w, h) || !EnsureImguiComposePso(rtvFmt)) return;
-
-    UINT rtvInc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-    UINT srvInc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-#else
-    UINT srvInc = g_inc ? g_inc : g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-#endif
-    D3D12_CPU_DESCRIPTOR_HANDLE offRtv = g_imguiRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    UINT rtvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const UINT srvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE offRtv = gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     D3D12_CPU_DESCRIPTOR_HANDLE dstRtv = offRtv; dstRtv.ptr += rtvInc;
-    D3D12_GPU_DESCRIPTOR_HANDLE offSrv = g_imguiSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE offSrv = gpu.srvHeap->GetGPUDescriptorHandleForHeapStart();
     offSrv.ptr += (SIZE_T)7 * srvInc;
 
-    Barrier(cl, g_imguiTex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    Barrier(cl, gpu.texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     cl->ClearRenderTargetView(offRtv, clearColor, 0, nullptr);
     cl->OMSetRenderTargets(1, &offRtv, FALSE, nullptr);
@@ -11859,37 +11828,40 @@ static void DrawImguiOffscreenAndComposite(ID3D12GraphicsCommandList* cl, ID3D12
     D3D12_RECT sc{ 0, 0, (LONG)w, (LONG)h };
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &sc);
-    ID3D12DescriptorHeap* imguiHeaps[] = { g_imguiSrvHeap.Get() };
+    ID3D12DescriptorHeap* imguiHeaps[] = { gpu.srvHeap.Get() };
     cl->SetDescriptorHeaps(1, imguiHeaps);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl);
-    Barrier(cl, g_imguiTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Barrier(cl, gpu.texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     D3D12_RENDER_TARGET_VIEW_DESC dstRtvDesc{};
     dstRtvDesc.Format = rtvFmt;
     dstRtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-    g_dev->CreateRenderTargetView(rt, &dstRtvDesc, dstRtv);
+    dev->CreateRenderTargetView(rt, &dstRtvDesc, dstRtv);
 
     Barrier(cl, rt, outputState, D3D12_RESOURCE_STATE_RENDER_TARGET);
     cl->OMSetRenderTargets(1, &dstRtv, FALSE, nullptr);
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &sc);
     cl->SetDescriptorHeaps(1, imguiHeaps);
-    cl->SetGraphicsRootSignature(g_imguiComposeRs.Get());
-    cl->SetPipelineState(g_imguiComposePso.Get());
+    cl->SetGraphicsRootSignature(gpu.composeRoot.Get());
+    cl->SetPipelineState(gpu.composePso.Get());
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->SetGraphicsRootDescriptorTable(0, offSrv);
     struct { UINT mode; float scale; float pad0; float pad1; } cb{};
-    ImGuiComposeParams(rtvFmt, cb.mode, cb.scale);
+    if (hdrMode == 2) {
+        cb.mode = 3;
+        cb.scale = whiteNits / 10000.0f;
+    } else if (hdrMode == 1) {
+        cb.mode = 2;
+        cb.scale = whiteNits / 80.0f;
+    } else {
+        const bool srgbView = rtvFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rtvFmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        cb.mode = srgbView ? 1u : 0u;
+        cb.scale = 1.0f;
+    }
     cl->SetGraphicsRoot32BitConstants(1, 4, &cb, 0);
     cl->DrawInstanced(3, 1, 0, 0);
     Barrier(cl, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, outputState);
-
-#ifndef TWO_RADEON_NR_VULKAN_WORKER
-    if (g_heap) {
-        ID3D12DescriptorHeap* hs[] = { g_heap.Get() };
-        cl->SetDescriptorHeaps(1, hs);
-    }
-#endif
 }
 
 static bool AddMenuChineseFont(ImGuiIO& io) {
@@ -11925,54 +11897,34 @@ static void FormatTwoRadeonNrMenuTitle(char* out, size_t cap) {
              keyName.c_str());
 }
 
-static bool ProxyImGuiInit() {
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-    const auto& g_dev = g_worker.dev;
-#endif
-    if (g_imguiInited || g_imguiFail) return g_imguiInited;
-    if (!g_dev) { g_imguiFail = true; return false; }
+static bool InitMenuGpu(ImguiGpuResources& gpu, ID3D12Device* dev, int bufferedFrames) {
     __try {
         D3D12_DESCRIPTOR_HEAP_DESC sh{};
         sh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         sh.NumDescriptors = 8;
         sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(g_dev->CreateDescriptorHeap(&sh, IID_PPV_ARGS(g_imguiSrvHeap.GetAddressOf())))) { g_imguiFail = true; return false; }
+        if (FAILED(dev->CreateDescriptorHeap(&sh, IID_PPV_ARGS(gpu.srvHeap.GetAddressOf())))) return false;
         D3D12_DESCRIPTOR_HEAP_DESC rh{};
         rh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         rh.NumDescriptors = 2;
-        if (FAILED(g_dev->CreateDescriptorHeap(&rh, IID_PPV_ARGS(g_imguiRtvHeap.GetAddressOf())))) { g_imguiFail = true; return false; }
+        if (FAILED(dev->CreateDescriptorHeap(&rh, IID_PPV_ARGS(gpu.rtvHeap.GetAddressOf())))) return false;
 
-        IMGUI_CHECKVERSION();
-        ImGui::CreateContext();                 // ★ 上次漏掉这句 → 必然崩溃
         ImGuiIO& io = ImGui::GetIO();
         io.IniFilename = nullptr;
-        // 中文字体：默认字体没有汉字，必须从系统字体加载（失败则回退默认字体）
-        if (!AddMenuChineseFont(io)) { io.Fonts->AddFontDefault(); Log("ImGui: 未找到中文字体，回退默认字体"); }
-        else Log("ImGui: 中文字体已加载（完整汉字与符号字库）");
         io.LogFilename = nullptr;
-        io.DisplaySize = ImVec2((float)g_outW, (float)g_outH);
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-
-        if (!ImGui_ImplDX12_Init(g_dev.Get(), 4, DXGI_FORMAT_R8G8B8A8_UNORM, g_imguiSrvHeap.Get(),
-                                 g_imguiSrvHeap->GetCPUDescriptorHandleForHeapStart(),
-                                 g_imguiSrvHeap->GetGPUDescriptorHandleForHeapStart()) ||
-            !ImGui_ImplDX12_CreateDeviceObjects()) {
-            g_imguiFail = true; Log("ImGui: 后端初始化失败（已禁用）"); return false;
+        if (!AddMenuChineseFont(io)) {
+            io.Fonts->AddFontDefault();
+            Log("ImGui: 未找到中文字体，回退默认字体");
         }
-        ImGui::StyleColorsDark();
-        g_baseStyle = ImGui::GetStyle();          // 保存未缩放的基准
-        ImGui::GetStyle().ScaleAllSizes(1.6f);    // 基础缩放（界面缩放滑条在此之上再乘）
-        io.FontGlobalScale = 1.0f;
-        Log("ImGui: hook 推迟到打开菜单时再装（那时游戏一定是前台）");
-        PatchInputIAT();
-        g_imguiInited = true;
-        Log("ImGui: 覆盖层就绪（快捷键开关）");
+        return ImGui_ImplDX12_Init(dev, bufferedFrames, DXGI_FORMAT_R8G8B8A8_UNORM, gpu.srvHeap.Get(),
+                                 gpu.srvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                 gpu.srvHeap->GetGPUDescriptorHandleForHeapStart()) &&
+               ImGui_ImplDX12_CreateDeviceObjects();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_imguiFail = true;
-        Log("ImGui: 初始化异常（已禁用）");
+        Log("ImGui: DX12 后端初始化异常");
         return false;
     }
-    return g_imguiInited;
 }
 
 #include "nr_optiscaler_menu.inl"
@@ -12004,116 +11956,321 @@ static const OptiPluginApi kLegacyMenuApi = [] {
     return api;
 }();
 
-static std::mutex g_imguiMtx;
+static void DrawDx12DispatchHud(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt,
+                                D3D12_RESOURCE_STATES outputState) {
+    if (InterlockedCompareExchange(&g_overlayApplied, 0, 0)) return;
+    g_hudInFps.Tick();
+    if (g_hudOn.load(std::memory_order_relaxed) && cl && rt && g_dev) {
+        static int hudRing = 0;
+        const TwoRadeonHud::HudPayload payload = BformBuildHudPayload(false, 0);
+        g_aHudOverlay.Draw(g_dev.Get(), cl, rt, outputState, (hudRing++) & 7, payload);
+    }
+}
 
-static void ProxyImGuiDrawUnlocked(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible,
-                                   D3D12_RESOURCE_STATES outputState) {
-    if (!g_imguiInited || g_imguiFail || !rt) return;
-    g_menuVisible = g_menuOpen;
-    if (!g_menuVisible) { return; }
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+static constexpr unsigned kDx12MenuFrames = 4;
+static std::mutex g_dx12MenuMutex;
+
+struct Dx12MenuRenderer {
+    ImguiGpuResources gpu;
+    ImGuiContext* context = nullptr;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> fence;
+    ImGuiStyle baseStyle;
+    float appliedScale = 0.0f;
+    UINT64 submitted[kDx12MenuFrames]{};
+    unsigned nextSlot = 0;
+    ULONGLONG lastError = 0;
+    bool broken = false;
+    bool unfencedSubmission = false;
+};
+
+static Dx12MenuRenderer g_dx12BMenu;
+static struct Dx12GameMenu {
+    Dx12MenuRenderer renderer;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> allocators[kDx12MenuFrames];
+    ComPtr<ID3D12GraphicsCommandList> lists[kDx12MenuFrames];
+    UINT64 fenceValue = 0;
+} g_dx12GameMenu;
+
+// Window geometry follows the panel when it moves between two ImGui contexts.
+static ImGuiContext* g_lastDx12MenuContext = nullptr;
+static ImVec2 g_dx12MenuPosition(80, 80), g_dx12MenuSize(900, 780);
+static bool g_dx12MenuWaitForMouseRelease = false;
+
+struct Dx12MenuContextScope {
+    ImGuiContext* previous = ImGui::GetCurrentContext();
+    ~Dx12MenuContextScope() { ImGui::SetCurrentContext(previous); }
+};
+
+static bool MenuSameObject(IUnknown* a, IUnknown* b) {
+    if (a == b) return a != nullptr;
+    ComPtr<IUnknown> aIdentity, bIdentity;
+    return a && b && SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&aIdentity))) &&
+        SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&bIdentity))) && aIdentity.Get() == bIdentity.Get();
+};
+
+static bool Dx12MenuGpuIdle(const Dx12MenuRenderer& render, UINT64 completed) {
+    return std::all_of(std::begin(render.submitted), std::end(render.submitted),
+                       [completed](UINT64 value) { return value <= completed; });
+}
+
+static bool RetireDx12Menu(Dx12MenuRenderer& render) {
+    if (render.fence) {
+        const UINT64 done = render.fence->GetCompletedValue();
+        const bool removed = done == UINT64_MAX ||
+            (render.unfencedSubmission && FAILED(render.device->GetDeviceRemovedReason()));
+        if (!removed && (render.unfencedSubmission || !Dx12MenuGpuIdle(render, done))) return false;
+    }
+    if (render.context) {
+        Dx12MenuContextScope scope;
+        if (scope.previous == render.context) scope.previous = nullptr;
+        ImGui::SetCurrentContext(render.context);
+        if (ImGui::GetIO().BackendRendererUserData) ImGui_ImplDX12_Shutdown();
+        if (g_lastDx12MenuContext == render.context) g_lastDx12MenuContext = nullptr;
+        ImGui::DestroyContext(render.context);
+    }
+    render = {};
+    return true;
+}
+
+static void FailDx12Menu(Dx12MenuRenderer& render, const char* stage, HRESULT hr) {
+    const ULONGLONG now = GetTickCount64();
+    if (!render.lastError || now - render.lastError >= 2000) {
+        Log("DX12 menu: %s failed hr=0x%08X", stage, (unsigned)hr);
+        render.lastError = now;
+    }
+    g_menuOpen.store(false, std::memory_order_release);
+}
+
+static bool DrawDx12MenuFrame(Dx12MenuRenderer& render, ID3D12GraphicsCommandList* cl,
+                              ID3D12Resource* rt, HWND window, D3D12_RESOURCE_STATES outputState, int hdrMode) {
     __try {
         ImGuiIO& io = ImGui::GetIO();
         const auto rtDesc = rt->GetDesc();
-        const float dispW = (float)(rtDesc.Width ? rtDesc.Width : g_outW);
-        const float dispH = (float)(rtDesc.Height ? rtDesc.Height : g_outH);
+        const float dispW = static_cast<float>(rtDesc.Width), dispH = static_cast<float>(rtDesc.Height);
         io.DisplaySize = ImVec2(dispW, dispH);
         io.DeltaTime = 1.0f / 60.0f;
+        const bool changedContext = g_lastDx12MenuContext != render.context;
         auto key = [&](ImGuiKey k, int vk) { io.AddKeyEvent(k, (GetAsyncKeyState(vk) & 0x8000) != 0); };
-        key(ImGuiKey_UpArrow, VK_UP);     key(ImGuiKey_DownArrow, VK_DOWN);
+        key(ImGuiKey_UpArrow, VK_UP); key(ImGuiKey_DownArrow, VK_DOWN);
         key(ImGuiKey_LeftArrow, VK_LEFT); key(ImGuiKey_RightArrow, VK_RIGHT);
-        key(ImGuiKey_Enter, VK_RETURN);   key(ImGuiKey_Escape, VK_ESCAPE);
-        key(ImGuiKey_Tab, VK_TAB);
-        key(ImGuiKey_Delete, VK_DELETE);
-        // 鼠标：屏幕坐标 → 客户区 → 显示尺寸
+        key(ImGuiKey_Enter, VK_RETURN); key(ImGuiKey_Escape, VK_ESCAPE);
+        key(ImGuiKey_Tab, VK_TAB); key(ImGuiKey_Delete, VK_DELETE);
         POINT p{};
-        if (GetCursorPos(&p) && g_gameHwnd) {
-            ScreenToClient(g_gameHwnd, &p);
-            RECT rc{}; GetClientRect(g_gameHwnd, &rc);
-            float cw = (float)(rc.right - rc.left), ch = (float)(rc.bottom - rc.top);
-            if (cw > 0 && ch > 0)
-                io.AddMousePosEvent((float)p.x * dispW / cw, (float)p.y * dispH / ch);
+        RECT client{};
+        if (GetCursorPos(&p) && ScreenToClient(window, &p) && GetClientRect(window, &client) &&
+            client.right > 0 && client.bottom > 0) {
+            io.AddMousePosEvent(p.x * dispW / client.right, p.y * dispH / client.bottom);
         }
-        io.AddMouseButtonEvent(0, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
-        io.AddMouseButtonEvent(1, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        const bool leftDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        const bool rightDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        // A held click must not start a second interaction on the new device.
+        g_dx12MenuWaitForMouseRelease = (changedContext || g_dx12MenuWaitForMouseRelease) && (leftDown || rightDown);
+        io.AddMouseButtonEvent(0, leftDown && !g_dx12MenuWaitForMouseRelease);
+        io.AddMouseButtonEvent(1, rightDown && !g_dx12MenuWaitForMouseRelease);
         io.MouseDrawCursor = true;
 
-        // 界面缩放：值变了就重建样式（字体按 FontGlobalScale 缩放，不需要重建字体纹理）
-        if (g_uiScale != g_uiApplied) {
-            g_uiApplied = g_uiScale;
-            ImGui::GetStyle() = g_baseStyle;
-            ImGui::GetStyle().ScaleAllSizes(1.6f * g_uiApplied);
-            io.FontGlobalScale = g_uiApplied;
+        if (g_uiScale != render.appliedScale) {
+            render.appliedScale = g_uiScale;
+            ImGui::GetStyle() = render.baseStyle;
+            ImGui::GetStyle().ScaleAllSizes(1.6f * render.appliedScale);
+            io.FontGlobalScale = render.appliedScale;
         }
         ImGui_ImplDX12_NewFrame();
         ImGui::NewFrame();
-        ImGui::SetNextWindowPos(ImVec2(80, 80), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(900, 780), ImGuiCond_FirstUseEver);
-        char winTitle[160];
-        FormatTwoRadeonNrMenuTitle(winTitle, sizeof(winTitle));
-        ImGui::Begin(winTitle, &g_menuVisible,
-                     ImGuiWindowFlags_NoCollapse);   // 允许拖动(NoMove 未设)与缩放
+        if (changedContext) {
+            const ImVec2 size(std::min(g_dx12MenuSize.x, dispW), std::min(g_dx12MenuSize.y, dispH));
+            ImGui::SetNextWindowSize(size);
+            ImGui::SetNextWindowPos(ImVec2(std::clamp(g_dx12MenuPosition.x, 0.0f, dispW - size.x),
+                                          std::clamp(g_dx12MenuPosition.y, 0.0f, dispH - size.y)));
+            g_lastDx12MenuContext = render.context;
+        }
+        bool open = true;
+        char title[160];
+        FormatTwoRadeonNrMenuTitle(title, sizeof(title));
+        ImGui::Begin(title, &open, ImGuiWindowFlags_NoCollapse);
+        g_dx12MenuPosition = ImGui::GetWindowPos();
+        g_dx12MenuSize = ImGui::GetWindowSize();
         DrawTwoRadeonNrOptiMenu(&kLegacyMenuApi, nullptr, nullptr, nullptr);
         ImGui::Separator();
-        float us = (float)g_uiScale;
-        if (ImGui::SliderFloat("界面缩放", &us, 0.6f, 2.5f, "%.2f")) g_uiScale = us;
-        ImGui::SetItemTooltip("缩放整个菜单的文字与控件大小（不影响游戏画面）。默认 1.00");
+        float scale = g_uiScale;
+        if (ImGui::SliderFloat("界面缩放", &scale, 0.6f, 2.5f, "%.2f")) g_uiScale = scale;
+        ImGui::SetItemTooltip("默认 1.00，只调整菜单文字与控件大小");
         ImGui::Text("%.0f FPS | 神经卡耗时 %.1f ms | 帧 %d", io.Framerate, g_worker.lastMs, g_frame);
         ImGui::TextWrapped("运行时状态: %s", g_statusLine[0] ? g_statusLine : "(尚未获取)");
         ImGui::End();
-        if (!g_menuVisible) g_hotkeys.CancelCapture();
         ImGui::Render();
-
-        DrawImguiOffscreenAndComposite(cl, rt, outputState);
+        if (!open) {
+            g_menuOpen.store(false, std::memory_order_release);
+            return false;
+        }
+        DrawImguiOffscreenAndComposite(render.gpu, render.device.Get(), cl, rt, outputState,
+                                      hdrMode, std::clamp(g_hdrPqWhiteNits, 80.0f, 1000.0f));
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_imguiFail = true;
-        Log("ImGui: 绘制异常（已禁用）");
+        render.broken = true;
+        FailDx12Menu(render, "record", E_FAIL);
+        return false;
     }
 }
 
-static void ProxyImGuiDraw(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, bool wmEligible,
-                           D3D12_RESOURCE_STATES outputState) {
-    const bool overlayOn = (InterlockedCompareExchange(&g_overlayApplied, 0, 0) != 0);
-    if (!overlayOn) {
-        g_hudInFps.Tick();
-        if (g_hudOn.load(std::memory_order_relaxed) && cl && rt && g_dev) {
-            static int s_aHudRing = 0;
-            const TwoRadeonHud::HudPayload hudPayload = BformBuildHudPayload(false, 0);
-            g_aHudOverlay.Draw(g_dev.Get(), cl, rt, outputState, (s_aHudRing++) & 7, hudPayload);
+static int RecordDx12Menu(Dx12MenuRenderer& render, ID3D12Device* dev, ID3D12Fence* fence,
+                          UINT64 completed, ID3D12GraphicsCommandList* cl, ID3D12Resource* rt, HWND window,
+                          D3D12_RESOURCE_STATES outputState, int hdrMode) {
+    if (render.fence.Get() != fence) {
+        if (!RetireDx12Menu(render)) return -1;
+        render.device = dev;
+        render.fence = fence;
+    }
+    if (render.broken || completed == UINT64_MAX) return -1;
+    // Match ImGui's upload-ring order. All draws for this renderer use this fence's queue.
+    const unsigned slot = render.nextSlot;
+    if (render.submitted[slot] > completed) return -1;
+
+    ComPtr<ID3D12Device> targetDevice;
+    const auto desc = rt->GetDesc();
+    const DXGI_FORMAT format = ImGuiUnwrapRtvFmt(desc.Format);
+    if (cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !window || !desc.Width || !desc.Height ||
+        desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+        !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+        FAILED(rt->GetDevice(IID_PPV_ARGS(&targetDevice))) || !MenuSameObject(dev, targetDevice.Get())) {
+        FailDx12Menu(render, "validate backbuffer", E_INVALIDARG);
+        return -1;
+    }
+    auto& gpu = render.gpu;
+    const bool rebuild = !gpu.texture || gpu.width != desc.Width || gpu.height != desc.Height ||
+                         !gpu.composePso || gpu.composeFormat != format;
+    if (rebuild && !Dx12MenuGpuIdle(render, completed)) return -1;
+
+    Dx12MenuContextScope scope;
+    const bool init = !render.context || !gpu.srvHeap;
+    UiGateBusyGuard menuWarmup(init || rebuild);
+    if (init) {
+        const HRESULT removed = dev->GetDeviceRemovedReason();
+        if (FAILED(removed)) { FailDx12Menu(render, "initialize device", removed); return -1; }
+        IMGUI_CHECKVERSION();
+        render.context = ImGui::CreateContext();
+        ImGui::SetCurrentContext(render.context);
+        if (!InitMenuGpu(gpu, dev, kDx12MenuFrames)) {
+            FailDx12Menu(render, "initialize renderer", E_FAIL);
+            render.broken = true;
+            return -1;
+        }
+        ImGui::StyleColorsDark();
+        render.baseStyle = ImGui::GetStyle();
+        Log("DX12 menu: %s backbuffer renderer ready", &render == &g_dx12BMenu ? "DComp" : "game Present");
+    } else {
+        ImGui::SetCurrentContext(render.context);
+    }
+    if (rebuild) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+        const auto required = D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE;
+        if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+            (support.Support1 & required) != required ||
+            !EnsureImguiOffscreenTarget(gpu, dev, static_cast<UINT>(desc.Width), desc.Height) ||
+            !EnsureImguiComposePso(gpu, dev, format)) {
+            FailDx12Menu(render, "prepare backbuffer format", E_FAIL);
+            return -1;
         }
     }
-    const bool needWarmup = g_menuOpen && g_imguiInited && !g_imguiFail && (!g_imguiComposePso || !g_imguiTex);
-    UiGateBusyGuard menuWarmupGuard(needWarmup);
-    std::lock_guard<std::mutex> lk(g_imguiMtx);
-    ProxyImGuiDrawUnlocked(cl, rt, wmEligible, outputState);
+    if (!DrawDx12MenuFrame(render, cl, rt, window, outputState, hdrMode))
+        return render.broken ? kDiscardMenuCommands : -1;
+    render.nextSlot = (slot + 1) % kDx12MenuFrames;
+    return static_cast<int>(slot);
 }
 
-extern "C" __declspec(dllexport) void AmdNrDrawMenuOnPresent(void* clRaw, void* bbRaw) {
-#ifndef TWO_RADEON_NR_VULKAN_WORKER
-    const bool wantHud = g_hudOn.load(std::memory_order_relaxed) && (InterlockedCompareExchange(&g_overlayApplied, 0, 0) == 0);
-    if (!clRaw || !bbRaw || !g_rrActive) return;
-    if (!g_menuOpen && !wantHud) return;
-    if (g_menuOpen && (!g_imguiInited || g_imguiFail)) {
-        if (!wantHud) return;
-    }
-    auto* cl = static_cast<ID3D12GraphicsCommandList*>(clRaw);
-    auto* bb = static_cast<ID3D12Resource*>(bbRaw);
-    ID3D12Device* bbDev = nullptr;
-    if (!g_dev || FAILED(bb->GetDevice(IID_PPV_ARGS(&bbDev))) || bbDev != g_dev.Get()) {
-        if (bbDev) bbDev->Release();
-        return;
-    }
-    bbDev->Release();
-    static bool onceLogged = false;
-    if (!onceLogged) {
-        onceLogged = true;
-        Log("OpenRR: 独立菜单已启用 Present 后缓冲合成");
-    }
-    ProxyImGuiDraw(cl, bb, false, D3D12_RESOURCE_STATE_PRESENT);
-#else
-    (void)clRaw;
-    (void)bbRaw;
-#endif
+static int DrawDx12BformMenu(ID3D12GraphicsCommandList* cl, ID3D12Resource* buffer, UINT64 completed) {
+    if (!g_menuOpen.load(std::memory_order_acquire) || !InterlockedCompareExchange(&g_overlayApplied, 0, 0)) return -1;
+    std::unique_lock lock(g_dx12MenuMutex, std::try_to_lock);
+    if (!lock || !g_menuOpen.load(std::memory_order_acquire) || !InterlockedCompareExchange(&g_overlayApplied, 0, 0)) return -1;
+    return RecordDx12Menu(g_dx12BMenu, g_worker.dev.Get(), g_bpFe.Get(), completed, cl, buffer, g_gameHwnd,
+                         D3D12_RESOURCE_STATE_COMMON, g_bOutHdrMode.load(std::memory_order_relaxed));
 }
+
+static void SignalDx12BformMenu(int slot, UINT64 fenceValue) {
+    std::lock_guard lock(g_dx12MenuMutex);
+    g_dx12BMenu.submitted[slot] = fenceValue;
+    if (fenceValue == UINT64_MAX) {
+        g_dx12BMenu.broken = true;
+        g_dx12BMenu.unfencedSubmission = true;
+    }
+}
+
+bool AmdNrWantsGameMenu() {
+    return g_menuOpen.load(std::memory_order_acquire) && !InterlockedCompareExchange(&g_overlayApplied, 0, 0);
+}
+
+bool AmdNrSubmitGameMenu(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, HWND window, int hdrMode) {
+    if (!queue || !backbuffer || !AmdNrWantsGameMenu() || !window || window != ResolveGameHwnd() ||
+        queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+        return false;
+    std::unique_lock lock(g_dx12MenuMutex, std::try_to_lock);
+    if (!lock || !AmdNrWantsGameMenu()) return false;
+
+    auto& menu = g_dx12GameMenu;
+    auto& render = menu.renderer;
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev)))) return false;
+    if (!MenuSameObject(queue, menu.queue.Get())) {
+        if (!RetireDx12Menu(render)) return false;
+        menu.queue.Reset();
+        menu.fenceValue = 0;
+        if (const HRESULT hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(menu.fence.ReleaseAndGetAddressOf())); FAILED(hr)) {
+            FailDx12Menu(render, "create game Present fence", hr);
+            return false;
+        }
+        for (unsigned i = 0; i < kDx12MenuFrames; ++i) {
+            HRESULT hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(menu.allocators[i].ReleaseAndGetAddressOf()));
+            if (SUCCEEDED(hr)) hr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, menu.allocators[i].Get(),
+                                                           nullptr, IID_PPV_ARGS(menu.lists[i].ReleaseAndGetAddressOf()));
+            if (SUCCEEDED(hr)) hr = menu.lists[i]->Close();
+            if (FAILED(hr)) { FailDx12Menu(render, "create game Present commands", hr); return false; }
+        }
+        menu.queue = queue;
+    }
+
+    const UINT64 completed = menu.fence->GetCompletedValue();
+    if (render.broken || completed == UINT64_MAX) {
+        FailDx12Menu(render, "game Present fence", dev->GetDeviceRemovedReason());
+        return false;
+    }
+    const unsigned slot = render.nextSlot;
+    if (render.submitted[slot] > completed) return false;
+    auto* cl = menu.lists[slot].Get();
+    HRESULT hr = menu.allocators[slot]->Reset();
+    if (SUCCEEDED(hr)) hr = cl->Reset(menu.allocators[slot].Get(), nullptr);
+    if (FAILED(hr)) { FailDx12Menu(render, "reset game Present commands", hr); return false; }
+    const int recorded = RecordDx12Menu(render, dev.Get(), menu.fence.Get(), completed, cl, backbuffer, window,
+                                       D3D12_RESOURCE_STATE_PRESENT, hdrMode);
+    hr = cl->Close();
+    if (FAILED(hr)) { FailDx12Menu(render, "close game Present commands", hr); return false; }
+    if (recorded < 0) return false;
+    ID3D12CommandList* lists[] = {cl};
+    queue->ExecuteCommandLists(1, lists);
+    hr = queue->Signal(menu.fence.Get(), ++menu.fenceValue);
+    if (FAILED(hr)) {
+        render.broken = true;
+        render.unfencedSubmission = true;
+        FailDx12Menu(render, "signal game Present commands", hr);
+        return false;
+    }
+    render.submitted[recorded] = menu.fenceValue;
+    g_dx12MenuFrameTick.store(GetTickCount64(), std::memory_order_relaxed);
+    return true;
+}
+
+void AmdNrDrawHudOnPresent(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuffer) {
+    if (!g_rrActive || !cl || !backbuffer || !g_dev ||
+        !g_hudOn.load(std::memory_order_relaxed)) return;
+    ComPtr<ID3D12Device> dev;
+    if (SUCCEEDED(backbuffer->GetDevice(IID_PPV_ARGS(&dev))) && MenuSameObject(dev.Get(), g_dev.Get()))
+        DrawDx12DispatchHud(cl, backbuffer, D3D12_RESOURCE_STATE_PRESENT);
+}
+#endif
+
 static DWORD WINAPI HotkeyThread(LPVOID) {
     bool p10 = false;
     // ★ 默认开启 UI 自动直通（mode=2 · 200ms 判定阈值 · 300ms 冷却）；若存在 xess_proxy.uigate.txt 则按文件覆盖。
@@ -12153,12 +12310,39 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
     bool pXefg = false;
     bool previousPlus = false;
     ULONGLONG captureStarted = 0;
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+    HWND menuWindow = nullptr;
+    int menuCursorCalls = 0;
+    ULONGLONG menuOpenedAt = 0;
+    const auto releaseMenuInput = [&] {
+        if (!menuWindow) return;
+        while (menuCursorCalls > 0) { ShowCursor(FALSE); --menuCursorCalls; }
+        RestoreCursorClipAfterMenuClose(menuWindow);
+        menuWindow = nullptr;
+    };
+#endif
     while (true) {
         UiGateTick();   // ★ v4 P21：心跳主循环（UI 打开 → STOPPING → 排空 → STOPPED → 关闭 → STARTING；含 P22 热更新）
         // ★ 2077 每帧都会 ClipCursor 把光标锁回画面中心：菜单开着时必须每 tick 清一次，
         //   否则鼠标动不了（只在打开瞬间清一次没用）；用 RawClipCursor 避免覆盖已保存的游戏裁剪框
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+        if (g_menuOpen && menuWindow) {
+            const HWND foreground = GetForegroundWindow();
+            const auto lastFrame = g_dx12MenuFrameTick.load(std::memory_order_relaxed);
+            const auto activeSince = std::max(lastFrame, menuOpenedAt);
+            if (foreground != menuWindow || GetTickCount64() - activeSince >= 3000) {
+                if (foreground == menuWindow) Log("DX12 menu: closed after no visible menu frame");
+                g_menuOpen = false;
+            }
+        }
+#endif
         if (g_menuOpen) { RawClipCursor(nullptr); ReleaseCapture(); }
-        else g_hotkeys.CancelCapture();
+        else {
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+            releaseMenuInput();
+#endif
+            g_hotkeys.CancelCapture();
+        }
 
         const bool captureBusy = g_hotkeys.IsCaptureBusy();
         const int menuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
@@ -12203,6 +12387,26 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
             pDel = dDel;
         } else if (dDel && !pDel) {
             const bool nextOpen = !g_menuOpen;
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+            if (nextOpen) {
+                const HWND window = ResolveGameHwnd();
+                if (window && window == GetForegroundWindow()) {
+                    SaveCursorClipBeforeMenuOpen();
+                    PatchInputIAT();
+                    EnsureWndHook();
+                    menuWindow = window;
+                    menuOpenedAt = GetTickCount64();
+                    g_menuOpen = true;
+                    int cursorCount;
+                    do { cursorCount = ShowCursor(TRUE); ++menuCursorCalls; } while (cursorCount < 0);
+                    Log("*** %s: 参数菜单 开 ***", TwoRadeonNrKeyName(menuVk).c_str());
+                }
+            } else {
+                g_menuOpen = false;
+                releaseMenuInput();
+                Log("*** %s: 参数菜单 关 ***", TwoRadeonNrKeyName(menuVk).c_str());
+            }
+#else
             if (nextOpen) {
                 SaveCursorClipBeforeMenuOpen();
                 g_menuOpen = true;
@@ -12224,6 +12428,7 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
                 RestoreCursorClipAfterMenuClose(g_gameHwnd);
             }
             Log("*** %s: 参数菜单 %s ***", TwoRadeonNrKeyName(menuVk).c_str(), g_menuOpen ? "开" : "关");
+#endif
         }
         pDel = dDel;
         prevMenuVk = menuVk;

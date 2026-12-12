@@ -92,27 +92,9 @@ static void NgxLogOpen() {
 }
 
 // ------------------------------------------------------------------ NGX parameter block (17 slots)
-struct ID3D11Resource;
-struct NgxParam {
-    virtual void Set(const char* n, unsigned long long v) = 0;
-    virtual void Set(const char* n, float v) = 0;
-    virtual void Set(const char* n, double v) = 0;
-    virtual void Set(const char* n, unsigned int v) = 0;
-    virtual void Set(const char* n, int v) = 0;
-    virtual void Set(const char* n, ID3D11Resource* v) = 0;
-    virtual void Set(const char* n, ID3D12Resource* v) = 0;
-    virtual void Set(const char* n, void* v) = 0;
-    virtual int  Get(const char* n, unsigned long long* o) const = 0;
-    virtual int  Get(const char* n, float* o) const = 0;
-    virtual int  Get(const char* n, double* o) const = 0;
-    virtual int  Get(const char* n, unsigned int* o) const = 0;
-    virtual int  Get(const char* n, int* o) const = 0;
-    virtual int  Get(const char* n, ID3D11Resource** o) const = 0;
-    virtual int  Get(const char* n, ID3D12Resource** o) const = 0;
-    virtual int  Get(const char* n, void** o) const = 0;
-    virtual void Reset() = 0;
-};
-
+#include "nr_ngx_param.h"
+#include "ngx_nvidia_backend.h"
+#include "nr_backend_config.h"
 typedef int (*PFN_Init)(unsigned long long, const wchar_t*, ID3D12Device*, const void*, int);
 typedef int (*PFN_Alloc)(void**);
 typedef int (*PFN_Destroy)(void*);
@@ -178,8 +160,8 @@ static ID3D12Resource* NgxMakeAnswerTex(ID3D12Device* dev, unsigned w, unsigned 
     td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     // shared: the core imports it into its own Vulkan device ("sampled in place")
     ID3D12Resource* r = nullptr;
-    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &td,
-                                              D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r));
+    HRESULT hr = dev->CreateCommittedResource(&hp, NrBackend::nvidia()?D3D12_HEAP_FLAG_NONE:D3D12_HEAP_FLAG_SHARED, &td,
+                                              NrBackend::nvidia()?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r));
     if (FAILED(hr)) {
         NgxLog("!! answer texture failed 0x%08X (fmt=%d shared+UAV)", (unsigned)hr, (int)fmt);
         return nullptr;
@@ -213,12 +195,81 @@ extern "C" void NgxBackendSetNeutralOverride(bool neutral) {
     g_nb.neutralOverride = neutral;
 }
 
+// Native feature ownership stays on the worker. ResetNgxBatch waits for the
+// preceding Eval submission. Size changes also drain downstream readers.
+static NvidiaNR::Session nvSession;
+static NvidiaNR::Feature nvSlots[8];
+static NvidiaNR::Controls nvPending, nvApplied;
+static ULONGLONG nvChanged=0;
+static bool nvProduced=false;
+static bool NvEnsure(unsigned w,unsigned h,DXGI_FORMAT fmt,unsigned count) {
+    nvProduced=false;
+    if (!g_nb.ok || !count || count>8) return false;
+    const bool replace=!g_nb.out || w!=g_nb.w || h!=g_nb.h || fmt!=g_nb.fmt;
+    for(unsigned i=0;i<8;i++){
+        if(replace || i>=count) {
+            nvSession.retire(nvSlots[i]);
+            g_nb.slotResetPending[i]=true;
+        }
+    }
+    if(replace){
+        if(g_nb.out) g_nb.out->Release();
+        g_nb.out=NgxMakeAnswerTex(g_nb.dev,w,h,fmt);
+        if(!g_nb.out) return false;
+        g_nb.w=w; g_nb.h=h; g_nb.fmt=fmt;
+        NgxLog("NVIDIA answer %ux%u format=%u",w,h,unsigned(fmt));
+    }
+    g_nb.handleCount=count;
+    return true;
+}
+extern "C" void NgxNativeControls(float intensity,unsigned style,float tone,float structure,float skin,bool mask) {
+    const NvidiaNR::Controls next{intensity,structure,tone,skin,int(style),int(mask)};
+    if(next!=nvPending){
+        nvPending=next;
+        nvChanged=GetTickCount64();
+    }
+    if(!nvSlots[0].handle || GetTickCount64()-nvChanged>=200) nvApplied=nvPending;
+}
+static bool NvEval(NvidiaNR::Cmd cmd,NvidiaNR::Res color,NvidiaNR::Res motion,NvidiaNR::Res depth,
+                   unsigned w,unsigned h,bool reset,bool inverted,float sx,float sy,unsigned slot){
+    nvProduced=false;
+    if(!g_nb.ok || !color || !g_nb.out || w!=g_nb.w || h!=g_nb.h || slot>=g_nb.handleCount) return false;
+    if(reset) for(auto& flag:g_nb.slotResetPending) flag=true;
+    auto c=nvApplied;
+    if(g_nb.neutralOverride){c.intensity=1; c.style=0;}
+    if(slot) c.tone=0;
+    auto& f=nvSlots[slot];
+    try{
+        if(!f.handle || c!=f.controls){
+            nvSession.retire(f);
+            f=nvSession.make(cmd,w,h,c);
+            g_nb.slotResetPending[slot]=true;
+            NgxLog("NVIDIA create %ux%u slot=%u intensity=%.3f style=%d",w,h,slot,c.intensity,c.style);
+        }
+        nvSession.record(cmd,f,color,motion,depth,g_nb.out,g_nb.slotResetPending[slot],inverted,sx,sy);
+        g_nb.slotResetPending[slot]=false;
+        nvProduced=true;
+        return true;
+    }catch(const std::exception& e){
+        NgxLog("NVIDIA evaluation failed: %s",e.what());
+        return false;
+    }
+}
 // ------------------------------------------------------------------ public
-extern "C" bool NgxBackendLoad(ID3D12Device* dev) {
+extern "C" bool NgxBackendLoad(ID3D12Device* dev, bool amdRender) {
     NgxLogOpen();
-    if (g_nb.tried) return g_nb.ok;
+    if (g_nb.tried) return g_nb.ok && (!NrBackend::nvidia() || dev==g_nb.dev);
     g_nb.tried = true;
     g_nb.dev = dev;
+    if(NrBackend::nvidia()){
+        try{
+            auto runtime=NrBackend::root()/L"2radeonnr-nvidia";
+            nvSession.amdRender=amdRender; nvSession.trace=[](const char* msg){NgxLog("%s",msg);}; NgxLog("NVIDIA amdRender=%d preloaded=%d",int(amdRender),int(GetModuleHandleW(L"_nvngx.dll")!=nullptr)); nvSession.bind(dev,runtime,runtime/L"cache");
+            NgxLog("NVIDIA native bound float slot=%d",nvSession.floatSlot);
+            g_nb.ok=true;
+        }catch(const std::exception& e){NgxLog("NVIDIA bind failed: %s",e.what());}
+        return g_nb.ok;
+    }
 
     std::string baseDir = NgxDir();
     std::string path = baseDir + "dlssnr_core.dll";
@@ -282,6 +333,7 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev) {
 // cl must be an OPEN command list (CreateFeature takes the device from it)
 extern "C" bool NgxBackendEnsure(ID3D12GraphicsCommandList* cl, unsigned w, unsigned h,
                                  DXGI_FORMAT fmt, unsigned slotCount = 1u) {
+    if(NrBackend::nvidia()) return NvEnsure(w,h,fmt,slotCount);
     if (!g_nb.ok) return false;
     slotCount = (slotCount < 1u) ? 1u : ((slotCount > g_nb.kMaxSlots) ? g_nb.kMaxSlots : slotCount);
     const bool dimOrFmtChanged = (g_nb.w != w || g_nb.h != h || g_nb.fmt != fmt);
@@ -341,6 +393,7 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
                                bool depthInverted, float mvScaleX, float mvScaleY, unsigned slotIndex,
                                const NrProcessing::Frame* processing,
                                const NrProcessing::HdrPayload* hdr = nullptr) {
+    if(NrBackend::nvidia()) return NvEval(cl,color,mv,depth,w,h,reset,depthInverted,mvScaleX,mvScaleY,slotIndex);
     if (!g_nb.ok || !cl || !color) return false;
     if (slotIndex >= g_nb.kMaxSlots || !g_nb.handles[slotIndex]) slotIndex = 0u;
     void* activeHandle = g_nb.handles[slotIndex];
@@ -439,7 +492,7 @@ bool NgxBackendHasHdrProcessing() {
 
 bool NgxBackendHas010() { return g_coreStatus.load(std::memory_order_acquire) != nullptr; }
 bool NgxBackendHasOutputStatus() { return g_coreHasProduced.load(std::memory_order_acquire); }
-bool NgxBackendProducedOutput() { return !g_nb.Produced || g_nb.Produced() != 0; }
+bool NgxBackendProducedOutput() { return NrBackend::nvidia() ? nvProduced : !g_nb.Produced || g_nb.Produced() != 0; }
 bool NgxBackendGetCoreStatus(TwoRadeonNrStatus& status) {
     const auto query = g_coreStatus.load(std::memory_order_acquire);
     status.size = sizeof(status);
@@ -453,6 +506,7 @@ void NgxBackendSetTemporalControls(bool preHistory, float postHistory, bool newN
 
 extern "C" void NgxBackendSetControls(float intensity, unsigned style, float localTone,
                                       float localStruct, float skinStruct, unsigned useAutoMask) {
+    if(NrBackend::nvidia()) return; // Worker submits the final snapshot after FastPre.
     const float ni = NbClampControl(intensity, 0.0f, 2.0f, 1.0f);
     const unsigned ns = (style <= 2u) ? style : 0u;
     const float nt = NbClampControl(localTone, 0.0f, 2.0f, 1.0f);
@@ -475,9 +529,15 @@ extern "C" void NgxBackendSetControls(float intensity, unsigned style, float loc
 
 extern "C" void* NgxBackendOutput() { return (void*)g_nb.out; }
 extern "C" DXGI_FORMAT NgxBackendFormat() { return g_nb.fmt; }
-extern "C" bool  NgxBackendActive() { return g_nb.ok && g_nb.handleCount > 0u && g_nb.handles[0] != nullptr; }
+extern "C" bool  NgxBackendActive() { return NrBackend::nvidia() ? (g_nb.ok && g_nb.out) : g_nb.ok && g_nb.handleCount > 0u && g_nb.handles[0] != nullptr; }
 
 extern "C" void NgxBackendShutdown() {
+    if(NrBackend::nvidia()){
+        for(auto& f:nvSlots) nvSession.retire(f);
+        if(g_nb.out) g_nb.out->Release();
+        g_nb.out=nullptr; g_nb.ok=false; nvProduced=false;
+        return;
+    }
     for (unsigned i = 0; i < g_nb.kMaxSlots; ++i) {
         if (g_nb.handles[i] && g_nb.Release) g_nb.Release(g_nb.handles[i]);
         g_nb.handles[i] = nullptr;

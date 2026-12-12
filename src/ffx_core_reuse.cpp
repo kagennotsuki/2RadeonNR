@@ -57,6 +57,7 @@ using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::high_resolution_clock;
 
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
+#include "vulkan/vulkan_xefg_guide_samples.h"
 static ID3D12Device* g_vkExternalWorkerDevice = nullptr;
 static std::atomic<bool> g_vkBVisible{false};
 // Bit 0 is permission to present. Higher bits change on every permission transition.
@@ -690,7 +691,8 @@ static const UINT kSrvRrGuides  = kSrvA2Dep + 1u;     // four descriptors per Pr
 // Only when xess_proxy.backend.txt says "ngx". Missing file or anything else = today's behaviour.
 // The backend itself lives in ngx_f18_backend.cpp (load + hand over textures + Evaluate).
 #include "nr_core_extensions.h"
-extern "C" bool NgxBackendLoad(ID3D12Device* dev);
+extern "C" void NgxNativeControls(float,unsigned,float,float,float,bool);
+extern "C" bool NgxBackendLoad(ID3D12Device* dev, bool amdRender);
 extern "C" bool NgxBackendEnsure(ID3D12GraphicsCommandList* cl, unsigned w, unsigned h,
                                  DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM, unsigned slotCount = 1u);
 extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* color, ID3D12Resource* mv,
@@ -1076,6 +1078,8 @@ static bool WorkerAllocNetResources() {
     return true;
 }
 
+#include "nr_backend_config.h"
+#include "nr_xefg_pacing.h"
 static constexpr UINT kWorkerAmdVendor = 0x1002;
 static constexpr UINT kWorkerNvidiaVendor = 0x10DE;
 
@@ -1083,7 +1087,7 @@ static bool SameWorkerLuid(const LUID& a, const LUID& b) {
     return a.HighPart == b.HighPart && a.LowPart == b.LowPart;
 }
 
-struct AmdWorkerCandidate {
+struct NrWorkerCandidate {
     ComPtr<IUnknown> adapter;
     LUID luid;
     UINT deviceId;
@@ -1093,8 +1097,8 @@ struct AmdWorkerCandidate {
     bool dxcore;
 };
 
-static void FindDxCoreAmdWorkers(IDXCoreAdapterFactory* factory, const LUID& gameLuid,
-                                 std::vector<AmdWorkerCandidate>& candidates) {
+static void FindDxCoreWorkers(IDXCoreAdapterFactory* factory, const LUID& gameLuid,
+                                 std::vector<NrWorkerCandidate>& candidates) {
     const GUID attribute = DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS;
     ComPtr<IDXCoreAdapterList> adapters;
     const HRESULT hr = factory->CreateAdapterList(1, &attribute, IID_PPV_ARGS(&adapters));
@@ -1110,7 +1114,7 @@ static void FindDxCoreAmdWorkers(IDXCoreAdapterFactory* factory, const LUID& gam
         bool hardware = false;
         if (FAILED(adapters->GetAdapter(i, IID_PPV_ARGS(&adapter))) ||
             FAILED(adapter->GetProperty(DXCoreAdapterProperty::HardwareID, &id)) ||
-            id.vendorID != kWorkerAmdVendor ||
+            id.vendorID != NrBackend::vendor() ||
             FAILED(adapter->GetProperty(DXCoreAdapterProperty::IsHardware, &hardware)) || !hardware ||
             FAILED(adapter->GetProperty(DXCoreAdapterProperty::InstanceLuid, &luid)) ||
             SameWorkerLuid(luid, gameLuid)) continue;
@@ -1120,19 +1124,25 @@ static void FindDxCoreAmdWorkers(IDXCoreAdapterFactory* factory, const LUID& gam
         bool integrated = false;
         const bool discrete = SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::IsIntegrated, &integrated))
             ? !integrated : vram != 0;
-        Log("  worker DXCore AMD 候选[%u] Dev=0x%04X Sub=0x%08X VRAM=%lluMB LUID=%08X:%08X%s",
+        Log("  worker DXCore 候选[%u] Dev=0x%04X Sub=0x%08X VRAM=%lluMB LUID=%08X:%08X%s",
             i, id.deviceID, id.subSysID, (unsigned long long)(vram >> 20),
             (unsigned)luid.HighPart, (unsigned)luid.LowPart, discrete ? " [独显]" : "");
+        bool duplicate=false;
         for (auto& candidate : candidates) {
             if (SameWorkerLuid(candidate.luid, luid)) {
+                duplicate=true;
                 candidate.discrete = discrete;
+                if(NrBackend::nvidia()){candidate.adapter=adapter; candidate.dxcore=true;}
                 candidate.vram = vram;
             }
         }
+        if (duplicate && NrBackend::nvidia()) continue;
         candidates.push_back({adapter, luid, id.deviceID, id.subSysID, vram, discrete, true});
     }
 }
 
+static bool nrAmdRender=false;
+static volatile LONG nrStartupError=0;
 static bool CreateWorkerDevice(ID3D12Device* gameDev, ComPtr<ID3D12Device>& device) {
     const bool haveGameLuid = gameDev != nullptr;
     const LUID gameLuid = haveGameLuid ? gameDev->GetAdapterLuid() : LUID{};
@@ -1201,9 +1211,9 @@ static bool CreateWorkerDevice(ID3D12Device* gameDev, ComPtr<ID3D12Device>& devi
 
     // The game continues rendering on its own device. The secondary GPU is selected by vendor and LUID.
     const unsigned int targetDev = wantDev ? wantDev : 0x7550u; // Legacy non-NVIDIA rendering priority.
-    std::vector<AmdWorkerCandidate> amdCandidates;
+    std::vector<NrWorkerCandidate> candidates;
     LUID indexedLuid{};
-    bool haveIndexedAmd = false;
+    bool haveIndexedWorker = false;
     ComPtr<IDXGIAdapter1> explicitPick;
     ComPtr<IDXGIAdapter1> bestDiffTargetDev;
     ComPtr<IDXGIAdapter1> bestDiffRdna4;
@@ -1227,12 +1237,12 @@ static bool CreateWorkerDevice(ID3D12Device* gameDev, ComPtr<ID3D12Device>& devi
             isGame ? " [游戏卡]" : "", isSw ? " [软件]" : "");
 
         if (isGame && !gameVendor) gameVendor = dd.VendorId;
-        if (!isSw && !isGame && dd.VendorId == kWorkerAmdVendor) {
-            amdCandidates.push_back({a1, dd.AdapterLuid, dd.DeviceId, dd.SubSysId,
+        if (!isSw && !isGame && dd.VendorId == NrBackend::vendor()) {
+            candidates.push_back({a1, dd.AdapterLuid, dd.DeviceId, dd.SubSysId,
                                      dd.DedicatedVideoMemory, dd.DedicatedVideoMemory != 0, false});
             if (haveWantIdx && i == wantIdx) {
                 indexedLuid = dd.AdapterLuid;
-                haveIndexedAmd = true;
+                haveIndexedWorker = true;
             }
         }
 
@@ -1260,47 +1270,50 @@ static bool CreateWorkerDevice(ID3D12Device* gameDev, ComPtr<ID3D12Device>& devi
         }
     }
 
-    if (gameVendor == kWorkerNvidiaVendor) {
-        Log("worker: NVIDIA 渲染卡 LUID=%08X:%08X，查找独立的 AMD 副卡",
+    nrAmdRender = gameVendor == 0x1002;
+    if (gameVendor == kWorkerNvidiaVendor || NrBackend::current()!=NrBackend::Choice::LegacyAmd) {
+        Log("worker: 渲染卡 LUID=%08X:%08X，查找独立的 目标副卡",
             (unsigned)gameLuid.HighPart, (unsigned)gameLuid.LowPart);
-        if (core) FindDxCoreAmdWorkers(core.Get(), gameLuid, amdCandidates);
+        if (core) FindDxCoreWorkers(core.Get(), gameLuid, candidates);
         else Log("worker: DXCore 不可用 hr=0x%08X", (unsigned)coreHr);
 
-        const auto preferred = [&](const AmdWorkerCandidate& c) {
+        const auto preferred = [&](const NrWorkerCandidate& c) {
             return (haveWantLuid && SameWorkerLuid(c.luid, wantLuid)) ||
                    (haveWantSub && c.subSysId == wantSub) ||
                    (wantDev && c.deviceId == wantDev) ||
-                   (haveIndexedAmd && SameWorkerLuid(c.luid, indexedLuid));
+                   (haveIndexedWorker && SameWorkerLuid(c.luid, indexedLuid));
         };
-        const auto rank = [&](const AmdWorkerCandidate& c) {
+        const auto rank = [&](const NrWorkerCandidate& c) {
             return std::tuple{preferred(c), c.discrete, c.vram, c.dxcore};
         };
-        std::stable_sort(amdCandidates.begin(), amdCandidates.end(),
-                         [&](const AmdWorkerCandidate& a, const AmdWorkerCandidate& b) { return rank(a) > rank(b); });
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [&](const NrWorkerCandidate& a, const NrWorkerCandidate& b) { return rank(a) > rank(b); });
 
-        for (const auto& c : amdCandidates) {
+        for (const auto& c : candidates) {
+            if (NrBackend::current()!=NrBackend::Choice::LegacyAmd &&
+                (haveWantLuid || haveWantSub || wantDev || haveWantIdx) && !preferred(c)) continue;
             const char* api = c.dxcore ? "DXCore" : "DXGI";
-            Log("worker: 尝试 %s AMD 副卡 Dev=0x%04X LUID=%08X:%08X",
+            Log("worker: 尝试 %s 目标副卡 Dev=0x%04X LUID=%08X:%08X",
                 api, c.deviceId, (unsigned)c.luid.HighPart, (unsigned)c.luid.LowPart);
             ComPtr<ID3D12Device> candidate;
             const HRESULT hr = D3D12CreateDevice(c.adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&candidate));
             if (FAILED(hr) || !candidate) {
-                Log("worker: %s AMD 副卡建卡失败 hr=0x%08X", api, (unsigned)hr);
+                Log("worker: %s 目标副卡建卡失败 hr=0x%08X", api, (unsigned)hr);
                 continue;
             }
             const LUID actual = candidate->GetAdapterLuid();
             if (!SameWorkerLuid(actual, c.luid)) {
-                Log("worker: %s AMD 副卡建卡 LUID 不符，实际=%08X:%08X",
+                Log("worker: %s 目标副卡建卡 LUID 不符，实际=%08X:%08X",
                     api, (unsigned)actual.HighPart, (unsigned)actual.LowPart);
                 continue;
             }
             device = candidate;
             g_workerDevId = c.deviceId;
-            Log("worker: 使用 %s AMD 副卡 Dev=0x%04X LUID=%08X:%08X",
+            Log("worker: 使用 %s 目标副卡 Dev=0x%04X LUID=%08X:%08X",
                 api, c.deviceId, (unsigned)c.luid.HighPart, (unsigned)c.luid.LowPart);
             return true;
         }
-        Log("worker: 找不到能创建 D3D12 设备的 AMD 副卡，本次跳过 NR 初始化");
+        Log("worker: 找不到能创建 D3D12 设备的 目标副卡，本次跳过 NR 初始化");
         return false;
     }
 
@@ -1328,24 +1341,39 @@ static bool CreateWorkerDevice(ID3D12Device* gameDev, ComPtr<ID3D12Device>& devi
 }
 
 static bool WorkerInit(ID3D12Device* gameDev) {
+    if (!gameDev || NrBackend::current()==NrBackend::Choice::Invalid) {
+        Log("worker: invalid device or 2radeonnr.backend.ini");
+        return false;
+    }
+    Log("worker: requested vendor=0x%04X",NrBackend::vendor());
     Worker& W = g_worker;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (g_vkExternalWorkerDevice) {
         if (!gameDev || g_vkExternalWorkerDevice == gameDev) return false;
+        const auto luid=g_vkExternalWorkerDevice->GetAdapterLuid();
+        if (SameWorkerLuid(luid,gameDev->GetAdapterLuid())) return false;
+        if (NrBackend::current()!=NrBackend::Choice::LegacyAmd) {
+            ComPtr<IDXCoreAdapterFactory> factory;
+            ComPtr<IDXCoreAdapter> adapter;
+            DXCoreHardwareID id{};
+            if (FAILED(DXCoreCreateAdapterFactory(IID_PPV_ARGS(&factory))) ||
+                FAILED(factory->GetAdapterByLuid(luid,IID_PPV_ARGS(&adapter))) ||
+                FAILED(adapter->GetProperty(DXCoreAdapterProperty::HardwareID,&id)) ||
+                id.vendorID!=NrBackend::vendor()) return false;
+        }
         W.dev = g_vkExternalWorkerDevice;
     } else {
 #endif
-    if (!CreateWorkerDevice(gameDev, W.dev)) return false;
+    if (!CreateWorkerDevice(gameDev, W.dev)) { InterlockedExchange(&nrStartupError,1); return false; }
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     }
 #endif
     D3D12_COMMAND_QUEUE_DESC qd{};
     W.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(W.q.GetAddressOf()));
-    if (!NgxBackendLoad(W.dev.Get())) {
-        Log("!! NGX backend (dlssnr_core.dll) failed to load");
+    if (!W.q || !NgxBackendLoad(W.dev.Get(),nrAmdRender)) {
+        InterlockedExchange(&nrStartupError,2); Log("!! NGX backend failed to load");
         return false;
     }
-    if (!W.q) return false;
     for (auto& sub : W.ngx) {
         if (FAILED(W.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&sub.al))) ||
             FAILED(W.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, sub.al.Get(), nullptr, IID_PPV_ARGS(&sub.cl))) ||
@@ -1448,7 +1476,7 @@ static bool BformBEnsureComp(ID3D12Device* dev);
 static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot = 0, bool rawUpstreamHdr = false);
 static bool BformBEnsureUp(ID3D12Device* dev);
 static UINT g_diagCnt = 1;
-static ComPtr<ID3D12Resource> g_bUp4k[kBCompSlots], g_bTexC, g_bTexD[kBCompSlots];   // 诊断/B深度/3槽环形池要用，提前定义
+static ComPtr<ID3D12Resource> g_bUp4k[kBCompSlots], g_bTexC, g_bTexM[kBCompSlots], g_bTexD[kBCompSlots];
 static void BformDiagEnqueue(Worker& W, ID3D12Resource* ans, int slot = 0, bool upWritten = true);   // 五源同块对照（挂 worker 自己的 list）
 static void BformDiagReadback(Worker& W);   // 回读 + 打一行数字
 static bool BformBUpscale(ID3D12GraphicsCommandList* cl, int slot = 0);
@@ -1932,7 +1960,14 @@ static void R28PublishReady(int slot, UINT64 fvColor) {
     g_r28[slot].pubQpc.store(TwoRadeonXeFg::BoundedPacer::NowQpc(), std::memory_order_release);
     MemoryBarrier();
     LONG want = R28MakeGate(R28GateEpoch(old), R28GateGen(old), R_READY);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    const int64_t traceFrame = g_r28[slot].T;
+    const LONG observed = InterlockedCompareExchange(&g_r28[slot].gate, want, old);
+    VulkanXeFgTrace::Stage("source_publish", {-1, traceFrame, 0}, fvColor,
+                            observed == old ? S_OK : E_FAIL);
+#else
     InterlockedCompareExchange(&g_r28[slot].gate, want, old);   // CAS 失败则放弃（B 已介入）
+#endif
 }
 
 // R28Claim：A 端 present 线程。返回槽号 (0..K-1) 或 -1（DUP/DROP_FULL/旧epoch）。
@@ -2457,6 +2492,8 @@ static void WorkerMain() {
     NrInputCapture::Recorder inputCapture(std::filesystem::path(ModuleDir()) / "dlssnr-amd-capture", Log);
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     g_vkOnWorkerThread = true;
+    TraceLoggingRegister(VulkanXeFgTrace::provider);
+    static VulkanXeFgTrace::GuideSamples guideSamples;
 #endif
     UINT lastHdrRebuildGen = g_bHdrRebuildGen.load(std::memory_order_acquire);
     while (true) {
@@ -2601,6 +2638,10 @@ static void WorkerMain() {
             const INT64 bRealFrameId = (r28Live && decSlot >= 0 && decSlot < K)
                 ? (INT64)g_r28[decSlot].T
                 : ((decSlot >= 0 && decSlot < K) ? (INT64)g_slotTag[decSlot].frame : (INT64)g_tlFrame);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            const VulkanXeFgTrace::Batch nrTrace{-1, bRealFrameId, 0};
+            VulkanXeFgTrace::Input(nrTrace, pubQpc, workerClaimQpc, r28WaitFv);
+#endif
             if (!BformWaitPresentReads(W, bSlot, !g_bform4k)) {
                 W.cl->Close();
                 R28BReleaseUnused(r28s);
@@ -2897,6 +2938,17 @@ static void WorkerMain() {
                                                        captureStart, captureNow);
                 }
             }
+            if (NrBackend::nvidia() && !skipEval && ensureOk) {
+                // Native NR consumes shader-readable inputs, including the output of FastPre.
+                const auto srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                const auto colorState=ngxFeedIn!=ngxColorIn ? D3D12_RESOURCE_STATE_COMMON :
+                    (useFp16Ngx ? W.ngxColFp16State : W.ngxColState);
+                Barrier(W.cl.Get(),ngxFeedIn,colorState,srv);
+                if (ngxMvIn) Barrier(W.cl.Get(),ngxMvIn,W.ngxMvState,srv);
+                if (evalDepth) Barrier(W.cl.Get(),evalDepth,W.ngxDepState,srv);
+                NgxNativeControls(g_nrCtrlOn ? float(g_nrIntensity) : 1.f,
+                    g_nrCtrlOn ? unsigned(g_nrStyle) : 0u,g_nrTone,g_nrStruct,g_nrSkin,bool(g_nrAutoMask));
+            }
             const bool evalOk = !skipEval && ensureOk && NgxBackendEval(
                 W.cl.Get(), ngxFeedIn, ngxMvIn, evalDepth, kNetW, kNetH, doNgxReset, depInv,
                 W.ngxMvX, W.ngxMvY, evalSlot, upstreamProcessing ? &processingFrame : nullptr,
@@ -2934,9 +2986,21 @@ static void WorkerMain() {
                 InterlockedExchange(&g_r28[decSlot].gate,
                     R28MakeGate(R28GateEpoch(gate), R28GateGen(gate), R_RETIRING));
             }
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            VulkanXeFgTrace::Stage("nr_submit_begin", nrTrace);
+#endif
             const bool submittedEval = SubmitNgxBatch(W, NgxEval, "eval");
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            VulkanXeFgTrace::Stage("nr_submit_end", nrTrace, W.ngx[NgxEval].lastFv,
+                                    submittedEval ? S_OK : E_FAIL, 0, W.fe.Get());
+#endif
             if (!submittedEval) { NrHardFail("B1: NGX eval signal failed"); break; }
             if (captureFrame) inputCapture.Submitted(std::move(*captureFrame), W.fe.Get(), W.fv);
+            if (NrBackend::nvidia() && !skipEval && (!ensureOk || !evalOk)) {
+                BformPresentShow(false);
+                InterlockedExchange(&nrStartupError,4); NrHardFail("NVIDIA NR create/eval failed");
+                break;
+            }
             if (!skipEval || missingRequiredBMotion) {
                 const unsigned live = processingMode | (curHdrMode != 0 ? kProcessingHdr : 0u) |
                     (produced ? kProcessingRunning : 0u);
@@ -3013,6 +3077,9 @@ static void WorkerMain() {
                     if (presentRead && g_bpFe && g_bpFe->GetCompletedValue() < presentRead)
                         continue;
 #endif
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    VulkanXeFgTrace::Stage("compose_begin", nrTrace);
+#endif
                     if (!ResetNgxBatch(W, NgxCompose, "compose")) continue;
                     BformDiagReadback(W);
                     if (!BformWaitPresentReads(W, slot, upscale)) {
@@ -3025,14 +3092,29 @@ static void WorkerMain() {
                     const bool recorded = BformBCompose(W.cl.Get(), bAnsTex, slot, bRawUpstreamHdr && upstreamProcessing);
                     const bool upRecorded = recorded && upscale && BformBUpscale(W.cl.Get(), slot);
                     if (recorded) BformDiagEnqueue(W, bAnsTex, slot, upRecorded);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    guideSamples.ReadCompleted();
+                    const bool capturedGuides = recorded && (direct4k || upRecorded) && bMvOk && bDepOk && guideSamples.Record(
+                        W.dev.Get(), W.cl.Get(), bRealFrameId, BformPresentSrc(slot, direct4k),
+                        g_bTexM[slot].Get(), g_bTexD[slot].Get());
+#endif
                     Barrier(W.cl.Get(), bAnsTex, D3D12_RESOURCE_STATE_COMMON, bAnsRestState);
                     g_tlCloseHr = W.cl->Close();
                     if (FAILED(g_tlCloseHr)) { NrHardFail("B1: NGX compose command list close failed"); break; }
                     if (recorded) {
-                        if (!SubmitNgxBatch(W, NgxCompose, "compose")) { NrHardFail("B1: NGX compose signal failed"); break; }
+                        if (!SubmitNgxBatch(W, NgxCompose, "compose")) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                            if (capturedGuides) guideSamples.FailedSubmission();
+#endif
+                            NrHardFail("B1: NGX compose signal failed");
+                            break;
+                        }
                         const UINT64 composeFv = W.ngx[NgxCompose].lastFv;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
+                        if (capturedGuides) guideSamples.Submitted(W.fe.Get(), composeFv);
                         g_vkBComposeFence.store(composeFv, std::memory_order_release);
+                        VulkanXeFgTrace::Stage("compose_submitted", {-1, bRealFrameId, composeFv},
+                                                composeFv, S_OK, 0, W.fe.Get());
 #endif
                         auto& stamp = g_bCompStamp[slot];
                         stamp.composeFv = composeFv;
@@ -3091,6 +3173,10 @@ static void WorkerMain() {
         (void)t0;
     }
     BformBpThreadStop();
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    guideSamples.ReleaseCompleted();
+    TraceLoggingUnregister(VulkanXeFgTrace::provider);
+#endif
     inputCapture.Finish();
     {
         std::lock_guard lock(W.m);
@@ -5640,7 +5726,6 @@ static void BformCopy(ID3D12GraphicsCommandList* cl, ID3D12Resource* color,
 // B 形态 步骤2：B 侧把共享 buffer 解成纹理（供之后的降采样 / NR / 上采样用）
 //   全部懒创建 + 全在 bform 开关下；bform=0 时一行都不执行
 // =====================================================================================
-static ComPtr<ID3D12Resource> g_bTexM[kBCompSlots];
 static bool g_bTexReady = false;
 static UINT g_bDecCnt = 0;
 
@@ -6830,6 +6915,22 @@ static ComPtr<IDCompositionDevice> g_bpDcomp;
 static ComPtr<IDCompositionTarget> g_bpTarget;
 static ComPtr<IDCompositionVisual> g_bpVisual;
 static ComPtr<IDXGISwapChain3>     g_bpSc;
+// The creation bit is immutable across ResizeBuffers, even after a runtime
+// falls back to an unflagged Present. Only the worker swap chain uses it.
+static UINT g_bpResizeFlags = 0;
+static bool g_bpAllowTearing = false;
+
+template<class Submit>
+static HRESULT BformSubmitFlip(UINT flags, Submit submit) {
+    if (!g_bpAllowTearing) return submit(flags);
+    const HRESULT hr = submit(flags | DXGI_PRESENT_ALLOW_TEARING);
+    if (hr != DXGI_ERROR_INVALID_CALL && hr != DXGI_ERROR_UNSUPPORTED && hr != E_INVALIDARG)
+        return hr;
+    // Never retry a busy, occluded or lost device. The invalid flag was rejected.
+    g_bpAllowTearing = false;
+    Log("BFORM-P: tearing rejected hr=0x%08X, retrying without flag", unsigned(hr));
+    return submit(flags);
+}
 static ComPtr<ID3D12CommandQueue>  g_bpQ;
 static constexpr int kBpRingSlots = 8;
 static ComPtr<ID3D12CommandAllocator> g_bpAl[kBpRingSlots];
@@ -6859,10 +6960,27 @@ static void BformPresentShow(bool show) {
     ApplyOverlay();
 }
 
+static bool BformDrainPresentForResize() {
+    // Copy completion precedes Present. Fence the actual flip as well
+    // before DXGI releases back buffers. No added wait on normal frames.
+    if (!g_bpSc) return WaitFenceBounded(g_bpFe.Get(), g_bpFv, kWorkerWaitMs);
+    if (!g_bpQ || !g_bpFe || g_bpSyncBroken) return false;
+    const UINT64 value = g_bpFv + 1;
+    const HRESULT hr = g_bpQ->Signal(g_bpFe.Get(), value);
+    if (FAILED(hr)) {
+        LogError("BFORM-P: post-Present signal failed 0x%08X", unsigned(hr));
+        return false;
+    }
+    g_bpFv = value;
+    if (WaitFenceBounded(g_bpFe.Get(), value, kWorkerWaitMs)) return true;
+    LogError("BFORM-P: post-Present drain failed, keeping existing buffers");
+    return false;
+}
+
 static bool BformResetWorkerResources() {
     BformBpThreadStop();
     if (g_bpSyncBroken || !WaitFenceBounded(g_worker.fe.Get(), g_worker.fv, kWorkerWaitMs) ||
-        !WaitFenceBounded(g_bpFe.Get(), g_bpFv, kWorkerWaitMs)) {
+        !BformDrainPresentForResize()) {
         LogError("B resource reset blocked: worker fence=%llu, present fence=%llu",
                  (unsigned long long)g_worker.fv, (unsigned long long)g_bpFv);
         BformPresentShow(false);
@@ -6876,6 +6994,7 @@ static bool BformResetWorkerResources() {
     g_bpReady = false; g_bpFailed = false; g_bpSyncBroken = false;
     g_bpScale.Reset(); g_bpVisual.Reset(); g_bpTarget.Reset(); g_bpDcomp.Reset();
     g_bpSc.Reset(); g_bpQ.Reset();
+    g_bpResizeFlags = 0; g_bpAllowTearing = false;
     for (int i = 0; i < kBpRingSlots; ++i) { g_bpAl[i].Reset(); g_bpCl[i].Reset(); g_bpAlFv[i] = 0; }
     g_bpFe.Reset();
     ReleaseSRWLockExclusive(&g_ovLock);
@@ -6986,7 +7105,13 @@ static bool BformPresentInit() {
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
-    auto trySwap = [&](DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE cs) -> bool {
+    ComPtr<IDXGIFactory5> fac5;
+    BOOL tearing = FALSE;
+    const bool supportsTearing = SUCCEEDED(fac4.As(&fac5)) && fac5 &&
+        SUCCEEDED(fac5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))) && tearing;
+
+    auto createSwap = [&](DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE cs, UINT flags) -> bool {
+        sd.Flags = flags;
         sd.Format = fmt;
         ComPtr<IDXGISwapChain3> sc3;
         bool unwrappedOk = false;
@@ -6994,8 +7119,8 @@ static bool BformPresentInit() {
             DXGI_SWAP_EFFECT_FLIP_DISCARD,
             DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
         };
-        for (int ei = 0; ei < 2 && !sc3; ++ei) {
-            sd.SwapEffect = effects[ei];
+        for (int ei = 0; ei < (flags ? 1 : 2) && !sc3; ++ei) {
+            sd.SwapEffect = flags ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL : effects[ei];
             {
                 DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
                 sdSmall.Width = 64;
@@ -7003,7 +7128,7 @@ static bool BformPresentInit() {
                 ComPtr<IDXGISwapChain1> sc1;
                 HRESULT hrSmall = fac4->CreateSwapChainForComposition(g_bpQ.Get(), &sdSmall, nullptr, &sc1);
                 if (SUCCEEDED(hrSmall) && sc1 && SUCCEEDED(sc1.As(&sc3)) && sc3) {
-                    HRESULT hrRes = sc3->ResizeBuffers(sd.BufferCount, g_outW, g_outH, fmt, 0);
+                    HRESULT hrRes = sc3->ResizeBuffers(sd.BufferCount, g_outW, g_outH, fmt, sd.Flags);
                     if (SUCCEEDED(hrRes)) {
                         unwrappedOk = true;
                         Log("BFORM-P: 合成交换链绕过包装创建 (64x64->%ux%u fmt=%d buf=%u %s)",
@@ -7044,10 +7169,25 @@ static bool BformPresentInit() {
         } else {
             sc3->SetColorSpace1(cs);
         }
+        DXGI_SWAP_CHAIN_DESC1 actual{};
+        if (FAILED(sc3->GetDesc1(&actual)) ||
+            (actual.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != flags) return false;
+        g_bpResizeFlags = flags;
+        g_bpAllowTearing = flags != 0;
         g_bpSc = sc3;
+        Log("BFORM-P: Fix3 sc=%p tearingSupport=%d chainFlags=0x%X presentTearing=%d effect=%u",
+            g_bpSc.Get(), int(supportsTearing), flags, int(g_bpAllowTearing), unsigned(actual.SwapEffect));
         g_bpBufCount = sd.BufferCount;
         g_bpColorSpace = cs;
         return true;
+    };
+
+    auto trySwap = [&](DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE cs) {
+        if (supportsTearing) {
+            if (createSwap(fmt, cs, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) return true;
+            Log("BFORM-P: retry composition without tearing, fmt=%u", unsigned(fmt));
+        }
+        return createSwap(fmt, cs, 0u);
     };
 
     int outHdrMode = 0;
@@ -7167,10 +7307,32 @@ static void BformReportPresentFailure(const char* stage, HRESULT hr) {
 
 static std::atomic<uint32_t> g_bpStatPresSkip{0};
 
+// Only the NVIDIA DX12 worker changes its pacing. Keep the Vulkan trace
+// and the original AMD queue policy independent of this feedback loop.
+static bool NvDx12Pacing() {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    return false;
+#else
+    return NrBackend::nvidia();
+#endif
+}
+static std::atomic<double> g_nvAutoCeiling{0.0};
+struct NvPresentStats {
+    unsigned calls = 0, realOK = 0, interpOK = 0;
+    unsigned skippedLate = 0, yielded = 0, pendingKept = 0;
+    double acquire = 0, record = 0, submit = 0, present = 0, post = 0;
+    double peakPresent = 0;
+};
+static thread_local NvPresentStats nvPresStats;
+
 // The present queue waits for the composition fence before reading the texture.
 static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcState,
                                 UINT64 waitWorkerFv, int slot, bool keepalive,
-                                UINT64* outPresentFv = nullptr) {
+                                UINT64* outPresentFv = nullptr
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                , const VulkanXeFgTrace::Output* trace = nullptr
+#endif
+                                ) {
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     const UINT64 presentGate = g_vkBPresentGate.load(std::memory_order_acquire);
     const LONG modeEpoch = (slot >= 0 && slot < kBCompSlots) ? g_bCompStamp[slot].modeEpoch : InterlockedCompareExchange(&g_r28Epoch, 0, 0);
@@ -7179,16 +7341,26 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
                g_vkBVisible.load(std::memory_order_acquire) &&
                modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0);
     };
-    if (!presentCurrent()) return false;
+    if (!presentCurrent()) {
+        if (trace) trace->Mark("present_gate_closed");
+        return false;
+    }
     if (g_vkBLastPresentedGate != presentGate) ApplyOverlay();
     const ULONGLONG attemptAt = GetTickCount64();
-    if (attemptAt < g_vkBPresentRetryAfter) return false;
+    if (attemptAt < g_vkBPresentRetryAfter) {
+        if (trace) trace->Mark("present_backoff_skip");
+        return false;
+    }
 #endif
     if (!g_bpReady || g_bpSyncBroken || !src) return false;
+    const bool measureNv = NvDx12Pacing() && !keepalive && g_xefgMult.load(std::memory_order_relaxed) >= 2;
+    const auto stamp = [measureNv]() { return measureNv ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
+    const auto startNv = stamp();
     BformPresentRetarget();
     UINT bi = g_bpSc->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> bb;
     const HRESULT bufferHr = g_bpSc->GetBuffer(bi, IID_PPV_ARGS(&bb));
+    const auto acquiredNv = stamp();
     if (FAILED(bufferHr) || !bb) {
         BformReportPresentFailure("GetBuffer", FAILED(bufferHr) ? bufferHr : E_FAIL);
         return false;
@@ -7272,6 +7444,7 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (!presentCurrent()) return false;
 #endif
+    const auto recordedNv = stamp();
     if (waitWorkerFv > 0) {
         const UINT64 wcomp = g_worker.fe->GetCompletedValue();
         const HRESULT waitHr = wcomp == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : g_bpQ->Wait(g_worker.fe.Get(), waitWorkerFv);
@@ -7309,6 +7482,7 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
     if (outPresentFv) *outPresentFv = presentFv;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (menuDrawn) g_vkBMenuFence = presentFv;
+    if (trace) trace->Mark("copy_submitted", S_OK, presentFv);
 #else
     if (menuSlot >= 0) SignalDx12BformMenu(menuSlot, presentFv);
 #endif
@@ -7324,9 +7498,12 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
     const bool attaching = !keepalive && g_vkBLastPresentedGate != presentGate;
     const bool counted = g_vkBLastOccludedPresentCount.has_value() ||
         (attaching && SUCCEEDED(g_bpSc->GetLastPresentCount(&beforePresent)));
+    if (trace) trace->Mark("dxgi_begin", S_OK, presentFv);
     const ULONGLONG presentStart = GetTickCount64();
-    HRESULT hrPres = g_bpSc->Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &parameters);
+    HRESULT hrPres = BformSubmitFlip(DXGI_PRESENT_DO_NOT_WAIT,
+        [&](UINT flags) { return g_bpSc->Present1(0, flags, &parameters); });
     const ULONGLONG presentMs = GetTickCount64() - presentStart;
+    if (trace) trace->Mark("dxgi_end", hrPres, presentFv);
     if (presentMs >= 25) Log("VK-B: Present1 took %llu ms (hr=0x%08lX)",
                              (unsigned long long)presentMs, (unsigned long)hrPres);
     if (hrPres == DXGI_STATUS_OCCLUDED) {
@@ -7347,6 +7524,7 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
     }
     if (hrPres == DXGI_ERROR_WAS_STILL_DRAWING || hrPres == DXGI_STATUS_OCCLUDED) {
         g_vkBPresentRetryAfter = presentStart + presentMs + 16;
+        if (trace) trace->Mark("present_backoff_begin", hrPres, presentFv);
         static unsigned deferred = 0;
         if ((deferred++ % 300) == 0) Log("VK-B: Present1 deferred (hr=0x%08lX)", (unsigned long)hrPres);
         return false;
@@ -7355,7 +7533,21 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
 #else
     const UINT presFlags = (g_xefgMult.load(std::memory_order_relaxed) >= 2 && !keepalive)
         ? DXGI_PRESENT_DO_NOT_WAIT : 0u;
-    const HRESULT hrPres = g_bpSc->Present(0, presFlags);
+    const auto submittedNv = stamp();
+    const HRESULT hrPres = BformSubmitFlip(presFlags, [](UINT flags) { return g_bpSc->Present(0, flags); });
+    const auto returnedNv = stamp();
+    if (measureNv) {
+        auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        auto& st = nvPresStats;
+        ++st.calls;
+        st.acquire += ms(acquiredNv - startNv);
+        st.record += ms(recordedNv - acquiredNv);
+        st.submit += ms(submittedNv - recordedNv);
+        const double apiMs = ms(returnedNv - submittedNv);
+        st.present += apiMs;
+        st.peakPresent = (std::max)(st.peakPresent, apiMs);
+        if (hrPres == S_OK) ++(slot < 0 ? st.interpOK : st.realOK);
+    }
     if (menuSlot >= 0 && hrPres == S_OK) g_dx12MenuFrameTick.store(GetTickCount64(), std::memory_order_relaxed);
     if (hrPres == DXGI_ERROR_WAS_STILL_DRAWING) {
         g_bpStatPresSkip.fetch_add(1, std::memory_order_relaxed);
@@ -7400,6 +7592,9 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
 
     if (hrPres != S_OK) return false;
     g_hudOutFps.Tick();
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    if (trace) trace->Mark("output_counted", S_OK, presentFv);
+#endif
     // 出画节奏统计：间隔不匀 = 肉眼"卡卡的"
     {
         static LARGE_INTEGER fq{};
@@ -7423,6 +7618,9 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
                 g_bpCnt, g_bpSumMs / n, g_bpMinMs, g_bpMaxMs, g_bpShort, g_bpLong);
         g_bpSumMs = 0; g_bpMinMs = 1e9; g_bpMaxMs = 0; g_bpShort = 0; g_bpLong = 0;
     }
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+    if (measureNv) nvPresStats.post += std::chrono::duration<double, std::milli>(stamp() - returnedNv).count();
+#endif
     return hrPres == S_OK;
 }
 
@@ -7466,8 +7664,8 @@ static void BformEnsureBpBufferCount(int mult) {
     if (!g_bpReady || !g_bpSc || !g_bpFe || g_bpSyncBroken) return;
     const UINT wantBuf = (mult >= 2) ? (UINT)std::clamp(mult + 2, 6, kBpRingSlots) : 2u;
     if (g_bpBufCount >= wantBuf) return;
-    if (!WaitFenceBounded(g_bpFe.Get(), g_bpFv, kWorkerWaitMs)) return;
-    const HRESULT hr = g_bpSc->ResizeBuffers(wantBuf, g_outW, g_outH, g_bpFmt, 0);
+    if (!BformDrainPresentForResize()) return;
+    const HRESULT hr = g_bpSc->ResizeBuffers(wantBuf, g_outW, g_outH, g_bpFmt, g_bpResizeFlags);
     if (SUCCEEDED(hr)) {
         g_bpSc->SetColorSpace1(g_bpColorSpace);
         g_bpBufCount = wantBuf;
@@ -7556,6 +7754,9 @@ struct BformFgJob {
     int slot = -1;
     UINT64 composeFv = 0;
     int mult = 0;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    int64_t traceFrame = -1;
+#endif
 };
 
 struct BformPresPacket {
@@ -7575,6 +7776,10 @@ struct BformPresPacket {
     double genWaitMs = 0.0;    // wall-clock wait(NR+XeFG) for diagnostics
     UINT uiEpoch = 0;
     LONG modeEpoch = 0;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    VulkanXeFgTrace::Batch trace{};
+    double traceDequeueSec = 0;
+#endif
 };
 
 static TwoRadeonXeFg::PhaseClock g_fgPhaseClock;
@@ -7621,6 +7826,70 @@ static std::atomic<uint32_t> g_bpStatRun{0}, g_bpStatSkipDisc{0}, g_bpStatSkipGu
 static double g_bpStatGenWaitSum = 0.0, g_bpStatPresCallSum = 0.0;
 static uint32_t g_bpStatGenWaitN = 0, g_bpStatPresCallN = 0;
 
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+// One timestamp range per allocator slot. The existing allocator fence owns its lifetime.
+static constexpr UINT kFgQueriesPerSlot = 2 * TwoRadeonXeFg::Engine::kMaxInterp;
+static ComPtr<ID3D12QueryHeap> g_fgTraceQueries;
+static ComPtr<ID3D12Resource> g_fgTraceReadback;
+static bool g_fgTraceInitFailed = false;
+static UINT64 g_fgTraceGpuHz = 0;
+
+static bool BformEnsureFgTraceTimestamps() {
+    if (g_fgTraceReadback) return true;
+    if (g_fgTraceInitFailed) return false;
+    D3D12_QUERY_HEAP_DESC queries{};
+    queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    queries.Count = kFgRingSlots * kFgQueriesPerSlot;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = UINT64(queries.Count) * sizeof(UINT64);
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    HRESULT hr = g_fgQ->GetTimestampFrequency(&g_fgTraceGpuHz);
+    if (SUCCEEDED(hr) && !g_fgTraceGpuHz) hr = E_FAIL;
+    if (SUCCEEDED(hr)) hr = g_worker.dev->CreateQueryHeap(&queries, IID_PPV_ARGS(&g_fgTraceQueries));
+    if (SUCCEEDED(hr)) hr = g_worker.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_fgTraceReadback));
+    if (FAILED(hr)) {
+        g_fgTraceQueries.Reset();
+        g_fgTraceInitFailed = true;
+        VulkanXeFgTrace::Stage("gpu_timestamps_unavailable", {}, 0, hr);
+    }
+    return SUCCEEDED(hr);
+}
+
+static void BformReportFgGpuTimestamps(const VulkanXeFgTrace::Batch& batch, int slot,
+                                      uint32_t count, UINT64 fenceValue) {
+    if (!VulkanXeFgTrace::GpuTimingEnabled()) return;
+    UINT64 gpuNow = 0, cpuNow = 0;
+    HRESULT hr = g_fgQ->GetClockCalibration(&gpuNow, &cpuNow);
+    if (FAILED(hr)) {
+        VulkanXeFgTrace::Stage("gpu_timestamp_calibration_failed", batch, fenceValue, hr);
+        return;
+    }
+    const SIZE_T offset = SIZE_T(slot) * kFgQueriesPerSlot;
+    const D3D12_RANGE read{offset * sizeof(UINT64), (offset + count * 2) * sizeof(UINT64)};
+    void* mapped = nullptr;
+    hr = g_fgTraceReadback->Map(0, &read, &mapped);
+    if (FAILED(hr)) {
+        VulkanXeFgTrace::Stage("gpu_timestamp_readback_failed", batch, fenceValue, hr);
+        return;
+    }
+    const auto* ticks = static_cast<const UINT64*>(mapped) + offset;
+    const double cpuSec = g_presPacer.QpcToSec(static_cast<int64_t>(cpuNow));
+    for (uint32_t i = 0; i < count; ++i) {
+        const double start = cpuSec + (double(ticks[i * 2]) - double(gpuNow)) / double(g_fgTraceGpuHz);
+        const double end = cpuSec + (double(ticks[i * 2 + 1]) - double(gpuNow)) / double(g_fgTraceGpuHz);
+        VulkanXeFgTrace::GpuInterpolation(batch, i + 1, fenceValue, start, end);
+    }
+    const D3D12_RANGE noWrites{0, 0};
+    g_fgTraceReadback->Unmap(0, &noWrites);
+}
+#endif
+
 static void BformFgQueueReset() {
     if (g_fgFe && g_fgFv > 0) {
         WaitFenceBounded(g_fgFe.Get(), g_fgFv, kWorkerWaitMs);
@@ -7632,6 +7901,12 @@ static void BformFgQueueReset() {
         g_fgCl[i].Reset();
         g_fgAlFv[i] = 0;
     }
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    g_fgTraceQueries.Reset();
+    g_fgTraceReadback.Reset();
+    g_fgTraceInitFailed = false;
+    g_fgTraceGpuHz = 0;
+#endif
     g_fgFv = 0;
     g_fgAi = 0;
 }
@@ -7687,6 +7962,9 @@ static void BformPushPresPacket(const BformPresPacket& pkt) {
     if (g_presCount >= 4) {
         // Drop oldest packet cleanly (unpin its slot & release its tray)
         const BformPresPacket& old = g_presRing[g_presHead];
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        VulkanXeFgTrace::Stage("present_queue_discard", old.trace);
+#endif
         if (old.realSlot >= 0 && old.realSlot < kBCompSlots)
             g_bSlotPin[old.realSlot].fetch_sub(1, std::memory_order_release);
         if (!old.isPassthrough && old.setIdx < 2) {
@@ -7700,6 +7978,9 @@ static void BformPushPresPacket(const BformPresPacket& pkt) {
     g_presTail = (g_presTail + 1) & 3;
     ++g_presCount;
     g_presPendingCount.store(g_presCount, std::memory_order_release);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    VulkanXeFgTrace::Stage("present_queued", pkt.trace, 0, S_OK, g_presCount);
+#endif
     g_presCv.notify_one();
 }
 
@@ -7733,6 +8014,12 @@ static void BformFgProcessJob(const BformFgJob& job) {
 
     const bool evenPacing = g_xefgEvenPacing.load(std::memory_order_relaxed);
     const double curMomentSec = g_fgPhaseClock.Filter(curArrivalSec, !isContinuous, evenPacing);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    const VulkanXeFgTrace::Batch traceBatch{
+        g_fgPrevValid ? g_fgPrevStamp.realFrameId : -1, cur.realFrameId, job.composeFv};
+    VulkanXeFgTrace::Pair(traceBatch, g_fgPrevArrivalSec, curArrivalSec, g_fgPrevMomentSec,
+                           curMomentSec, g_fgPhaseClock.EveryMs() / 1000.0, mult, isContinuous);
+#endif
 
     auto pushPassthrough = [&]() {
         g_bSlotPin[curSlot].fetch_add(1, std::memory_order_acq_rel);
@@ -7746,6 +8033,10 @@ static void BformFgProcessJob(const BformFgJob& job) {
         pkt.hudStartQpc = cur.hudStartQpc;
         pkt.uiEpoch = cur.uiEpoch;
         pkt.modeEpoch = cur.modeEpoch;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        pkt.trace = traceBatch;
+        VulkanXeFgTrace::Stage("passthrough_queued", traceBatch, job.composeFv, S_OK, 0, g_worker.fe.Get());
+#endif
         BformPushPresPacket(pkt);
     };
 
@@ -7759,8 +8050,14 @@ static void BformFgProcessJob(const BformFgJob& job) {
     const uint32_t numInterp = (uint32_t)(mult - 1);
 
     if (!isContinuous) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        VulkanXeFgTrace::Stage("discontinuous", traceBatch);
+#endif
         g_bpStatSkipDisc.fetch_add(1, std::memory_order_relaxed);
     } else if (!cur.mvOk || !cur.depOk) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        VulkanXeFgTrace::Stage("guides_missing", traceBatch);
+#endif
         g_bpStatSkipGuide.fetch_add(1, std::memory_order_relaxed);
     } else if (BformEnsureFgQueue()) {
         const int prevSlot = g_fgPrevSlot;
@@ -7780,18 +8077,27 @@ static void BformFgProcessJob(const BformFgJob& job) {
                 // Acquire free Ping-Pong output tray (0 or 1)
                 const uint32_t setIdx = (g_fgNextTray++) & 1u;
                 UINT64 trayBpFv = 0;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                VulkanXeFgTrace::Stage("tray_wait_begin", traceBatch, 0, S_OK, setIdx);
+#endif
                 {
                     std::unique_lock<std::mutex> lk(g_presMtx);
                     g_presTrayCv.wait_for(lk, std::chrono::milliseconds(120), [&] {
                         return g_fgStopFlag || g_bpAbort.load(std::memory_order_acquire) || !g_presTrayBusy[setIdx];
                     });
                     if (g_fgStopFlag || g_bpAbort.load(std::memory_order_acquire) || g_presTrayBusy[setIdx]) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                        VulkanXeFgTrace::Stage("tray_wait_failed", traceBatch, 0, E_FAIL, setIdx);
+#endif
                         g_bpStatSkipExec.fetch_add(1, std::memory_order_relaxed);
                         goto after_xefg;
                     }
                     trayBpFv = g_presTrayBpFv[setIdx];
                     g_presTrayBusy[setIdx] = true;
                 }
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                VulkanXeFgTrace::Stage("tray_acquired", traceBatch, trayBpFv, S_OK, setIdx, g_bpFe.Get());
+#endif
 
                 // Pin prevSlot & curSlot while XeFG GPU work reads them
                 g_bSlotPin[prevSlot].fetch_add(1, std::memory_order_acq_rel);
@@ -7802,7 +8108,14 @@ static void BformFgProcessJob(const BformFgJob& job) {
                 UINT64 execFv = 0;
                 const double tGenStart = g_presPacer.NowSec();
 
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                bool queryGpu = false;
+                VulkanXeFgTrace::Stage("allocator_wait_begin", traceBatch);
+#endif
                 if (BformFgWaitAllocator(fgBatch)) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    VulkanXeFgTrace::Stage("allocator_ready", traceBatch, 0, S_OK, fgBatch);
+#endif
                     ID3D12CommandAllocator* al = g_fgAl[fgBatch].Get();
                     ID3D12GraphicsCommandList* cl = g_fgCl[fgBatch].Get();
                     HRESULT hr = al->Reset();
@@ -7840,24 +8153,60 @@ static void BformFgProcessJob(const BformFgJob& job) {
                         nextIn.frameRenderTimeMs = frameMs;
 
                         bool allOk = true;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                        queryGpu = VulkanXeFgTrace::GpuTimingEnabled() &&
+                            numInterp <= TwoRadeonXeFg::Engine::kMaxInterp && BformEnsureFgTraceTimestamps();
+                        const UINT queryBase = UINT(fgBatch) * kFgQueriesPerSlot;
+#endif
                         for (uint32_t fi = 1; fi <= numInterp; ++fi) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                            VulkanXeFgTrace::Stage("record_interp_begin", traceBatch, 0, S_OK, fi);
+                            if (queryGpu) cl->EndQuery(g_fgTraceQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                                       queryBase + 2 * (fi - 1));
+#endif
                             if (!g_xefgEngine.RecordInterpolateOne(cl, prevIn, nextIn, setIdx, fi, numInterp, false)) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                VulkanXeFgTrace::Stage("record_interp_end", traceBatch, 0, E_FAIL, fi);
+#endif
                                 allOk = false;
                                 break;
                             }
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                            if (queryGpu) cl->EndQuery(g_fgTraceQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                                       queryBase + 2 * (fi - 1) + 1);
+                            VulkanXeFgTrace::Stage("record_interp_end", traceBatch, 0, S_OK, fi);
+#endif
                         }
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                        if (allOk && queryGpu) {
+                            cl->ResolveQueryData(g_fgTraceQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryBase,
+                                2 * numInterp, g_fgTraceReadback.Get(), UINT64(queryBase) * sizeof(UINT64));
+                        }
+#endif
                         if (allOk && SUCCEEDED(cl->Close())) {
                             const UINT64 waitFv = (job.composeFv >= prev.composeFv) ? job.composeFv : prev.composeFv;
                             if (waitFv > 0 && g_worker.fe) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                VulkanXeFgTrace::Stage("gpu_wait_compose", traceBatch, waitFv, S_OK, 0, g_worker.fe.Get());
+#endif
                                 g_fgQ->Wait(g_worker.fe.Get(), waitFv);
                             }
                             if (trayBpFv > 0 && g_bpFe) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                VulkanXeFgTrace::Stage("gpu_wait_tray_copy", traceBatch, trayBpFv, S_OK, setIdx, g_bpFe.Get());
+#endif
                                 g_fgQ->Wait(g_bpFe.Get(), trayBpFv);
                             }
                             ID3D12CommandList* lists[] = { cl };
                             g_fgQ->ExecuteCommandLists(1, lists);
                             execFv = g_fgFv + 1;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                            VulkanXeFgTrace::Stage("gpu_submitted", traceBatch, execFv, S_OK, setIdx, g_fgFe.Get());
+#endif
                             if (SUCCEEDED(g_fgQ->Signal(g_fgFe.Get(), execFv))) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                VulkanXeFgTrace::Stage("fg_signaled", traceBatch, execFv, S_OK, setIdx, g_fgFe.Get());
+#endif
                                 g_fgFv = execFv;
                                 g_fgAi = fgBatch;
                                 g_fgAlFv[fgBatch] = execFv;
@@ -7870,8 +8219,17 @@ static void BformFgProcessJob(const BformFgJob& job) {
                 }
 
                 if (okSubmit && execFv > 0) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    VulkanXeFgTrace::Stage("fg_fence_wait_begin", traceBatch, execFv, S_OK, setIdx, g_fgFe.Get());
+                    const bool traceFenceReady = WaitFenceBounded(g_fgFe.Get(), execFv, 120);
+#else
                     WaitFenceBounded(g_fgFe.Get(), execFv, 120);
+#endif
                     const double genDoneSec = g_presPacer.NowSec();
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    VulkanXeFgTrace::Stage("fg_fence_wait_end", traceBatch, execFv,
+                                            traceFenceReady ? S_OK : E_FAIL, setIdx, g_fgFe.Get());
+#endif
                     // curSlot is no longer needed until the next pair; prevSlot stays pinned for PresentThread's N frame!
                     g_bSlotPin[curSlot].fetch_sub(1, std::memory_order_release);
 
@@ -7891,6 +8249,9 @@ static void BformFgProcessJob(const BformFgJob& job) {
                     pkt.genWaitMs = (genDoneSec - tGenStart) * 1000.0;
                     pkt.uiEpoch = cur.uiEpoch;
                     pkt.modeEpoch = cur.modeEpoch;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    pkt.trace = traceBatch;
+#endif
                     BformPushPresPacket(pkt);
                     {
                         static LONG s_lastReclaim = 0;
@@ -7902,7 +8263,13 @@ static void BformFgProcessJob(const BformFgJob& job) {
                                                           g_fgJobPending.load(std::memory_order_relaxed), hadDrop);
                     }
                     pushedXeFg = true;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    if (queryGpu && traceFenceReady) BformReportFgGpuTimestamps(traceBatch, fgBatch, numInterp, execFv);
+#endif
                 } else {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    VulkanXeFgTrace::Stage("fg_submit_failed", traceBatch, execFv, E_FAIL, setIdx, g_fgFe.Get());
+#endif
                     g_bSlotPin[prevSlot].fetch_sub(1, std::memory_order_release);
                     g_bSlotPin[curSlot].fetch_sub(1, std::memory_order_release);
                     {
@@ -7961,10 +8328,16 @@ static void BformPresProcessPacket(const BformPresPacket& pkt) {
                pkt.modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0);
     };
     if (!stillValid()) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        VulkanXeFgTrace::Stage("present_packet_invalidated", pkt.trace);
+#endif
         releaseResources(true);
         return;
     }
 
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    const bool tracePresent = VulkanXeFgTrace::Enabled();
+#endif
     if (pkt.isPassthrough) {
         // 单次断帧直出不再清空 g_presPacer 或 g_presLastOutSec，避免把已学好的 delay 归零诱发 0.2ms 砸盘死循环
         if (pkt.realColor) {
@@ -7972,7 +8345,15 @@ static void BformPresProcessPacket(const BformPresPacket& pkt) {
                 g_presPacer.WaitUntilSec(g_presLastOutSec + 0.002, g_bpAbort);
             }
             const double t0 = g_presPacer.NowSec();
-            if (BformPresentTexture(pkt.realColor, D3D12_RESOURCE_STATE_COMMON, pkt.waitWorkerFv, pkt.realSlot, false)) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            const VulkanXeFgTrace::Output trace{pkt.trace};
+            if (tracePresent) trace.Mark("passthrough_attempt");
+#endif
+            if (BformPresentTexture(pkt.realColor, D3D12_RESOURCE_STATE_COMMON, pkt.waitWorkerFv, pkt.realSlot, false
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                    , nullptr, tracePresent ? &trace : nullptr
+#endif
+                                    )) {
                 const INT64 endQpc = TwoRadeonXeFg::BoundedPacer::NowQpc();
                 double cpuDeltaMs = 0.0;
                 if (pkt.hudStartQpc > 0 && endQpc > pkt.hudStartQpc) {
@@ -7995,23 +8376,46 @@ static void BformPresProcessPacket(const BformPresPacket& pkt) {
     BformEnsureBpBufferCount(pkt.mult);
 
     const int qt = std::clamp(g_xefgQueueTarget.load(std::memory_order_relaxed), 0, 2);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    VulkanXeFgTrace::Delay traceDelay{};
+    const double previousDelay = tracePresent ? g_presPacer.DelayMs() / 1000.0 : 0.0;
+#endif
     const double delaySec = g_presPacer.UpdateDelay(
-        pkt.m0Sec, pkt.m1Sec, pkt.prevArrivalSec, pkt.genDoneSec, pkt.mult, qt);
+        pkt.m0Sec, pkt.m1Sec, pkt.prevArrivalSec, pkt.genDoneSec, pkt.mult, qt
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        , tracePresent ? &traceDelay : nullptr
+#endif
+        );
     const double spanSec = (std::max)(0.002, pkt.m1Sec - pkt.m0Sec);
     const double stepSec = spanSec / (double)(std::max)(pkt.mult, 1);
-    const double minGapSec = stepSec * 0.35; // gentle anti-0.2ms-burst floor anchored to Present START (t0), never adds on top of presCall
+    // A late GPU completion must not compress an entire batch into the
+    // remaining part of a stale schedule. Rebase once, not on every flip.
+    const bool even = g_xefgEvenPacing.load(std::memory_order_relaxed);
+    const NrXeFg::BatchClock timing(pkt.m0Sec + delaySec, pkt.genDoneSec, spanSec, pkt.mult, even);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    if (tracePresent) VulkanXeFgTrace::Schedule(pkt.trace, traceDelay, previousDelay, delaySec,
+        pkt.m0Sec + delaySec, stepSec, pkt.genDoneSec, pkt.traceDequeueSec, qt);
+#endif
 
     // 1. Present real frame N FIRST at (m0 + delay), then immediately unpin N's slot!
     bool slotUnpinned = false;
     {
-        double target0 = pkt.m0Sec + delaySec;
-        if (g_presLastOutSec > 0.0 && target0 < g_presLastOutSec + minGapSec) {
-            target0 = g_presLastOutSec + minGapSec;
-        }
+        const double target0 = timing.target(0, g_presLastOutSec);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        const VulkanXeFgTrace::Output trace{pkt.trace, 0, pkt.m0Sec + delaySec, target0};
+        if (tracePresent) trace.Mark("pacer_wait_begin");
+#endif
         g_presPacer.WaitUntilSec(target0, g_bpAbort);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        if (tracePresent) trace.Mark("pacer_wait_end");
+#endif
         if (stillValid() && pkt.realColor) {
             const double t0 = g_presPacer.NowSec();
-            if (BformPresentTexture(pkt.realColor, D3D12_RESOURCE_STATE_COMMON, 0, pkt.realSlot, false) &&
+            if (BformPresentTexture(pkt.realColor, D3D12_RESOURCE_STATE_COMMON, 0, pkt.realSlot, false
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                    , nullptr, tracePresent ? &trace : nullptr
+#endif
+                                    ) &&
                 pkt.hudStartQpc > 0) {
                 g_hudAddLat.RecordQpcDelta(pkt.hudStartQpc, TwoRadeonXeFg::BoundedPacer::NowQpc());
             }
@@ -8027,28 +8431,60 @@ static void BformPresProcessPacket(const BformPresPacket& pkt) {
     }
 
     // 2. Present interpolated frames N.1 .. N.(M-1) at (m0 + (s/M)*span + delay)
-    //    If a newer real-frame packet is already queued (g_presPendingCount > 0), skip remaining old interp frames
-    //    immediately so PresentThread NEVER back-pressures GenThread / WorkerMain into dropping real frames!
+    // A queued batch can be ahead of its own display time. Check
+    // before AND after waiting, keeping the original hard backlog guard.
+    const bool nv = NvDx12Pacing();
+    unsigned shown = 0;
+    auto schedule = [&](uint32_t s, double target, bool afterWait) {
+        const int pending = g_presPendingCount.load(std::memory_order_acquire);
+        if (!pending) return NrXeFg::Action::Present;
+        const auto action = (nv || even)
+            ? NrXeFg::decide(pending, g_presPacer.NowSec(), target, timing.nextReal, stepSec)
+            : NrXeFg::Action::YieldBatch;
+        if (action == NrXeFg::Action::YieldBatch) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            VulkanXeFgTrace::Stage("interp_skipped_newer_batch", pkt.trace, 0, S_OK, s);
+#endif
+            const unsigned remaining = pkt.numInterp - s + 1;
+            g_bpStatPresDrop.fetch_add(remaining, std::memory_order_relaxed);
+            if (nv) nvPresStats.yielded += remaining;
+        } else if (action == NrXeFg::Action::SkipSlot) {
+            g_bpStatPresDrop.fetch_add(1, std::memory_order_relaxed);
+            if (nv) ++nvPresStats.skippedLate;
+        } else if (nv && afterWait) {
+            ++nvPresStats.pendingKept;
+        }
+        return action;
+    };
     for (uint32_t s = 1; s <= pkt.numInterp; ++s) {
         if (!stillValid()) break;
-        if (g_presPendingCount.load(std::memory_order_acquire) > 0) {
-            g_bpStatPresDrop.fetch_add(pkt.numInterp - s + 1, std::memory_order_relaxed);
-            break;
-        }
-        double targetS = pkt.m0Sec + ((double)s / (double)pkt.mult) * spanSec + delaySec;
-        if (g_presLastOutSec > 0.0 && targetS < g_presLastOutSec + minGapSec) {
-            targetS = g_presLastOutSec + minGapSec;
-        }
+
+        const double targetS = timing.target(s, g_presLastOutSec);
+        const auto early = schedule(s, targetS, false);
+        if (early == NrXeFg::Action::YieldBatch) break;
+        if (early == NrXeFg::Action::SkipSlot) continue;
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        const VulkanXeFgTrace::Output trace{pkt.trace, s,
+            pkt.m0Sec + ((double)s / (double)pkt.mult) * spanSec + delaySec, targetS};
+        if (tracePresent) trace.Mark("pacer_wait_begin");
+#endif
         g_presPacer.WaitUntilSec(targetS, g_bpAbort);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        if (tracePresent) trace.Mark("pacer_wait_end");
+#endif
         if (!stillValid()) break;
-        if (g_presPendingCount.load(std::memory_order_acquire) > 0) {
-            g_bpStatPresDrop.fetch_add(pkt.numInterp - s + 1, std::memory_order_relaxed);
-            break;
-        }
+        const auto late = schedule(s, targetS, true);
+        if (late == NrXeFg::Action::YieldBatch) break;
+        if (late == NrXeFg::Action::SkipSlot) continue;
         ID3D12Resource* interpTex = g_xefgEngine.Output(pkt.setIdx, s - 1);
         if (interpTex) {
             const double t0 = g_presPacer.NowSec();
-            BformPresentTexture(interpTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, -1, false);
+            const bool accepted = BformPresentTexture(interpTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, -1, false
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                                , nullptr, tracePresent ? &trace : nullptr
+#endif
+                                );
+            if (accepted) ++shown;
             const double t1 = g_presPacer.NowSec();
             g_presLastOutSec = t0;
             g_bpStatPresCallSum += (t1 - t0) * 1000.0;
@@ -8056,7 +8492,24 @@ static void BformPresProcessPacket(const BformPresPacket& pkt) {
         }
     }
 
+    if (nv && stillValid()) {
+        static thread_local NrXeFg::AutoHeadroom nvPressure;
+        static thread_local LONG lastModeEpoch = 0;
+        static thread_local UINT lastUiEpoch = 0;
+        if (lastModeEpoch != pkt.modeEpoch || lastUiEpoch != pkt.uiEpoch) {
+            nvPressure = {};
+            lastModeEpoch = pkt.modeEpoch;
+            lastUiEpoch = pkt.uiEpoch;
+        }
+        const bool autoMode = g_useOptiFrameLimit && g_xefgFpsCapMode.load(std::memory_order_relaxed) == 1;
+        const double limit = nvPressure.update(pkt.mult, pkt.numInterp, pkt.numInterp - shown,
+            autoMode ? g_gameFpsLimiter.AutoTargetFps() : 0.0);
+        g_nvAutoCeiling.store(limit, std::memory_order_relaxed);
+    }
     releaseResources(!slotUnpinned);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+    VulkanXeFgTrace::Stage("present_batch_released", pkt.trace, g_bpFv, S_OK, pkt.setIdx, g_bpFe.Get());
+#endif
 
     const uint32_t runCnt = g_bpStatRun.fetch_add(1, std::memory_order_relaxed) + 1;
     g_bpStatGenWaitSum += pkt.genWaitMs;
@@ -8073,10 +8526,22 @@ static void BformPresProcessPacket(const BformPresPacket& pkt) {
         const uint32_t presSkip = g_bpStatPresSkip.exchange(0, std::memory_order_relaxed);
         const uint32_t fgDrop = g_bpStatFgDrop.exchange(0, std::memory_order_relaxed);
         const uint32_t presDrop = g_bpStatPresDrop.exchange(0, std::memory_order_relaxed);
+        Log("XeFG Fix3: sc=%p tearing=%d even=%d step=%.3fms rebase=%.3fms",
+            g_bpSc.Get(), int(g_bpAllowTearing), int(even), stepSec * 1000.,
+            (timing.start - (pkt.m0Sec + delaySec)) * 1000.);
         Log("XeFG 统计(近%u批): 成功=%u 跳过(不连续=%u 缺MV/D=%u 执行=%u) | every=%.2fms delay=%.2fms | genWait=%.2fms presCall=%.2fms buf=%u presSkip=%u presDrop=%u fgDrop=%u capAuto=%.1fFPS | GPU=%.2fms/插帧(%.2fms/实帧)",
             statTotal, runCnt, skipDisc, skipGuide, skipExec,
             g_fgPhaseClock.EveryMs(), g_presPacer.DelayMs(),
             avgGenWait, avgPresCall, g_bpBufCount, presSkip, presDrop, fgDrop, g_gameFpsLimiter.AutoTargetFps(), t.perGenerated, t.perReal);
+        if (nv) {
+            const auto& st = nvPresStats;
+            const double n = (std::max)(1u, st.calls);
+            Log("XeFG NV: realOK=%u interpOK=%u keptPending=%u late=%u yield=%u calls=%u acquire=%.3fms record=%.3fms submit=%.3fms Present=%.3fms peak=%.3fms post=%.3fms autoCeiling=%.1f",
+                st.realOK, st.interpOK, st.pendingKept, st.skippedLate, st.yielded, st.calls,
+                st.acquire/n, st.record/n, st.submit/n, st.present/n, st.peakPresent, st.post/n,
+                g_nvAutoCeiling.load(std::memory_order_relaxed));
+            nvPresStats = {};
+        }
         g_bpStatRun.store(0, std::memory_order_relaxed);
         g_bpStatSkipDisc.store(0, std::memory_order_relaxed);
         g_bpStatSkipGuide.store(0, std::memory_order_relaxed);
@@ -8100,6 +8565,9 @@ static void BformFgGenThreadMain() {
             g_fgJobPending.store(g_fgJobCount, std::memory_order_release);
             g_fgBusy = true;
         }
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        VulkanXeFgTrace::Stage("fg_dequeued", {-1, job.traceFrame, job.composeFv});
+#endif
         BformFgProcessJob(job);
         {
             std::lock_guard<std::mutex> lk(g_fgMtx);
@@ -8123,6 +8591,9 @@ static void BformBpPresThreadMain() {
             g_presCv.wait(lk, [] { return g_presStopFlag || g_presCount > 0; });
             if (g_presStopFlag) break;
             pkt = g_presRing[g_presHead];
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            if (VulkanXeFgTrace::Enabled()) pkt.traceDequeueSec = g_presPacer.NowSec();
+#endif
             g_presHead = (g_presHead + 1) & 3;
             --g_presCount;
             g_presPendingCount.store(g_presCount, std::memory_order_release);
@@ -8164,11 +8635,20 @@ static bool BformBpThreadEnqueue(int slot, UINT64 composeFv, int mult) {
         }
         g_bpAbort.store(false, std::memory_order_release);
         if (g_fgJobCount >= 4) {
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            const auto& dropped = g_fgJobRing[g_fgJobHead];
+            VulkanXeFgTrace::Stage("fg_queue_discard", {-1, dropped.traceFrame, dropped.composeFv});
+#endif
             g_fgJobHead = (g_fgJobHead + 1) & 3;
             --g_fgJobCount;
             g_bpStatFgDrop.fetch_add(1, std::memory_order_relaxed);
         }
         g_fgJobRing[g_fgJobTail] = { slot, composeFv, mult };
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        const auto traceFrame = g_bCompStamp[slot].realFrameId;
+        g_fgJobRing[g_fgJobTail].traceFrame = traceFrame;
+        VulkanXeFgTrace::Stage("fg_queued", {-1, traceFrame, composeFv}, 0, S_OK, g_fgJobCount + 1);
+#endif
         g_fgJobTail = (g_fgJobTail + 1) & 3;
         ++g_fgJobCount;
         g_fgJobPending.store(g_fgJobCount, std::memory_order_release);
@@ -8215,6 +8695,7 @@ static void BformBpThreadDrain() {
     g_fgPrevSlot = -1;
     g_fgPhaseClock.Reset();
     g_presPacer.Reset();
+    g_nvAutoCeiling.store(0.0, std::memory_order_relaxed);
     g_presLastOutSec = 0.0;
 }
 
@@ -8260,6 +8741,7 @@ static void BformBpThreadStop() {
     g_fgPrevSlot = -1;
     g_fgPhaseClock.Reset();
     g_presPacer.Reset();
+    g_nvAutoCeiling.store(0.0, std::memory_order_relaxed);
     g_presLastOutSec = 0.0;
 }
 
@@ -9493,6 +9975,7 @@ static void UiGateTick() {
     OverlayGateTick();
 }
 static void UiGateHotkeyToggle() {
+    if(nrStartupError || g_hardFail) return;
     const std::string nrKeyName = TwoRadeonNrKeyName(g_hotkeys.nrVk.load(std::memory_order_relaxed));
     if (!g_uiFeatureOn) {                                // 特性未启用：保持旧行为（快捷键只切 NR）
         R28BumpEpoch("nr_toggle");                       // r28 块2（NEW-HIT4）：先 bump 再切状态，B 不能消费旧票
@@ -10430,8 +10913,11 @@ extern "C" __declspec(dllexport) void AmdNrOnPostPresent() {
     double sleptMs = 0.0;
     if (g_useOptiFrameLimit) {
         if (!g_optiFrameLimitSetter) return;
-        if (allowAuto && targetFps > 0.0)
+        if (allowAuto && targetFps > 0.0) {
+            const double ceiling = g_nvAutoCeiling.load(std::memory_order_relaxed);
+            if (ceiling > 0) targetFps = (std::min)(targetFps, ceiling);
             targetFps = std::round(targetFps * 2.0) / 2.0;
+        }
         g_optiFrameLimitSetter((float)targetFps);
         if (targetFps <= 0.0) return;
     } else {
@@ -10770,7 +11256,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             Log("启动 NR 推理尺寸: %ux%u (nr_scale_mode=%d)", kNetW, kNetH, (int)g_nrScaleMode);
         }
         if (!BuildResources(g_dev.Get(), color, mvRes, depRes, outp) || !WorkerInit(g_dev.Get())) {
-            gaveUp = true; Log("!! 初始化失败，永久放弃"); return real ? real(ctx, cmdList, params) : errRc;
+            InterlockedCompareExchange(&nrStartupError,3,0); g_nrOn=false; gaveUp = true; Log("!! 初始化失败，永久放弃"); return real ? real(ctx, cmdList, params) : errRc;
         }
         {   // Present 钩子：取最终画面（tonemap + UI 之后）作底图的开关
             std::string bp = ModuleDir() + "xess_proxy.base.txt";

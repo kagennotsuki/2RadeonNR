@@ -9,6 +9,7 @@
 #include "../nr_hotkeys.h"
 
 #include <windows.h>
+#include <TraceLoggingProvider.h>
 #include <psapi.h>
 #include <algorithm>
 #include <cstddef>
@@ -25,6 +26,18 @@ namespace TwoRadeonNrVk {
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+TRACELOGGING_DEFINE_PROVIDER(guideTrace, "2RadeonNR-Vulkan-GuidePairing",
+    (0x89281877, 0x4454, 0x4dc3, 0x8f, 0x61, 0xb9, 0xb3, 0xa3, 0x6e, 0x15, 0x8d));
+
+bool GuideTraceEnabled() {
+    struct Registration {
+        Registration() { TraceLoggingRegister(guideTrace); }
+        ~Registration() { TraceLoggingUnregister(guideTrace); }
+    };
+    static const Registration registration;
+    return TraceLoggingProviderEnabled(guideTrace, 5, 1);
+}
 
 template<class Fn>
 Fn Proc(VkDevice device, PFN_vkGetDeviceProcAddr deviceProc, const char* name) {
@@ -799,6 +812,18 @@ VkSemaphore CaptureColor(CaptureState& state, const TwoRadeonNrVkPresentInfo& fr
     input.colorSpace = static_cast<int32_t>(swap->colorSpace);
     input.windowsWhiteNits = QueryWindowSdrWhiteNits(window, swap->colorSpace);
     const HRESULT hr = state.worker.bSubmit(&input);
+    if (GuideTraceEnabled()) {
+        TraceLoggingWrite(guideTrace, "GuideSelection", TraceLoggingKeyword(1),
+            TraceLoggingInt32(input.frame, "present_frame"),
+            TraceLoggingInt32(matchedAux ? matchedAux->frame : -1, "selected_aux_frame"),
+            TraceLoggingInt32(state.lastBConsumedAuxFrame, "previous_aux_frame"),
+            TraceLoggingInt32(state.ffxFrameNumber, "latest_aux_frame"),
+            TraceLoggingBool(hasMv, "has_motion"), TraceLoggingBool(hasDepth, "has_depth"),
+            TraceLoggingFloat32(input.mvScaleX, "motion_scale_x"),
+            TraceLoggingFloat32(input.mvScaleY, "motion_scale_y"),
+            TraceLoggingBool(matchedAux && matchedAux->fromRr, "from_ray_reconstruction"),
+            TraceLoggingBool(focused, "focused"), TraceLoggingHexUInt32(hr, "worker_result"));
+    }
     if (hr == S_OK) {
         slot.retiredValue = input.retiredValue;
         static uint64_t unfocusedCaptures = 0;
@@ -1029,6 +1054,16 @@ void FinishSubmit(void* token, VkResult result) {
     {
         std::lock_guard lock(state.bridgeMutex);
         state.bridge.FinishSubmit(*batch, result);
+        if (GuideTraceEnabled()) {
+            for (int i = 0; i < kAuxRingCount; ++i) {
+                if (!batch->capture[i]) continue;
+                const auto* captured = state.bridge.Slot(i);
+                TraceLoggingWrite(guideTrace, "GuideSubmit", TraceLoggingKeyword(1),
+                    TraceLoggingInt32(captured->frame, "aux_frame"),
+                    TraceLoggingBool(captured->submitted, "available_for_present"),
+                    TraceLoggingHexUInt32(result, "submit_result"));
+            }
+        }
         for (int i = 0; i < kAuxRingCount; ++i)
             if (batch->capture[i] && result == VK_SUCCESS) {
                 state.bridge.Slot(i)->captureSubmitting = true;
@@ -1215,6 +1250,16 @@ DispatchAction BeforeFfxDispatch(void* ctx, ffxDispatchDescUpscale& desc, Dispat
     if (state.bridge.IsReady()) {
         outRestore.captureSlot = state.bridge.RecordDispatchPack(
             desc, createFlags, ++state.ffxFrameNumber, wantNetW, wantNetH);
+        if (GuideTraceEnabled()) {
+            const auto* captured = state.bridge.Slot(outRestore.captureSlot);
+            TraceLoggingWrite(guideTrace, "GuideRecord", TraceLoggingKeyword(1),
+                TraceLoggingInt32(state.ffxFrameNumber, "aux_frame"),
+                TraceLoggingInt32(outRestore.captureSlot, "capture_slot"),
+                TraceLoggingBool(desc.motionVectors.resource != nullptr, "source_has_motion"),
+                TraceLoggingBool(desc.depth.resource != nullptr, "source_has_depth"),
+                TraceLoggingBool(captured && captured->hasMv, "recorded_motion"),
+                TraceLoggingBool(captured && captured->hasDepth, "recorded_depth"));
+        }
     }
     return DispatchAction::Native;
 }

@@ -15,6 +15,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+#include "vulkan/vulkan_xefg_trace.h"
+#endif
 
 #include "xefg/XeFG.h"
 #include "xefg/WaveMatrix.h"
@@ -898,12 +901,19 @@ public:
     // Updates `delaySec_` for pair (m0 -> m1) whose XeFG outputs completed at `genDoneSec`,
     // and returns the unified delay (seconds) to add to every frame's moment in this pair.
     double UpdateDelay(double m0, double m1, double prevArrivalSec, double genDoneSec,
-                       int mult, int queueTarget) {
+                       int mult, int queueTarget
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                       , VulkanXeFgTrace::Delay* trace = nullptr
+#endif
+                       ) {
         const double span = (std::max)(0.002, m1 - m0);
         const double step = span / (double)(std::max)(mult, 1);
 
         // Reject irregular idle/menu spikes so a single pause never poisons `delay`
         const bool irregular = (usualSpanSec_ > 0.0 && span > (std::max)(2.5 * usualSpanSec_, usualSpanSec_ + 0.025));
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+        if (trace) trace->ignored = irregular;
+#endif
         usualSpanSec_ = (usualSpanSec_ > 0.0)
             ? (usualSpanSec_ + (irregular ? 0.04 : 0.12) * (span - usualSpanSec_))
             : span;
@@ -930,6 +940,13 @@ public:
                 wanted = sorted[idxP95] + 0.5 * step; // QT=2: P95 + half step (smoothest)
             }
             wanted = std::clamp(wanted, 0.002, maxCap);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+            if (trace) {
+                trace->rawNeed = (std::max)(genDoneSec - m0, prevArrivalSec - m0);
+                trace->cap = maxCap;
+                trace->wanted = wanted;
+            }
+#endif
 
             if (!settled_) {
                 delaySec_ = wanted;

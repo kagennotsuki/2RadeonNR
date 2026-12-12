@@ -5,6 +5,7 @@
 #include <dxgi1_6.h>
 #include <dxcore.h>
 #include <wrl/client.h>
+#include "../nr_backend_config.h"
 
 #include <cstdio>
 #include <cstring>
@@ -133,8 +134,8 @@ HRESULT CreateInteropDevices(VkInstance instance, VkPhysicalDevice physical,
             continue;
         }
         DXCoreHardwareID id{};
-        if (!hardware(luid, id) || id.vendorID != 0x1002) continue;
-        const int rank = id.deviceID == 0x7550 ? 3 : (id.deviceID & 0xff00) == 0x7500 ? 2 : 1;
+        if (!hardware(luid, id) || !NrBackend::matches(NrBackend::current(),id.vendorID,renderId,luid)) continue;
+        const int rank = NrBackend::nvidia() ? 1 : id.deviceID == 0x7550 ? 3 : (id.deviceID & 0xff00) == 0x7500 ? 2 : 1;
         if (rank <= preferred) continue;
         preferred = rank;
         workerId = luid;
@@ -142,7 +143,7 @@ HRESULT CreateInteropDevices(VkInstance instance, VkPhysicalDevice physical,
     }
 
     if (!renderVisible || !preferred) {
-        if (log) log("[2RadeonNR Vulkan] no verified distinct AMD worker in the game's Vulkan device list");
+        if (log) log("[2RadeonNR Vulkan] no verified distinct target worker in the game's Vulkan device list");
         return DXGI_ERROR_NOT_FOUND;
     }
 

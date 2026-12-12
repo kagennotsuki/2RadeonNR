@@ -223,12 +223,26 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
                              "运行架构: 神经卡 NR 推理并经 DComp 覆盖层直接出画");
         }
 
+#ifndef TWO_RADEON_NR_VULKAN_WORKER
+        const LONG failure=nrStartupError;
+        if(failure || g_hardFail){
+            if(ioNrOn) *ioNrOn=0;
+            const char* reason=failure==1 ? (NrBackend::nvidia() ? "找不到可用的 NVIDIA 副卡，请检查 Backend" : "找不到可用的 AMD 副卡，请检查 Backend") :
+                failure==2 ? "副卡队列或 NR 后端加载失败，检查运行库和 ngx_backend.log" :
+                failure==3 ? "初始化失败，检查 xess_proxy.log" :
+                failure==4 ? "NVIDIA 模型创建或推理失败，检查 ngx_backend.log" : "运行中断，检查 xess_proxy.log";
+            if(api->TextColored) api->TextColored(1.f,0.45f,0.25f,1.f,(std::string("NR 已关闭 | ")+reason+" | 请重启游戏").c_str());
+            else if(api->TextDisabled) api->TextDisabled(reason);
+        } else
+#endif
+        {
         bool nrCheck = nrActive;
         if (api->Checkbox && api->Checkbox("启用 Neural Radiance (NR 总开关)", &nrCheck)) {
             if (ioNrOn) *ioNrOn = nrCheck ? 1 : 0;
 #ifndef TWO_RADEON_NR_VULKAN_WORKER
             if (nrCheck != g_nrOn) UiGateHotkeyToggle();
 #endif
+        }
         }
 
 #ifdef TWO_RADEON_NR_VULKAN_WORKER

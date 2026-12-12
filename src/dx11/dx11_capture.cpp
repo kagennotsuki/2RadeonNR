@@ -5,6 +5,7 @@
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include "../nr_backend_config.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -166,8 +167,8 @@ HRESULT Prepare(State& s, ID3D11DeviceContext* context) {
         if (factory->EnumAdapters1(i, &adapter) != S_OK) break;
         DXGI_ADAPTER_DESC1 desc{};
         if (FAILED(adapter->GetDesc1(&desc)) || SameLuid(desc.AdapterLuid, gameDesc.AdapterLuid) ||
-            desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
-        const unsigned rank = desc.DeviceId == 0x7550 ? 3u : (desc.DeviceId & 0xff00) == 0x7500 ? 2u : 1u;
+            !NrBackend::matches(NrBackend::current(),desc.VendorId,gameDesc.AdapterLuid,desc.AdapterLuid) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+        const unsigned rank = NrBackend::nvidia() ? 1u : desc.DeviceId == 0x7550 ? 3u : (desc.DeviceId & 0xff00) == 0x7500 ? 2u : 1u;
         if (rank > bestRank) { bestRank = rank; other = std::move(adapter); }
     }
     if (!other) return DXGI_ERROR_NOT_FOUND;
@@ -221,7 +222,7 @@ HRESULT Prepare(State& s, ID3D11DeviceContext* context) {
     s.computeState = std::move(computeState);
     s.pack = std::move(pack);
     s.constants = std::move(constants);
-    Log("native D3D11 producer and distinct AMD worker initialized", S_OK);
+    Log("native D3D11 producer and distinct target worker initialized", S_OK);
     return S_OK;
 }
 

@@ -35,6 +35,7 @@ $cppSrcs = @(
     (Join-Path $src 'ffx_core_reuse.cpp'),
     (Join-Path $src 'optiscaler_adapter_on_core.cpp'),
     (Join-Path $src 'ngx_f18_backend.cpp'),
+    (Join-Path $src 'ngx_nvidia_backend.cpp'),
     (Join-Path $src 'xefg\XeFG.cpp'),
     (Join-Path $src 'xefg\XeFGLoader.cpp'),
     (Join-Path $src 'xefg\WaveMatrix.cpp'),

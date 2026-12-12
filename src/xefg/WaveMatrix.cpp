@@ -1,4 +1,5 @@
 #include "WaveMatrix.h"
+#include "../nr_backend_config.h"
 #include "Log.h"
 #include "NetworkPort.h"
 #include "XeFG.h"
@@ -268,6 +269,19 @@ namespace
 	// AMD's driver extension factory of device, null on any other GPU or driver
 	ComPtr<IAmdExtD3DFactory> AmdFactory(ID3D12Device* device)
 	{
+		if (NrBackend::nvidia())
+		{
+			// An AMD render device can load amdxc64.dll alongside an NVIDIA worker.
+			// This gate covers both EnableAmdIntrinsics and RealVendor::Scope.
+			static const bool logged = [device] {
+				const auto id = device->GetAdapterLuid();
+				Log::Info("XeFG NVIDIA worker {:08X}:{:08X}: AMD extensions and vendor override disabled",
+					static_cast<unsigned>(id.HighPart), id.LowPart);
+				return true;
+			}();
+			(void)logged;
+			return nullptr;
+		}
 		HMODULE amdxc = GetModuleHandleW(L"amdxc64.dll");
 		auto create = amdxc ? reinterpret_cast<HRESULT(__cdecl*)(IUnknown*, REFIID, void**)>(
 			GetProcAddress(amdxc, "AmdExtD3DCreateInterface")) : nullptr;

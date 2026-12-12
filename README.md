@@ -26,12 +26,13 @@
 
 ---
 
-## 本版更新（2026-12-12）
+## 本版更新（2026-12-12 · 并合入 2026-12-13 P1 + Fix3 源码）
 
 - **主 N 副 A 选卡**。普通 DX12 和 RE 引擎通过 DXCore 补查 DXGI 漏掉的 AMD 硬件，创建设备后核对 LUID。双 A 沿用 DXGI 选卡。Vulkan 需要游戏能枚举到两张显卡。
 - **NR 菜单原帧锁帧**。普通 DX12 使用 RedOtter，Vulkan 使用 OptiScaler 原生 Vulkan Present，RE 引擎使用 OpenNR。按 `Del` 即可切换手动、自动或关闭。关闭后恢复宿主原设置。
 - **日志精简**。停用 BTRACE1 逐帧追踪，保留选卡、XeFG 汇总和锁帧诊断。
 - **完整包与按需分包**。三条路线已通过隔离安装。主 N 副 A 在普通 DX12 游戏中已通过实测。Vulkan 和 RE 引擎已通过独立交换链限帧测试，开启 XeFG 后的游戏内自动锁帧仍待验收。
+- **P1 实验性 NVIDIA 副卡后端与 Fix3 呈现/节拍修复（2026-12-13 合入）**。合入 `ngx_nvidia_backend` / `nr_backend_config` 多后端选卡与 9 档切换（开发预览，双 N 初步跑通、主 A 副 N 仍待实机验收，仅副卡呈现），以及 Fix3 的副卡呈现队列扩容围栏/排空、AMD 主卡初始化重试与启动失败原因提示，并与 12.12 宿主限帧接口完成合并。
 
 DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为**实验功能，游戏内未测试**。它们已通过独立探针，v25 安装器未提供这两类安装选项。
 
@@ -217,11 +218,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `5,655,552` | `ED4B95F7F0A26DCEE1CC1408FE5598B48653B5319BDE690B1D8E2F039F2BB5BE` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `5,655,552` | `952DA145B42E8A8258378B0474963497FE2815D4938E9E1199038A999AD17C4F` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `5,685,248` | `22787A5AF6CBE998211A37CA63B7C746A31F8A6F4496D4C7D038F57F25D999D7` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `5,685,248` | `22787A5AF6CBE998211A37CA63B7C746A31F8A6F4496D4C7D038F57F25D999D7` |
 | `prebuilt/dlssnr_core.dll` | `6,514,070` | `54C292309156AC537EB61119FEBABAFC7E0E69657F5D49C95A44773381FB7C92` |
-| `prebuilt/vulkan/2radeonnr_vk.asi` | `285,184` | `FCBB6BD9F244ABA76DDF7DD19D01DE3D65A83776604352D26BF69E64979B7CF1` |
-| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `5,570,048` | `522B8C64F8FC565E412F673036C2FFDA38107BD276AD168C5735F8C9EB783D91` |
+| `prebuilt/vulkan/2radeonnr_vk.asi` | `290,304` | `C186835BAE8DA8DAA18292D267DBD4C28597627F3E2767E884797ED6D3C9E38F` |
+| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `5,615,616` | `CB55D98FEE38F7A4A51430E0502D9859BCF5D012F3A4BABECB7BC0CC68657C88` |
 
 ---
 

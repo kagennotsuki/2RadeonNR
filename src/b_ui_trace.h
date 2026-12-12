@@ -37,7 +37,9 @@ static volatile const LONG* g_btEnabled = nullptr;       // 宿主诊断日志�
 
 static inline void BtSetEmit(void (*emit)(const char* line)) { g_btEmit = emit; }
 static inline void BtSetEnabled(volatile const LONG* p) { g_btEnabled = p; }
-static inline bool BtIsEnabled() { return g_btEnabled && (*g_btEnabled != 0); }
+// Keep the per-frame trace out of normal builds and the regular diagnostics log.
+inline constexpr bool kBTraceEnabled = false;
+static inline bool BtIsEnabled() { return kBTraceEnabled && g_btEnabled && (*g_btEnabled != 0); }
 
 static inline unsigned long long BtPtr(const void* p) {
     return (unsigned long long)(UINT_PTR)p;

@@ -59,6 +59,7 @@ struct WorkerApi {
     decltype(&TwoRadeonNrVulkanGetHudHotkeys) getHudHotkeys{};
     decltype(&TwoRadeonNrVulkanGetXefgHotkey) getXefgHotkey{};
     decltype(&TwoRadeonNrVulkanOnPostPresent) onPostPresent{};
+    decltype(&TwoRadeonNrVulkanFrameLimit) frameLimit{};
     decltype(&TwoRadeonNrVulkanMenuPresent) menuPresent{};
     decltype(&TwoRadeonNrVulkanMenuRelease) menuRelease{};
 
@@ -91,6 +92,7 @@ struct WorkerApi {
         getHudHotkeys = reinterpret_cast<decltype(getHudHotkeys)>(GetProcAddress(library, "TwoRadeonNrVulkanGetHudHotkeys"));
         getXefgHotkey = reinterpret_cast<decltype(getXefgHotkey)>(GetProcAddress(library, "TwoRadeonNrVulkanGetXefgHotkey"));
         onPostPresent = reinterpret_cast<decltype(onPostPresent)>(GetProcAddress(library, "TwoRadeonNrVulkanOnPostPresent"));
+        frameLimit = reinterpret_cast<decltype(frameLimit)>(GetProcAddress(library, "TwoRadeonNrVulkanFrameLimit"));
         menuPresent = reinterpret_cast<decltype(menuPresent)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuPresent"));
         menuRelease = reinterpret_cast<decltype(menuRelease)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuRelease"));
         if (bStart && bSubmit && bPoll && bVisible && bStop &&
@@ -1110,6 +1112,17 @@ void DiscardRrGuides(VkCommandBuffer command) {
     state.bridge.DiscardRrGuides(command);
 }
 
+float FrameLimit(VkSwapchainKHR swapchain) {
+    decltype(&TwoRadeonNrVulkanFrameLimit) frameLimit = nullptr;
+    {
+        auto& state = State();
+        std::lock_guard lock(state.mutex);
+        if (swapchain && swapchain == state.lastPresentSwapchain)
+            frameLimit = state.worker.frameLimit;
+    }
+    return frameLimit ? frameLimit() : 0.0f;
+}
+
 const TwoRadeonNrVkPresentCallbacks callbacks{
     sizeof(TwoRadeonNrVkPresentCallbacks),
     Capture,
@@ -1121,6 +1134,7 @@ const TwoRadeonNrVkPresentCallbacks callbacks{
     RecordRrGuides,
     FinishRrGuides,
     DiscardRrGuides,
+    FrameLimit,
 };
 } // namespace
 

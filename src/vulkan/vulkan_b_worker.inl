@@ -106,7 +106,15 @@ extern "C" void TwoRadeonNrVulkanOnPostPresent() {
     if (InterlockedCompareExchange(&g_overlayApplied, 0, 0) == 0) {
         g_hudInFps.Tick();
     }
-    AmdNrOnPostPresent();
+}
+
+extern "C" float TwoRadeonNrVulkanFrameLimit() {
+    EnsureStartupSavedParamsLoaded();
+    const int capMode = g_xefgFpsCapMode.load(std::memory_order_relaxed);
+    const int manualFps = g_xefgFpsCapManual.load(std::memory_order_relaxed);
+    if (capMode == 2) return (float)std::clamp(manualFps, 20, 120);
+    if (!NrAutoFrameLimitActive(capMode)) return 0.0f;
+    return (float)(std::round(g_gameFpsLimiter.AutoTargetFps() * 2.0) / 2.0);
 }
 
 static void FillRuntimeParamsPod(TwoRadeonNrVulkanRuntimeParams* out) {

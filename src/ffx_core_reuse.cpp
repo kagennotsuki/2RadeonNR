@@ -14,6 +14,7 @@
 
 #include <windows.h>
 #include <dxgi1_6.h>
+#include <dxcore.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <tlhelp32.h>
@@ -38,6 +39,10 @@
 #include <atomic>
 #include <cmath>
 #include <algorithm>
+#include <bit>
+#include <memory>
+#include <tuple>
+#include <type_traits>
 #include <share.h>
 #include <sys/stat.h>
 #include "b_ui_trace.h"
@@ -855,7 +860,7 @@ static FastPasses::Settings CurrentFastSettings() {
 // ============ BTRACE1 观测接缝（纯观测，不改 GPU 调用次数/顺序/参数） ============
 
 static volatile long g_workerIter = 0;   // 单调 worker 迭代号（跨恢复仍递增，避免同 frame 误配）
-static unsigned int  g_workerDevId = 0;  // ★ D1：worker 适配器 DeviceId（WorkerInit 里既有 GetDesc 顺手记，只读）
+static unsigned int  g_workerDevId = 0;  // ★ D1：worker 适配器 DeviceId（建卡且核对 LUID 后记录，只读）
 
 static thread_local long        g_tlIter = 0;
 static thread_local int         g_tlFrame = -1;
@@ -885,6 +890,7 @@ static volatile LONGLONG  g_g0GapEndTick = 0;     // 该空档结束 tick（Inte
 static volatile LONGLONG  g_g0GapCount   = 0;     // 大空档累计次数（InterlockedIncrement64；热键线程只读）
 
 static void BtWorkerExec(const char* phase) {
+    if (!BtIsEnabled()) return;
     Worker& W = g_worker;
     g_tlPhase = phase;
     BtTrace("WORKER_EXECUTE", g_tlFrame, phase,
@@ -894,6 +900,7 @@ static void BtWorkerExec(const char* phase) {
 }
 
 static void BtWaitEnd(Worker& W, UINT64 required, bool result) {
+    if (!BtIsEnabled()) return;
     UINT64 comp = W.fe->GetCompletedValue();
     int removed = (comp == UINT64_MAX) ? 1 : 0;
     BtTrace("WAITW_END", g_tlFrame, g_tlPhase,
@@ -1015,7 +1022,6 @@ static ComPtr<ID3D12Resource> MakeTex(ID3D12Device* dev, UINT w, UINT h, DXGI_FO
 }
 
 
-static unsigned int g_wantDevId = 0;   // 安装器指定的神经卡 DeviceId（0=未指定）
 static bool WorkerAllocNetResources() {
     Worker& W = g_worker;
     if (!W.dev) return false;
@@ -1070,6 +1076,257 @@ static bool WorkerAllocNetResources() {
     return true;
 }
 
+static constexpr UINT kWorkerAmdVendor = 0x1002;
+static constexpr UINT kWorkerNvidiaVendor = 0x10DE;
+
+static bool SameWorkerLuid(const LUID& a, const LUID& b) {
+    return a.HighPart == b.HighPart && a.LowPart == b.LowPart;
+}
+
+struct AmdWorkerCandidate {
+    ComPtr<IUnknown> adapter;
+    LUID luid;
+    UINT deviceId;
+    UINT subSysId;
+    UINT64 vram;
+    bool discrete;
+    bool dxcore;
+};
+
+static void FindDxCoreAmdWorkers(IDXCoreAdapterFactory* factory, const LUID& gameLuid,
+                                 std::vector<AmdWorkerCandidate>& candidates) {
+    const GUID attribute = DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS;
+    ComPtr<IDXCoreAdapterList> adapters;
+    const HRESULT hr = factory->CreateAdapterList(1, &attribute, IID_PPV_ARGS(&adapters));
+    if (FAILED(hr)) {
+        Log("worker: DXCore D3D12_GRAPHICS 枚举失败 hr=0x%08X", (unsigned)hr);
+        return;
+    }
+
+    for (UINT i = 0; i < adapters->GetAdapterCount(); ++i) {
+        ComPtr<IDXCoreAdapter> adapter;
+        DXCoreHardwareID id{};
+        LUID luid{};
+        bool hardware = false;
+        if (FAILED(adapters->GetAdapter(i, IID_PPV_ARGS(&adapter))) ||
+            FAILED(adapter->GetProperty(DXCoreAdapterProperty::HardwareID, &id)) ||
+            id.vendorID != kWorkerAmdVendor ||
+            FAILED(adapter->GetProperty(DXCoreAdapterProperty::IsHardware, &hardware)) || !hardware ||
+            FAILED(adapter->GetProperty(DXCoreAdapterProperty::InstanceLuid, &luid)) ||
+            SameWorkerLuid(luid, gameLuid)) continue;
+
+        UINT64 vram = 0;
+        adapter->GetProperty(DXCoreAdapterProperty::DedicatedAdapterMemory, &vram);
+        bool integrated = false;
+        const bool discrete = SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::IsIntegrated, &integrated))
+            ? !integrated : vram != 0;
+        Log("  worker DXCore AMD 候选[%u] Dev=0x%04X Sub=0x%08X VRAM=%lluMB LUID=%08X:%08X%s",
+            i, id.deviceID, id.subSysID, (unsigned long long)(vram >> 20),
+            (unsigned)luid.HighPart, (unsigned)luid.LowPart, discrete ? " [独显]" : "");
+        for (auto& candidate : candidates) {
+            if (SameWorkerLuid(candidate.luid, luid)) {
+                candidate.discrete = discrete;
+                candidate.vram = vram;
+            }
+        }
+        candidates.push_back({adapter, luid, id.deviceID, id.subSysID, vram, discrete, true});
+    }
+}
+
+static bool CreateWorkerDevice(ID3D12Device* gameDev, ComPtr<ID3D12Device>& device) {
+    const bool haveGameLuid = gameDev != nullptr;
+    const LUID gameLuid = haveGameLuid ? gameDev->GetAdapterLuid() : LUID{};
+
+    using SystemModule = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
+    using CreateCoreFactory = HRESULT (WINAPI*)(REFIID, void**);
+    const SystemModule dxcore(LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), &FreeLibrary);
+    ComPtr<IDXCoreAdapterFactory> core;
+    HRESULT coreHr = HRESULT_FROM_WIN32(GetLastError());
+    if (dxcore) {
+        const auto createFactory = std::bit_cast<CreateCoreFactory>(
+            GetProcAddress(dxcore.get(), "DXCoreCreateAdapterFactory"));
+        coreHr = createFactory ? createFactory(IID_PPV_ARGS(&core)) : HRESULT_FROM_WIN32(GetLastError());
+    }
+    UINT gameVendor = 0;
+    if (core && haveGameLuid) {
+        ComPtr<IDXCoreAdapter> render;
+        DXCoreHardwareID id{};
+        if (SUCCEEDED(core->GetAdapterByLuid(gameLuid, IID_PPV_ARGS(&render))) &&
+            SUCCEEDED(render->GetProperty(DXCoreAdapterProperty::HardwareID, &id))) gameVendor = id.vendorID;
+    }
+
+    ComPtr<IDXGIFactory6> fac;
+    const HRESULT dxgiHr = CreateDXGIFactory2(0, IID_PPV_ARGS(&fac));
+    if (FAILED(dxgiHr)) Log("worker: DXGI 工厂创建失败 hr=0x%08X", (unsigned)dxgiHr);
+
+    LUID wantLuid{}; bool haveWantLuid = false;
+    unsigned int wantDev = 0;
+    unsigned int wantSub = 0; bool haveWantSub = false;
+    unsigned int wantIdx = 0; bool haveWantIdx = false;
+    {
+        std::string gp = ModuleDir() + "xess_proxy.gpu.txt";
+        FILE* gf = nullptr;
+        if (fopen_s(&gf, gp.c_str(), "r") == 0 && gf) {
+            char line[128] = { 0 };
+            while (fgets(line, sizeof(line), gf)) {
+                size_t len = strlen(line);
+                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
+                    line[--len] = 0;
+                const char* s = line;
+                while (*s == ' ' || *s == '\t') ++s;
+                if (!*s || *s == ';' || *s == '#') continue;
+
+                unsigned long long hi = 0, lo = 0;
+                unsigned int v = 0;
+                if (_strnicmp(s, "nr=luid:", 8) == 0 && sscanf_s(s + 8, "%llx:%llx", &hi, &lo) == 2) {
+                    wantLuid.HighPart = (LONG)hi; wantLuid.LowPart = (DWORD)lo; haveWantLuid = true; break;
+                }
+                if (_strnicmp(s, "nr=dev:", 7) == 0 && sscanf_s(s + 7, "%x", &v) == 1 && v) {
+                    wantDev = v; break;
+                }
+                if (_strnicmp(s, "nr=sub:", 7) == 0 && sscanf_s(s + 7, "%x", &v) == 1 && v) {
+                    wantSub = v; haveWantSub = true; break;
+                }
+                if (_strnicmp(s, "nr=idx:", 7) == 0 && sscanf_s(s + 7, "%u", &v) == 1) {
+                    wantIdx = v; haveWantIdx = true; break;
+                }
+            }
+            fclose(gf);
+            if (wantDev) Log("worker: 读到安装器的神经卡选择 DeviceId=0x%04X", wantDev);
+            else if (haveWantLuid) Log("worker: 读到安装器的神经卡选择 LUID=%08X:%08X", (unsigned)wantLuid.HighPart, (unsigned)wantLuid.LowPart);
+            else if (haveWantSub) Log("worker: 读到安装器的神经卡选择 SubSysId=0x%08X", wantSub);
+            else if (haveWantIdx) Log("worker: 读到安装器的神经卡选择 AdapterIdx=%u", wantIdx);
+        }
+    }
+
+    // The game continues rendering on its own device. The secondary GPU is selected by vendor and LUID.
+    const unsigned int targetDev = wantDev ? wantDev : 0x7550u; // Legacy non-NVIDIA rendering priority.
+    std::vector<AmdWorkerCandidate> amdCandidates;
+    LUID indexedLuid{};
+    bool haveIndexedAmd = false;
+    ComPtr<IDXGIAdapter1> explicitPick;
+    ComPtr<IDXGIAdapter1> bestDiffTargetDev;
+    ComPtr<IDXGIAdapter1> bestDiffRdna4;
+    ComPtr<IDXGIAdapter1> bestDiffAmd; UINT64 bestDiffAmdVram = 0;
+    ComPtr<IDXGIAdapter1> bestDiffHw;  UINT64 bestDiffHwVram  = 0;
+    ComPtr<IDXGIAdapter1> fallbackSameTarget;
+    ComPtr<IDXGIAdapter1> fallbackSameAny;
+
+    for (UINT i = 0; fac; ++i) {
+        ComPtr<IDXGIAdapter1> a1;
+        if (fac->EnumAdapters1(i, a1.GetAddressOf()) != S_OK) break;
+        DXGI_ADAPTER_DESC1 dd{};
+        if (FAILED(a1->GetDesc1(&dd))) continue;
+        const bool isSw = ((dd.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
+                          (dd.VendorId == 0x1414 && dd.DeviceId == 0x008C);
+        const bool isGame = haveGameLuid && SameWorkerLuid(dd.AdapterLuid, gameLuid);
+        Log("  worker 候选[%u] = %ls  Ven=0x%04X Dev=0x%04X Sub=0x%08X VRAM=%lluMB LUID=%08X:%08X%s%s",
+            i, dd.Description, dd.VendorId, dd.DeviceId, dd.SubSysId,
+            (unsigned long long)(dd.DedicatedVideoMemory >> 20),
+            (unsigned)dd.AdapterLuid.HighPart, (unsigned)dd.AdapterLuid.LowPart,
+            isGame ? " [游戏卡]" : "", isSw ? " [软件]" : "");
+
+        if (isGame && !gameVendor) gameVendor = dd.VendorId;
+        if (!isSw && !isGame && dd.VendorId == kWorkerAmdVendor) {
+            amdCandidates.push_back({a1, dd.AdapterLuid, dd.DeviceId, dd.SubSysId,
+                                     dd.DedicatedVideoMemory, dd.DedicatedVideoMemory != 0, false});
+            if (haveWantIdx && i == wantIdx) {
+                indexedLuid = dd.AdapterLuid;
+                haveIndexedAmd = true;
+            }
+        }
+
+        if (haveWantLuid && SameWorkerLuid(dd.AdapterLuid, wantLuid) && !explicitPick) {
+            explicitPick = a1;
+        } else if (haveWantIdx && i == wantIdx && !isSw && !explicitPick) {
+            explicitPick = a1;
+        } else if (haveWantSub && dd.SubSysId == wantSub && !isSw && !isGame && !explicitPick) {
+            explicitPick = a1;
+        }
+        if (isSw) continue;
+
+        if (!isGame) {
+            if (dd.DeviceId == targetDev && !bestDiffTargetDev) bestDiffTargetDev = a1;
+            if (dd.VendorId == kWorkerAmdVendor && (dd.DeviceId & 0xFF00u) == 0x7500u && !bestDiffRdna4) bestDiffRdna4 = a1;
+            if (dd.VendorId == kWorkerAmdVendor && (!bestDiffAmd || dd.DedicatedVideoMemory > bestDiffAmdVram)) {
+                bestDiffAmd = a1; bestDiffAmdVram = (UINT64)dd.DedicatedVideoMemory;
+            }
+            if (!bestDiffHw || dd.DedicatedVideoMemory > bestDiffHwVram) {
+                bestDiffHw = a1; bestDiffHwVram = (UINT64)dd.DedicatedVideoMemory;
+            }
+        } else {
+            if (dd.DeviceId == targetDev && !fallbackSameTarget) fallbackSameTarget = a1;
+            if (!fallbackSameAny) fallbackSameAny = a1;
+        }
+    }
+
+    if (gameVendor == kWorkerNvidiaVendor) {
+        Log("worker: NVIDIA 渲染卡 LUID=%08X:%08X，查找独立的 AMD 副卡",
+            (unsigned)gameLuid.HighPart, (unsigned)gameLuid.LowPart);
+        if (core) FindDxCoreAmdWorkers(core.Get(), gameLuid, amdCandidates);
+        else Log("worker: DXCore 不可用 hr=0x%08X", (unsigned)coreHr);
+
+        const auto preferred = [&](const AmdWorkerCandidate& c) {
+            return (haveWantLuid && SameWorkerLuid(c.luid, wantLuid)) ||
+                   (haveWantSub && c.subSysId == wantSub) ||
+                   (wantDev && c.deviceId == wantDev) ||
+                   (haveIndexedAmd && SameWorkerLuid(c.luid, indexedLuid));
+        };
+        const auto rank = [&](const AmdWorkerCandidate& c) {
+            return std::tuple{preferred(c), c.discrete, c.vram, c.dxcore};
+        };
+        std::stable_sort(amdCandidates.begin(), amdCandidates.end(),
+                         [&](const AmdWorkerCandidate& a, const AmdWorkerCandidate& b) { return rank(a) > rank(b); });
+
+        for (const auto& c : amdCandidates) {
+            const char* api = c.dxcore ? "DXCore" : "DXGI";
+            Log("worker: 尝试 %s AMD 副卡 Dev=0x%04X LUID=%08X:%08X",
+                api, c.deviceId, (unsigned)c.luid.HighPart, (unsigned)c.luid.LowPart);
+            ComPtr<ID3D12Device> candidate;
+            const HRESULT hr = D3D12CreateDevice(c.adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&candidate));
+            if (FAILED(hr) || !candidate) {
+                Log("worker: %s AMD 副卡建卡失败 hr=0x%08X", api, (unsigned)hr);
+                continue;
+            }
+            const LUID actual = candidate->GetAdapterLuid();
+            if (!SameWorkerLuid(actual, c.luid)) {
+                Log("worker: %s AMD 副卡建卡 LUID 不符，实际=%08X:%08X",
+                    api, (unsigned)actual.HighPart, (unsigned)actual.LowPart);
+                continue;
+            }
+            device = candidate;
+            g_workerDevId = c.deviceId;
+            Log("worker: 使用 %s AMD 副卡 Dev=0x%04X LUID=%08X:%08X",
+                api, c.deviceId, (unsigned)c.luid.HighPart, (unsigned)c.luid.LowPart);
+            return true;
+        }
+        Log("worker: 找不到能创建 D3D12 设备的 AMD 副卡，本次跳过 NR 初始化");
+        return false;
+    }
+
+    ComPtr<IDXGIAdapter1> ad;
+    if (explicitPick) ad = explicitPick;
+    else if (bestDiffTargetDev) ad = bestDiffTargetDev;
+    else if (bestDiffRdna4) ad = bestDiffRdna4;
+    else if (bestDiffAmd) ad = bestDiffAmd;
+    else if (bestDiffHw) ad = bestDiffHw;
+    else if (fallbackSameTarget) ad = fallbackSameTarget;
+    else ad = fallbackSameAny;
+
+    if (!ad) { Log("worker: 找不到适配器"); return false; }
+    const HRESULT hr = D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+    if (FAILED(hr)) {
+        Log("worker: 设备创建失败 hr=0x%08X", (unsigned)hr);
+        return false;
+    }
+    DXGI_ADAPTER_DESC dc{};
+    ad->GetDesc(&dc);
+    g_workerDevId = dc.DeviceId;
+    Log("worker: 使用 %ls (Dev=0x%04X LUID=%08X:%08X)",
+        dc.Description, dc.DeviceId, (unsigned)dc.AdapterLuid.HighPart, (unsigned)dc.AdapterLuid.LowPart);
+    return true;
+}
+
 static bool WorkerInit(ID3D12Device* gameDev) {
     Worker& W = g_worker;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
@@ -1078,123 +1335,7 @@ static bool WorkerInit(ID3D12Device* gameDev) {
         W.dev = g_vkExternalWorkerDevice;
     } else {
 #endif
-    ComPtr<IDXGIFactory6> fac;
-    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(fac.GetAddressOf())))) return false;
-    ComPtr<IDXGIAdapter1> ad;
-    {   // 选卡策略：支持 nr=dev:<DeviceId> / nr=luid:<hi>:<lo> / nr=sub:<SubSysId> / nr=idx:<序号>
-        // 关键：必须排除游戏主卡 LUID 与软件渲染器，否则同型号双卡（如两张 0x7550）必撞回游戏卡自己
-        const LUID gameLuid = gameDev ? gameDev->GetAdapterLuid() : LUID{};
-        const bool haveGameLuid = (gameDev != nullptr);
-        auto sameLuid = [](const LUID& a, const LUID& b) -> bool {
-            return (a.HighPart == b.HighPart) && (a.LowPart == b.LowPart);
-        };
-
-        LUID wantLuid{}; bool haveWantLuid = false; bool haveWantDev = false;
-        unsigned int wantSub = 0; bool haveWantSub = false;
-        unsigned int wantIdx = 0; bool haveWantIdx = false;
-        {
-            std::string gp = ModuleDir() + "xess_proxy.gpu.txt";
-            FILE* gf = nullptr;
-            if (fopen_s(&gf, gp.c_str(), "r") == 0 && gf) {
-                char line[128] = { 0 };
-                while (fgets(line, sizeof(line), gf)) {
-                    size_t len = strlen(line);
-                    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
-                        line[--len] = 0;
-                    const char* s = line;
-                    while (*s == ' ' || *s == '\t') ++s;
-                    if (!*s || *s == ';' || *s == '#') continue;
-
-                    unsigned long long hi = 0, lo = 0;
-                    unsigned int v = 0;
-                    if (_strnicmp(s, "nr=luid:", 8) == 0 && sscanf_s(s + 8, "%llx:%llx", &hi, &lo) == 2) {
-                        wantLuid.HighPart = (LONG)hi; wantLuid.LowPart = (DWORD)lo; haveWantLuid = true; break;
-                    }
-                    if (_strnicmp(s, "nr=dev:", 7) == 0 && sscanf_s(s + 7, "%x", &v) == 1 && v) {
-                        g_wantDevId = v; haveWantDev = true; break;
-                    }
-                    if (_strnicmp(s, "nr=sub:", 7) == 0 && sscanf_s(s + 7, "%x", &v) == 1 && v) {
-                        wantSub = v; haveWantSub = true; break;
-                    }
-                    if (_strnicmp(s, "nr=idx:", 7) == 0 && sscanf_s(s + 7, "%u", &v) == 1) {
-                        wantIdx = v; haveWantIdx = true; break;
-                    }
-                }
-                fclose(gf);
-                if (haveWantDev) Log("worker: 读到安装器的神经卡选择 DeviceId=0x%04X", g_wantDevId);
-                else if (haveWantLuid) Log("worker: 读到安装器的神经卡选择 LUID=%08X:%08X", (unsigned)wantLuid.HighPart, (unsigned)wantLuid.LowPart);
-                else if (haveWantSub) Log("worker: 读到安装器的神经卡选择 SubSysId=0x%08X", wantSub);
-                else if (haveWantIdx) Log("worker: 读到安装器的神经卡选择 AdapterIdx=%u", wantIdx);
-            }
-        }
-
-        const unsigned int targetDev = haveWantDev ? g_wantDevId : 0x7550u;
-        ComPtr<IDXGIAdapter1> explicitPick;
-        ComPtr<IDXGIAdapter1> bestDiffTargetDev;
-        ComPtr<IDXGIAdapter1> bestDiffRdna4;
-        ComPtr<IDXGIAdapter1> bestDiffAmd; UINT64 bestDiffAmdVram = 0;
-        ComPtr<IDXGIAdapter1> bestDiffHw;  UINT64 bestDiffHwVram  = 0;
-        ComPtr<IDXGIAdapter1> fallbackSameTarget;
-        ComPtr<IDXGIAdapter1> fallbackSameAny;
-
-        for (UINT i = 0; i < 8; ++i) {
-            ComPtr<IDXGIAdapter1> a1;
-            if (fac->EnumAdapters1(i, a1.GetAddressOf()) != S_OK) break;
-            DXGI_ADAPTER_DESC1 dd{};
-            a1->GetDesc1(&dd);
-            const bool isSw = ((dd.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) ||
-                              (dd.VendorId == 0x1414 && dd.DeviceId == 0x008C);
-            const bool isGame = haveGameLuid && sameLuid(dd.AdapterLuid, gameLuid);
-            Log("  worker 候选[%u] = %ls  Ven=0x%04X Dev=0x%04X Sub=0x%08X VRAM=%lluMB LUID=%08X:%08X%s%s",
-                i, dd.Description, dd.VendorId, dd.DeviceId, dd.SubSysId,
-                (unsigned long long)(dd.DedicatedVideoMemory >> 20),
-                (unsigned)dd.AdapterLuid.HighPart, (unsigned)dd.AdapterLuid.LowPart,
-                isGame ? " [游戏卡]" : "", isSw ? " [软件]" : "");
-
-            if (haveWantLuid && sameLuid(dd.AdapterLuid, wantLuid) && !explicitPick) {
-                explicitPick = a1;
-            } else if (haveWantIdx && i == wantIdx && !isSw && !explicitPick) {
-                explicitPick = a1;
-            } else if (haveWantSub && dd.SubSysId == wantSub && !isSw && !isGame && !explicitPick) {
-                explicitPick = a1;
-            }
-            if (isSw) continue;
-
-            if (!isGame) {
-                if (dd.DeviceId == targetDev && !bestDiffTargetDev) bestDiffTargetDev = a1;
-                if (dd.VendorId == 0x1002 && (dd.DeviceId & 0xFF00u) == 0x7500u && !bestDiffRdna4) bestDiffRdna4 = a1;
-                if (dd.VendorId == 0x1002 && (!bestDiffAmd || dd.DedicatedVideoMemory > bestDiffAmdVram)) {
-                    bestDiffAmd = a1; bestDiffAmdVram = (UINT64)dd.DedicatedVideoMemory;
-                }
-                if (!bestDiffHw || dd.DedicatedVideoMemory > bestDiffHwVram) {
-                    bestDiffHw = a1; bestDiffHwVram = (UINT64)dd.DedicatedVideoMemory;
-                }
-            } else {
-                if (dd.DeviceId == targetDev && !fallbackSameTarget) fallbackSameTarget = a1;
-                if (!fallbackSameAny) fallbackSameAny = a1;
-            }
-        }
-
-        if (explicitPick) ad = explicitPick;
-        else if (bestDiffTargetDev) ad = bestDiffTargetDev;
-        else if (bestDiffRdna4) ad = bestDiffRdna4;
-        else if (bestDiffAmd) ad = bestDiffAmd;
-        else if (bestDiffHw) ad = bestDiffHw;
-        else if (fallbackSameTarget) ad = fallbackSameTarget;
-        else ad = fallbackSameAny;
-    }
-    if (!ad) { Log("worker: 找不到适配器"); return false; }
-    if (FAILED(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(W.dev.GetAddressOf())))) {
-        Log("worker: 设备创建失败"); return false;
-    }
-    {
-        DXGI_ADAPTER_DESC dc{};
-        ad->GetDesc(&dc);
-        g_workerDevId = (unsigned int)dc.DeviceId;   // ★ D1：只记账，不参与任何选择逻辑
-        Log("worker: 使用 %ls (Dev=0x%04X LUID=%08X:%08X)",
-            dc.Description, dc.DeviceId,
-            (unsigned)dc.AdapterLuid.HighPart, (unsigned)dc.AdapterLuid.LowPart);
-    }
+    if (!CreateWorkerDevice(gameDev, W.dev)) return false;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     }
 #endif
@@ -1241,6 +1382,9 @@ static std::atomic<int>  g_presPendingCount{0};
 static std::atomic<uint32_t> g_bpStatFgDrop{0};
 static std::atomic<uint32_t> g_bpStatPresDrop{0};
 static TwoRadeonXeFg::GameFpsLimiter g_gameFpsLimiter;
+using OptiFrameLimitSetter = float (__cdecl*)(float);
+static bool g_useOptiFrameLimit = false;
+static OptiFrameLimitSetter g_optiFrameLimitSetter = nullptr;
 static std::atomic<int> g_bSlotPin[kBCompSlots]{};
 static UINT64 g_bSlotFgFv[kBCompSlots]{};
 static ComPtr<ID3D12CommandQueue> g_fgQ;
@@ -5562,7 +5706,7 @@ static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot) {
     }
     if (!BformBEnsure(g_worker.dev.Get())) return false;
     // 身份走 tag->frame：valid 已是 1（UiTokenValid 刚通过），frame 在 valid 清 0 之前不会被改写。
-    {
+    if (BtIsEnabled()) {
         UINT64 ready = g_slotReadyFv[slot];
         UINT64 comp = (g_xqFe2) ? g_xqFe2->GetCompletedValue() : 0;
         int fValid = (g_xqFe2 != nullptr) ? 1 : 0;
@@ -6245,7 +6389,7 @@ static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex,
     BtTrace("COMPOSE_RECORD", g_tlFrame, "compose",
             "iter=%ld dst=0x%llx input=0x%llx list=0x%llx slot=%d",
             g_tlIter, BtPtr(g_bComp[slot].Get()), BtPtr(ansTex), BtPtr(cl), slot);
-    {
+    if (BtIsEnabled()) {
         UINT64 comp = (g_bpFe) ? g_bpFe->GetCompletedValue() : 0;
         int valid = (g_bpFe != nullptr) ? 1 : 0;
         BtTrace("COMPOSE_BEGIN_SAMPLE", g_tlFrame, "compose",
@@ -10140,7 +10284,7 @@ static void XferMaybeKick(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* cons
     if (q == g_worker.q.Get() || q == g_bpQ.Get()) return;
     UINT64 v = (UINT64)InterlockedIncrement64((volatile LONG64*)&g_xqFv);
     HRESULT hrSig = q->Signal(g_xqFe.Get(), v);
-    {
+    if (BtIsEnabled()) {
         int om = 0;
         if (lists) for (UINT i = 0; i < n && !om; ++i)
             if ((ID3D12CommandList*)lists[i] == (ID3D12CommandList*)g_ourList) om = 1;
@@ -10260,20 +10404,43 @@ extern "C" __declspec(dllexport) int AmdNrIsBformSwapChain(void* sc) {
     return (sc && g_bpSc.Get() == sc) ? 1 : 0;
 }
 
-// Present 出口高精度原帧锁帧（无锁、不经过 AmdNrBbHandoff/g_bpAbort 门控，等效 RTSS / OptiScaler 锁帧）
+void AmdNrBindOptiFrameLimit(HMODULE host) {
+    g_useOptiFrameLimit = true;
+    if (host) {
+        g_optiFrameLimitSetter = reinterpret_cast<OptiFrameLimitSetter>(
+            GetProcAddress(host, "OptiScaler_SetNrFrameLimit"));
+    }
+    Log("FpsCap: OptiScaler runtime interface %s", g_optiFrameLimitSetter ? "ready" : "unavailable");
+}
+
+static bool NrAutoFrameLimitActive(int capMode) {
+    return capMode == 1 &&
+           BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed)) >= 2 &&
+           g_nrOn && !g_disabled && UiGateAllowsNr();
+}
+
 extern "C" __declspec(dllexport) void AmdNrOnPostPresent() {
     static std::atomic<bool> s_neverAbort{false};
     const int capMode = g_xefgFpsCapMode.load(std::memory_order_relaxed);
     const bool allowManual = (capMode == 2);
-    const bool allowAuto = (capMode == 1 &&
-                            BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed)) >= 2 &&
-                            g_nrOn && !g_disabled && UiGateAllowsNr());
-    if (!allowManual && !allowAuto) {
-        g_gameFpsLimiter.Reset();
-        return;
-    }
+    const bool allowAuto = NrAutoFrameLimitActive(capMode);
     const int manualFps = g_xefgFpsCapManual.load(std::memory_order_relaxed);
-    const double sleptMs = g_gameFpsLimiter.Pace(capMode, manualFps, s_neverAbort);
+    double targetFps = allowManual ? (double)std::clamp(manualFps, 20, 120) :
+                       allowAuto ? g_gameFpsLimiter.AutoTargetFps() : 0.0;
+    double sleptMs = 0.0;
+    if (g_useOptiFrameLimit) {
+        if (!g_optiFrameLimitSetter) return;
+        if (allowAuto && targetFps > 0.0)
+            targetFps = std::round(targetFps * 2.0) / 2.0;
+        g_optiFrameLimitSetter((float)targetFps);
+        if (targetFps <= 0.0) return;
+    } else {
+        if (!allowManual && !allowAuto) {
+            g_gameFpsLimiter.Reset();
+            return;
+        }
+        sleptMs = g_gameFpsLimiter.Pace(capMode, manualFps, s_neverAbort);
+    }
 
     static uint32_t s_cnt = 0;
     static double s_sleepSum = 0.0;
@@ -10285,9 +10452,13 @@ extern "C" __declspec(dllexport) void AmdNrOnPostPresent() {
         LARGE_INTEGER fq{}; QueryPerformanceFrequency(&fq);
         const double elapsedSec = (fq.QuadPart > 0) ? ((double)(nowQpc - s_winStartQpc) / (double)fq.QuadPart) : 0.0;
         const double actualFps = (elapsedSec > 0.01) ? ((double)s_cnt / elapsedSec) : 0.0;
-        const double targetFps = (capMode == 2) ? (double)std::clamp(manualFps, 20, 120) : g_gameFpsLimiter.AutoTargetFps();
-        Log("FpsCap: mode=%d target=%.1fFPS actual=%.1fFPS avgSleep=%.2fms (120帧)",
-            capMode, targetFps, actualFps, s_sleepSum / (double)s_cnt);
+        if (g_useOptiFrameLimit) {
+            Log("FpsCap: backend=OptiScaler mode=%d target=%.1fFPS actual=%.1fFPS (120帧)",
+                capMode, targetFps, actualFps);
+        } else {
+            Log("FpsCap: mode=%d target=%.1fFPS actual=%.1fFPS avgSleep=%.2fms (120帧)",
+                capMode, targetFps, actualFps, s_sleepSum / (double)s_cnt);
+        }
         s_cnt = 0;
         s_sleepSum = 0.0;
         s_winStartQpc = nowQpc;
@@ -10764,7 +10935,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     ID3D12DescriptorHeap* heaps[] = { g_heap.Get() };
     if (!rr) cl->SetDescriptorHeaps(1, heaps);
 
-    {   // ★ D5 增强：派发间隔（纯观测）——游戏停帧 / 切 UI 时这里会出现 >200ms 的空档
+    if (BtIsEnabled()) {   // ★ D5 增强：派发间隔（纯观测）——游戏停帧 / 切 UI 时这里会出现 >200ms 的空档
         static ULONGLONG prevDispatch = 0, lastGapLog = 0;
         const ULONGLONG nowDisp = GetTickCount64();
         if (prevDispatch) {
@@ -12488,7 +12659,7 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
         }
         p2 = d2;
         p4 = d4;
-        {   // ★ D1-D5 增强：设备/围栏只读采样（最多 1 次/秒；只调 Get*，不 Signal/Wait/Execute/Reset）
+        if (BtIsEnabled()) {   // ★ D1-D5 增强：设备/围栏只读采样（最多 1 次/秒；只调 Get*，不 Signal/Wait/Execute/Reset）
             static ULONGLONG lastFs = 0;
             const ULONGLONG nowFs = GetTickCount64();
             if ((nowFs - lastFs) >= 1000) {
@@ -12521,7 +12692,7 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
                 }
             }
         }
-        {   // ★ G0 探针：UIGate 只观察（mode==1 才执行；不 Signal/Wait/Execute，不碰覆盖层/g_bformOn/发布/状态）
+        if (BtIsEnabled()) {   // ★ G0 探针：UIGate 只观察（mode==1 才执行；不 Signal/Wait/Execute，不碰覆盖层/g_bformOn/发布/状态）
             static ULONGLONG lastSec = 0;
             static bool      inGap = false;
             static ULONGLONG gapStartTick = 0;   // 打 open 时记下的 tick（恢复调用写入的 lastTick）
@@ -12568,8 +12739,10 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
             }
         }
         DiagLogPollConfig();
-        BtFlush(BTRACE1_FLUSH_BATCH);
-        FlushBtLogBatch();
+        if (BtIsEnabled()) {
+            BtFlush(BTRACE1_FLUSH_BATCH);
+            FlushBtLogBatch();
+        }
         Sleep(40);
     }
     return 0;
@@ -12598,13 +12771,17 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID lpvReserved) {
                 }
             }
         }
-        BtSetEmit(StageBtLogLine);
-        BtSetEnabled(&g_diagLogOn);
+        if constexpr (kBTraceEnabled) {
+            BtSetEmit(StageBtLogLine);
+            BtSetEnabled(&g_diagLogOn);
+        }
         DiagLogInit();
         Log("libxess proxy v9（方案 B：槽位队列 + 延迟呈现）attached");
         Log("D0-OBS: MV probe active (build 2077-BUI-G0OBS-v1-D0)");
-        BtSession("2077-BUI-G0OBS-v1", 2, "3C1A78FB8944E240D0F666CA2C74A30D33DE6F57970DE215B56C6321DAD1A1F", "fence-r5");
-        FlushBtLogBatch();   // 启动 SESSION 仍立即落盘
+        if (BtIsEnabled()) {
+            BtSession("2077-BUI-G0OBS-v1", 2, "3C1A78FB8944E240D0F666CA2C74A30D33DE6F57970DE215B56C6321DAD1A1F", "fence-r5");
+            FlushBtLogBatch();
+        }
         // 模型倍率必须在最早期设好：运行时在建会话时读取并缓存，晚于它初始化再设无效
         // （所以只在 worker 里设是不够的）。这里只碰进程环境块，不做文件 I/O、不调 LoadLibrary。
         SetEnvironmentVariableW(L"DLSS5_MULTI_PASS", L"1");   // 1 = Original 71-block；0.5 = Small

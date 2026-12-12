@@ -1,0 +1,49 @@
+diff --git a/OptiScaler/misc/FrameLimit.cpp b/OptiScaler/misc/FrameLimit.cpp
+index 0c750a6..1ebad45 100644
+--- a/OptiScaler/misc/FrameLimit.cpp
++++ b/OptiScaler/misc/FrameLimit.cpp
+@@ -4,8 +4,35 @@
+ #include "Config.h"
+ #include "State.h"
+ #include <framegen/IFGFeature.h>
++#include <atomic>
++#include <cmath>
+ // #include "hooks/D3D11Hooks.h"
+ 
++namespace
++{
++std::atomic<float> nrFrameLimitFps { 0.0f };
++
++float configuredFrameLimitFps()
++{
++    const float nrLimit = nrFrameLimitFps.load(std::memory_order_relaxed);
++    return nrLimit > 0.0f ? nrLimit : Config::Instance()->FramerateLimit.value_or_default();
++}
++}
++
++// Zero releases NR's runtime override. The base configuration is still editable and saved normally.
++#pragma comment(linker, "/EXPORT:OptiScaler_SetNrFrameLimit,@1067")
++extern "C" float __cdecl OptiScaler_SetNrFrameLimit(float fps)
++{
++    if (!std::isfinite(fps) || (fps != 0.0f && (fps < 20.0f || fps > 120.0f)))
++        return -1.0f;
++
++    const float previous = nrFrameLimitFps.exchange(fps, std::memory_order_relaxed);
++    const float configured = configuredFrameLimitFps();
++    if (previous != fps)
++        LOG_INFO("NR frame limit override: {:.1f} FPS, configured limit: {:.1f} FPS", fps, configured);
++    return configured;
++}
++
+ // https://learn.microsoft.com/en-us/windows/win32/sync/using-waitable-timer-objects
+ inline int FrameLimit::timer_sleep(int64_t hundred_ns)
+ {
+@@ -57,7 +84,7 @@ inline int FrameLimit::combined_sleep(int64_t ns)
+ float FrameLimit::targetFps()
+ {
+     auto& state = State::Instance();
+-    auto fpsLimit = Config::Instance()->FramerateLimit.value_or_default();
++    const float fpsLimit = configuredFrameLimitFps();
+ 
+     if (auto fg = state.currentFG; fg != nullptr && fg->IsActive() && !fg->IsPaused() &&
+                                    state.activeFgOutput == FGOutput::XeFG && state.xefgDynamicCapFps > 0.0f &&

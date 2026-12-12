@@ -102,6 +102,7 @@ TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanGetHotkeys(int* outMenuVk, i
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanGetHudHotkeys(int* outHudVk, int* outHudDetailVk);
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanGetXefgHotkey(int* outXefgVk);
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanOnPostPresent();
+TWO_RADEON_NR_VULKAN_B_EXPORT float TwoRadeonNrVulkanFrameLimit();
 TWO_RADEON_NR_VULKAN_B_EXPORT void* TwoRadeonNrVulkanMenuPresent(const void* presentInfo, void* priorWait);
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanMenuRelease(void* device, void* swapchain);
 }

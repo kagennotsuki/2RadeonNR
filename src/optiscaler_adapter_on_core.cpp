@@ -41,6 +41,7 @@ void AmdNrDrawHudOnPresent(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbu
 bool AmdNrWantsGameMenu();
 bool AmdNrSubmitGameMenu(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, HWND window, int hdrMode);
 extern "C" void AmdNrOnPostPresent();
+void AmdNrBindOptiFrameLimit(HMODULE host);
 extern "C" int  AmdNrIsBformSwapChain(void* sc);
 extern "C" void* g_realDispatchFn;
 
@@ -1396,6 +1397,7 @@ extern "C" void InitializeASI() {
     HMODULE caller = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller);
+    AmdNrBindOptiFrameLimit(caller);
     InstallAdapterCore(caller, "InitializeASI", nullptr, nullptr);
 }
 
@@ -1457,6 +1459,7 @@ extern "C" void reframework_plugin_required_version(TwoRadeonNrRfPluginVersion* 
 extern "C" bool reframework_plugin_initialize(const void* param) {
     if (IsNonGameHelperExe()) return true;
     HMODULE hostMod = FindOptiScalerHostModule();
+    AmdNrBindOptiFrameLimit(hostMod);
     IUnknown* rfQueue = nullptr;
     IDXGISwapChain* rfSc = nullptr;
     const bool hasRfD3D12 = TryExtractRfD3D12(param, &rfQueue, &rfSc);

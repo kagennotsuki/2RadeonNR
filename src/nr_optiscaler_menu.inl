@@ -476,7 +476,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         int32_t capMode = std::clamp(g_xefgFpsCapMode.load(std::memory_order_relaxed), 0, 2);
         if (api->Combo && api->Combo("原帧锁帧 (XeFG FPS cap)", &capMode, kFpsCapLabels, 3, nullptr)) {
             g_xefgFpsCapMode.store(capMode, std::memory_order_relaxed);
-            g_gameFpsLimiter.Reset();
+            if (!g_useOptiFrameLimit) g_gameFpsLimiter.Reset();
             Log("菜单(XeFG): FpsCapMode -> %d", capMode);
         }
         if (capMode == 1 && api->Text) {
@@ -497,7 +497,13 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
             }
         }
         if (api->Text) {
-            api->Text("注意: 请勿同时开启本锁帧与 OptiScaler/游戏内锁帧（二选一，避免互相干扰）");
+            if (!g_useOptiFrameLimit) {
+                api->Text("注意: 请勿同时开启本锁帧与 OptiScaler/游戏内锁帧（二选一，避免互相干扰）");
+            } else if (g_optiFrameLimitSetter) {
+                api->Text("由 OptiScaler 执行限速，关闭后恢复 OptiScaler 原设置。");
+            } else {
+                api->Text("原帧锁帧需要配套的 OptiScaler 宿主。");
+            }
         }
 
         // Upstream FakeMichau/dlssg-to-xefg settings

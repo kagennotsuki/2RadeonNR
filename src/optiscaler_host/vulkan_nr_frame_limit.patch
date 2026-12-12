@@ -1,0 +1,118 @@
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+index 6f58f33..383f60d 100644
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -180,7 +180,7 @@ uint32_t CoGpuRrCommandFamily(VkDevice device, VkCommandBuffer command)
+ static void CoGpuForgetRr(VkCommandBuffer cmd)
+ {
+     const auto* callbacks = CoGpuPluginCallbacks();
+-    if (callbacks && callbacks->size >= sizeof(*callbacks) && callbacks->discardRrGuides)
++    if (callbacks && callbacks->size >= offsetof(CoGpuVkPresentCallbacks, frameLimit) && callbacks->discardRrGuides)
+         callbacks->discardRrGuides(cmd);
+ }
+ 
+@@ -458,6 +458,18 @@ static void CoGpuCapture(VkQueue queue, VkPresentInfoKHR& info, bool allowed, Vk
+     }
+ }
+ 
++static float CoGpuFrameLimit(VkSwapchainKHR swapchain)
++{
++    const CoGpuVkPresentCallbacks* callbacks;
++    {
++        std::scoped_lock lock(_coGpuMutex);
++        callbacks = _coGpuCallbacks;
++    }
++    if (callbacks && callbacks->size >= sizeof(*callbacks) && callbacks->frameLimit)
++        return callbacks->frameLimit(swapchain);
++    return 0.0f;
++}
++
+ static void CoGpuResult(VkSwapchainKHR swapchain, VkResult result)
+ {
+     std::scoped_lock lock(_coGpuMutex);
+@@ -1191,7 +1203,7 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
+             const auto hasExtension = [&](const char* name) {
+                 return std::ranges::any_of(extensions, [&](const char* ext) { return std::strcmp(ext, name) == 0; });
+             };
+-            if (callbacks && callbacks->size >= sizeof(*callbacks) && callbacks->recordRrGuides &&
++            if (callbacks && callbacks->size >= offsetof(CoGpuVkPresentCallbacks, frameLimit) && callbacks->recordRrGuides &&
+                 hasExtension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
+                 hasExtension(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME) &&
+                 (requestedApiVersion >= VK_API_VERSION_1_2 || hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)))
+@@ -1445,9 +1457,15 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
+     if (!dxgiBacked)
+         DeferredRelease::Process();
+ 
++    // Query NR only for the game's native present. The base limiter still handles other presents.
++    float nrFps = 0.0f;
++    if (!dxgiBacked && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) &&
++        localPresentInfo.swapchainCount == 1 && localPresentInfo.pSwapchains[0] == _gameSwapchain)
++        nrFps = CoGpuFrameLimit(_gameSwapchain);
++
+     // The limit counts presented frames, the FG output presents its generated frames from the game's present
+-    if (!State::Instance().reflexLimitsFps && !InputCommon::can_limit_fps())
+-        FrameLimit::sleep(fgPresent && fg->IsActive() && !fg->IsPaused());
++    if (nrFps > 0.0f || (!State::Instance().reflexLimitsFps && !InputCommon::can_limit_fps()))
++        FrameLimit::sleep(fgPresent && fg->IsActive() && !fg->IsPaused(), nrFps);
+ 
+     // A changed present mode override needs a new swapchain. Out of date from acquire crashes Enshrouded,
+     // suboptimal after the present doesn't
+diff --git a/OptiScaler/hooks/cogpu_vk_present.h b/OptiScaler/hooks/cogpu_vk_present.h
+index ab5c8ef..dc93d60 100644
+--- a/OptiScaler/hooks/cogpu_vk_present.h
++++ b/OptiScaler/hooks/cogpu_vk_present.h
+@@ -59,6 +59,8 @@ struct TwoRadeonNrVkPresentCallbacks {
+     int (*recordRrGuides)(const TwoRadeonNrVkRrGuides*);
+     void (*finishRrGuides)(VkCommandBuffer command, int capture, bool success);
+     void (*discardRrGuides)(VkCommandBuffer command);
++    // Optional (v5): read the target for the host's native Vulkan present limiter.
++    float (*frameLimit)(VkSwapchainKHR);
+ };
+ 
+ using TwoRadeonNrGetVkPresentCallbacks = const TwoRadeonNrVkPresentCallbacks* (*)();
+diff --git a/OptiScaler/misc/FrameLimit.cpp b/OptiScaler/misc/FrameLimit.cpp
+index 0c750a6..1034aa8 100644
+--- a/OptiScaler/misc/FrameLimit.cpp
++++ b/OptiScaler/misc/FrameLimit.cpp
+@@ -54,10 +54,10 @@ inline int FrameLimit::combined_sleep(int64_t ns)
+     return status;
+ }
+ 
+-float FrameLimit::targetFps()
++float FrameLimit::targetFps(float nrFps)
+ {
+     auto& state = State::Instance();
+-    auto fpsLimit = Config::Instance()->FramerateLimit.value_or_default();
++    const float fpsLimit = nrFps > 0.0f ? nrFps : Config::Instance()->FramerateLimit.value_or_default();
+ 
+     if (auto fg = state.currentFG; fg != nullptr && fg->IsActive() && !fg->IsPaused() &&
+                                    state.activeFgOutput == FGOutput::XeFG && state.xefgDynamicCapFps > 0.0f &&
+@@ -69,9 +69,9 @@ float FrameLimit::targetFps()
+     return fpsLimit;
+ }
+ 
+-void FrameLimit::sleep(bool fgActive)
++void FrameLimit::sleep(bool fgActive, float nrFps)
+ {
+-    if (auto fpsCap = targetFps(); fpsCap > 0.0f)
++    if (auto fpsCap = targetFps(nrFps); fpsCap > 0.0f)
+     {
+         uint64_t min_interval_us = std::clamp((uint64_t) (1'000'000 / fpsCap), 0ULL, 100'000'000ULL);
+ 
+diff --git a/OptiScaler/misc/FrameLimit.h b/OptiScaler/misc/FrameLimit.h
+index 78895f4..c5770c5 100644
+--- a/OptiScaler/misc/FrameLimit.h
++++ b/OptiScaler/misc/FrameLimit.h
+@@ -8,10 +8,10 @@ class FrameLimit
+     static int combined_sleep(int64_t ns);
+ 
+   public:
+-    static void sleep(bool fgActive);
++    static void sleep(bool fgActive, float nrFps = 0.0f);
+ 
+     // The presented frame rate to limit to, 0 = none: the FPS limit, or XeFG's Dynamic MFG target while it runs with
+     // "Use target as cap" when that is lower. Every limiter path (Reflex, XeLL, the low latency outputs, this one)
+     // uses it.
+-    static float targetFps();
++    static float targetFps(float nrFps = 0.0f);
+ };

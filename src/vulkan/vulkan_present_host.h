@@ -59,6 +59,8 @@ struct TwoRadeonNrVkPresentCallbacks {
     int (*recordRrGuides)(const TwoRadeonNrVkRrGuides*);
     void (*finishRrGuides)(VkCommandBuffer command, int capture, bool success);
     void (*discardRrGuides)(VkCommandBuffer command);
+    // Optional (v5): read the target for the host's native Vulkan present limiter.
+    float (*frameLimit)(VkSwapchainKHR);
 };
 
 using TwoRadeonNrGetVkPresentCallbacks = const TwoRadeonNrVkPresentCallbacks* (*)();

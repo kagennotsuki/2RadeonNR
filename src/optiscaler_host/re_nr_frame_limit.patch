@@ -1,5 +1,5 @@
 diff --git a/OptiScaler/misc/FrameLimit.cpp b/OptiScaler/misc/FrameLimit.cpp
-index 192b191..92f271b 100644
+index 192b191..05efbf1 100644
 --- a/OptiScaler/misc/FrameLimit.cpp
 +++ b/OptiScaler/misc/FrameLimit.cpp
 @@ -4,8 +4,35 @@
@@ -22,7 +22,7 @@ index 192b191..92f271b 100644
 +}
 +
 +// Zero releases NR's runtime override. The base configuration is still editable and saved normally.
-+#pragma comment(linker, "/EXPORT:OptiScaler_SetNrFrameLimit,@1067")
++#pragma comment(linker, "/EXPORT:OptiScaler_SetNrFrameLimit,@1454")
 +extern "C" float __cdecl OptiScaler_SetNrFrameLimit(float fps)
 +{
 +    if (!std::isfinite(fps) || (fps != 0.0f && (fps < 20.0f || fps > 120.0f)))

@@ -10,7 +10,7 @@
 
 **支持主 N 副 A 和双 A。** 主卡可用 NVIDIA 或 AMD，副卡使用 AMD，负责 NR 推理和后置 XeFG。
 
-[下载最新版完整安装包](https://github.com/kagennotsuki/2RadeonNR/releases/latest)
+[下载完整版或按需分包](https://github.com/kagennotsuki/2RadeonNR/releases/latest)
 
 ---
 
@@ -31,7 +31,7 @@
 - **主 N 副 A 选卡**。普通 DX12 和 RE 引擎通过 DXCore 补查 DXGI 漏掉的 AMD 硬件，创建设备后核对 LUID。双 A 沿用 DXGI 选卡。Vulkan 需要游戏能枚举到两张显卡。
 - **NR 菜单原帧锁帧**。普通 DX12 使用 RedOtter，Vulkan 使用 OptiScaler 原生 Vulkan Present，RE 引擎使用 OpenNR。按 `Del` 即可切换手动、自动或关闭。关闭后恢复宿主原设置。
 - **日志精简**。停用 BTRACE1 逐帧追踪，保留选卡、XeFG 汇总和锁帧诊断。
-- **单 ZIP 安装**。三条路线已通过隔离安装。主 N 副 A 在普通 DX12 游戏中已通过实测。Vulkan 和 RE 引擎已通过独立交换链限帧测试，开启 XeFG 后的游戏内自动锁帧仍待验收。
+- **完整包与按需分包**。三条路线已通过隔离安装。主 N 副 A 在普通 DX12 游戏中已通过实测。Vulkan 和 RE 引擎已通过独立交换链限帧测试，开启 XeFG 后的游戏内自动锁帧仍待验收。
 
 DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为**实验功能，游戏内未测试**。它们已通过独立探针，v25 安装器未提供这两类安装选项。
 
@@ -98,7 +98,20 @@ DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为
 
 ### 方式 A：图形安装器（推荐）
 
-从[最新发布页](https://github.com/kagennotsuki/2RadeonNR/releases/latest)下载文件名以 `All-Routes.zip` 结尾的安装包，完整解压后运行 `2RadeonNR-Installer.exe`。
+**推荐直接下载[完整包](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-v2026.12.12-pre.1-v25-All-Routes.zip)（578.1 MiB）**，解压后运行 `2RadeonNR-Installer.exe`，三条路线均可安装。
+
+也可以按游戏类型下载分包。将所选 ZIP 解压到**同一文件夹**，合并 `payload` 目录后运行安装器。
+
+| 游戏路线 | 所需分包 |
+| --- | --- |
+| 普通 DX12 或 Vulkan（RedOtter） | 第 1 包 + 第 2 包 |
+| RE 引擎（OpenNR） | 第 1 包 + 第 3 包 |
+
+1. [安装器和通用插件](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-1-Core-and-Installer-v2026.12.12-v25.zip)（198.0 MiB），含跨卡 NR 核心、插件、权重导入工具和 OptiPatcher。
+2. [DX12 与 Vulkan 依赖](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-2-DX12-Vulkan-RedOtter-v2026.12.12-v25.zip)（211.6 MiB），含 RedOtter 和 Vulkan 专用宿主。
+3. [RE 引擎依赖](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-3-RE-Engine-OpenNR-v2026.12.12-v25.zip)（168.5 MiB），含 OpenNR 和 REFramework。
+
+#### 安装步骤
 
 1. 定位游戏主程序（支持扫描与手动选游戏），确认图形接口。
 2. 按所选图形接口选择 **OptiScaler**、**安装 OpenRR** 和 **安装跨卡 NR**。

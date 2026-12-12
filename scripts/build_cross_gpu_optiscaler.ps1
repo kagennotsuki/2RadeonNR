@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Source = (Resolve-Path -LiteralPath $Source).Path
 $revision = 'a1e0e19335c1da2366d12ee2fdb9276daec7d080'
-$patch = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\src\optiscaler_host\cross_gpu_present.patch')).Path
+$patchDir = Join-Path $PSScriptRoot '..\src\optiscaler_host'
 $head = & git -C $Source rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $head -ne $revision) {
     throw "Use an OptiScaler checkout at $revision with its pinned submodules."
@@ -21,12 +21,17 @@ $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuil
     Select-Object -First 1
 if ($LASTEXITCODE -ne 0 -or -not $msbuild) { throw 'Visual Studio MSBuild not found.' }
 
-& git -C $Source apply --reverse --check $patch 2>$null
+$present = Join-Path $patchDir 'cross_gpu_present.patch'
+$limit = Join-Path $patchDir 'vulkan_nr_frame_limit.patch'
+& git -C $Source apply --reverse --check $limit 2>$null
 if ($LASTEXITCODE -ne 0) {
-    & git -C $Source apply --check $patch
-    if ($LASTEXITCODE -ne 0) { throw 'The patch does not match the OptiScaler checkout.' }
-    & git -C $Source apply $patch
-    if ($LASTEXITCODE -ne 0) { throw 'Applying the OptiScaler patch failed.' }
+    & git -C $Source apply --reverse --check $present 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        & git -C $Source apply $present
+        if ($LASTEXITCODE -ne 0) { throw 'Applying the cross-GPU Present patch failed.' }
+    }
+    & git -C $Source apply $limit
+    if ($LASTEXITCODE -ne 0) { throw 'Applying the Vulkan frame limit patch failed.' }
 }
 
 New-Item -ItemType Directory -Path $Out -Force | Out-Null

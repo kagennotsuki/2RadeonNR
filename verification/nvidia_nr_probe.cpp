@@ -113,7 +113,8 @@ static void save(const char* path,const U* p,U w,U h){
     require(file.good(),"Image save failed");
 }
 static std::vector<U> firstNormal;
-static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool capture,float strength=1){
+static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool capture,float strength=1,
+                 ModelPreset preset=ModelPreset::Default,std::vector<U>* sample=nullptr){
     printf("case=%ux%u frames=%u combined=%d\n",w,h,frames,int(combined));
     constexpr auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM;
     constexpr auto dst=D3D12_RESOURCE_STATE_COPY_DEST,src=D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -127,7 +128,9 @@ static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool cap
     for(U i=0;i<4;i++) t[i]=g.make(w,h,formats[i],D3D12_HEAP_TYPE_DEFAULT,dst,i==3);
     Feature f;
     if(session){
-        f=session->make(g.cl.Get(),w,h,Controls{strength});
+        auto start=GetTickCount64();
+        f=session->make(g.cl.Get(),w,h,Controls{strength},preset);
+        printf("preset=%d create_cpu_ms=%llu\n",int(preset),GetTickCount64()-start);
         if(!combined) g.submit();
     }
     U* in=nullptr;
@@ -140,13 +143,16 @@ static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool cap
     UINT64 prev=0;
     U changed=0;
     double totalDiff=0;
+    ULONGLONG started=GetTickCount64();
     for(U frame=0;frame<frames;frame++){
+        // Preset suite: one static segment followed by a matched pan.
+        const U shiftX=sample ? (frame<8 ? 0 : frame-7) : frame;
         for(U y=0;y<h;y++) for(U x=0;x<w;x++){
-            U xx=(x+w-frame%w)%w;
+            U xx=(x+w-shiftX%w)%w;
             original[y*w+x]=0xff000000u|(xx*255/w)|((y*255/h)<<8)|((((xx/48)^(y/48))&1?200u:50u)<<16);
         }
         memcpy(in,original.data(),bytes);
-        if(frame==1) std::fill_n(in+pixels,pixels,0x0000bc00u); // -1 pixel x
+        if(shiftX==1) std::fill_n(in+pixels,pixels,0x0000bc00u); // -1 pixel x
         D3D12_TEXTURE_COPY_LOCATION tex{},buf{};
         buf.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         for(U i=0;i<4;i++){
@@ -186,6 +192,14 @@ static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool cap
             for(U shift=0;shift<24;shift+=8)
                 diff+=abs(int((rgb>>shift)&255)-int((original[i]>>shift)&255));
         }
+        if(sample && (frame==7 || frame+1==frames)){
+            sample->insert(sample->end(),out,out+pixels);
+            printf("preset=%d frame=%u rgb_hash=%016llX\n",int(preset),frame,hash);
+        }
+        if(sample && frame==0){
+            printf("first_frame_with_readback_ms=%llu\n",GetTickCount64()-started);
+            started=GetTickCount64();
+        }
         if(capture && !frame && session) firstNormal.assign(out,out+pixels);
         if(!strength && !frame && firstNormal.size()==pixels){
             U differing=0;
@@ -212,6 +226,7 @@ static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool cap
         prev=hash;
         totalDiff+=double(diff)/(3*pixels);
     }
+    if(sample) printf("steady_cpu_plus_readback_ms=%.2f\n",double(GetTickCount64()-started)/(frames-1));
     upload->Unmap(0,nullptr);
     if(session) session->retire(f);
     printf("changed=%u mean_abs_rgb=%.6f\n",changed,totalDiff/frames);
@@ -253,6 +268,11 @@ static int run(int argc,wchar_t** argv){
         printf("config=%d AMD=%d NVIDIA=%d\n",int(c),matches(c,0x1002,a,b),matches(c,0x10de,a,b));
         return c==Choice::Invalid ? 1 : 0;
     }
+    if(argc==3 && std::wstring(argv[1])==L"--model-check"){
+        const bool dual=hasDualModels(fs::absolute(argv[2])/L"nvngx_dlssnr.dll");
+        puts(dual?"SF dual resource layout detected":"Unknown or missing dual resource layout");
+        return dual?0:1;
+    }
     auto cards=enumerate();
     if(argc==2 && std::wstring(argv[1])==L"--list") return 0;
     std::wstring worker,render,suite=L"smoke";
@@ -269,7 +289,7 @@ static int run(int argc,wchar_t** argv){
         else if(arg==L"--suite") suite=argv[i];
         else throw std::runtime_error("Unknown argument");
     }
-    require(suite==L"shared" || suite==L"smoke" || suite==L"resize" || suite==L"lifetime","Unknown suite");
+    require(suite==L"presets" || suite==L"shared" || suite==L"smoke" || suite==L"resize" || suite==L"lifetime","Unknown suite");
     Card* target=nullptr;
     bool found=render.empty();
     for(auto& c:cards){
@@ -308,7 +328,28 @@ static int run(int argc,wchar_t** argv){
     Session session;
     if(!copy) session.bind(gpu.dev.Get(),runtime,L"cache");
     auto s=copy?nullptr:&session;
-    if(suite==L"smoke" || suite==L"shared"){
+    if(suite==L"presets"){
+        require(s && hasDualModels(fs::absolute(runtime)/L"nvngx_dlssnr.dll"),"Preset suite requires supported SF dual model DLL");
+        constexpr U pixels=1920*1080;
+        std::vector<U> images[6];
+        const int sequence[]={0,1,2,1,0,2};
+        for(int i=0;i<6;++i) test(gpu,s,1920,1080,20,false,false,1,ModelPreset(sequence[i]),&images[i]);
+        auto error=[&](int a,int b,U offset){
+            UINT64 sum=0;
+            for(U i=offset;i<offset+pixels;i++) for(U j=0;j<24;j+=8)
+                sum+=abs(int((images[a][i]>>j)&255)-int((images[b][i]>>j)&255));
+            return double(sum)/(pixels*3);
+        };
+        bool distinct=false;
+        for(U off:{0u,pixels}){
+            double noise=(std::max)({error(0,4,off),error(1,3,off),error(2,5,off)});
+            double ab=(std::min)(error(1,2,off),error(3,5,off));
+            printf("%s RGB_MAE A_B=%.7f repeat_max=%.7f default_B=%.7f default_A=%.7f\n",
+                   off?"moving":"static",ab,noise,error(0,2,off),error(0,1,off));
+            distinct|=ab>3*noise+0.0001;
+        }
+        require(distinct,"A/B inconclusive: no difference above repeat noise");
+    }else if(suite==L"smoke" || suite==L"shared"){
         test(gpu,s,1920,1080,120,false,true);
         test(gpu,s,1920,1080,3,true,false);
         if(s) test(gpu,s,1920,1080,3,false,false,0);

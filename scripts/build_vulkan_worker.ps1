@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $repo = Resolve-Path (Join-Path $PSScriptRoot '..')
 $src  = Join-Path $repo 'src'
 $imgui = Join-Path $repo 'third_party\imgui-1.90.9'
+$minhook = Join-Path $repo 'third_party\minhook'
 $pluginSdk = Join-Path $repo 'third_party\optiscaler-plugin-sdk'
 if (-not $VulkanInclude -or -not (Test-Path -LiteralPath (Join-Path $VulkanInclude 'vulkan\vulkan.h'))) {
     throw 'Pass -VulkanInclude pointing to Vulkan-Headers/include, or set VULKAN_SDK.'
@@ -26,9 +27,18 @@ $incs = @(
     (Join-Path $imgui 'backends'),
     $src,
     (Join-Path $src 'xefg'),
+    (Join-Path $src 'xefg\inc'),
+    (Join-Path $minhook 'include'),
     $pluginSdk,
     $VulkanInclude
 ) | ForEach-Object { "/I`"$_`"" }
+
+$cSrcs = @(
+    (Join-Path $minhook 'src\buffer.c'),
+    (Join-Path $minhook 'src\hook.c'),
+    (Join-Path $minhook 'src\trampoline.c'),
+    (Join-Path $minhook 'src\hde\hde64.c')
+) | ForEach-Object { "`"$_`"" }
 
 $cppSrcs = @(
     (Join-Path $src 'ffx_core_reuse.cpp'),
@@ -54,6 +64,7 @@ $cl = @(
     '/DWIN32 /D_WINDOWS /DNDEBUG /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN',
     '/DTWO_RADEON_NR_VULKAN_WORKER /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release" /DIMGUI_IMPL_VULKAN_NO_PROTOTYPES',
     ($incs -join ' '),
+    ($cSrcs -join ' '),
     ($cppSrcs -join ' '),
     "/Fo`"$Out\\`" /Fd`"$Out\vc.pdb`"",
     '/link',

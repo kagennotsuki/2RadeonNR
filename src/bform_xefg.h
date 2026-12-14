@@ -1,11 +1,24 @@
 #pragma once
-// 2RadeonNR B-Form Post-NR XeFG Engine — powered by ported FakeMichau/dlssg-to-xefg (GPL-3.0)
-// core (XeFG + WaveMatrix int8 WMMA + NetworkPort + ShareFlows + XeFGSplatPadded + HalfInputs + GpuTimer).
-// Loads libxess_fg.dll (1.3.1 / 1.3.4) dynamically at runtime; never bundles proprietary Intel DLLs.
+// 2RadeonNR B-Form Official XeSS-FG SwapChain Engine & Continuity-Only Auto FPS Cap.
+// Architecture:
+//   1. Complete official Intel xefgSwapChain (CreateSwapChainForHwnd, FLIP_DISCARD) + libxell.dll
+//      + non-invasive 2x..6x unlock + woken-up Intel official scheduler (XeFGPacing, GPL-3.0).
+//   2. AMD WaveMatrix + NetworkPort acceleration (wrapped on internal xefgD3D12Execute via MinHook);
+//      automatically bypassed on NVIDIA secondary GPUs so NVIDIA uses pure official shaders.
+//   3. Manual FPS cap + Continuity-Only Closed-Loop Auto FPS Cap (monitors ONLY whether real frames
+//      fed to XeFG are continuous, strictly filtering out fake discontinuities).
+//   4. 9-frame median of primary GPU source arrival period fed into frameRenderTime.
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi1_6.h>
+#include <dxgi1_5.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -14,1099 +27,1188 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <mutex>
 #include <string>
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-#include "vulkan/vulkan_xefg_trace.h"
-#endif
+#include <vector>
+
+#include "MinHook.h"
+#include "nr_identity.h"
 
 #include "xefg/XeFG.h"
+#include "xefg/XeFGPacing.h"
+#include "xefg/Plugin.h"
 #include "xefg/WaveMatrix.h"
 #include "xefg/NetworkPort.h"
 #include "xefg/RealVendor.h"
-#include "xefg/Plugin.h"
 #include "xefg/Timing.h"
-#define TWO_RADEON_NR_SKIP_UTIL_BARRIER
-#include "xefg/Util.h"
-#undef TWO_RADEON_NR_SKIP_UTIL_BARRIER
-#include "xefg/shaders/HalfInputs.h"
 
-namespace TwoRadeonXeFgBridge
-{
-	using LogCallback = void (*)(const char* msg);
-	void SetLogCallback(LogCallback cb);
-	bool GetStatus(Plugin::Status& outStatus);
-	void ClearStatus();
+namespace TwoRadeonXeFgBridge {
+    using LogCallback = void (*)(const char* msg);
+    void SetLogCallback(LogCallback cb);
 }
+
+#include "xefg/inc/xess_fg/xefg_swapchain.h"
+#include "xefg/inc/xess_fg/xefg_swapchain_d3d12.h"
+#include "xefg/inc/xell/xell.h"
+#include "xefg/inc/xell/xell_d3d12.h"
 
 namespace TwoRadeonXeFg {
 
 using Microsoft::WRL::ComPtr;
 
+inline int64_t QpcFreq() {
+    static const int64_t f = [] {
+        LARGE_INTEGER li{};
+        QueryPerformanceFrequency(&li);
+        return li.QuadPart > 0 ? li.QuadPart : 10000000LL;
+    }();
+    return f;
+}
+
+inline int64_t NowQpc() {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline double QpcToSec(int64_t qpc) {
+    return (double)qpc / (double)QpcFreq();
+}
+
+inline double NowSec() {
+    return QpcToSec(NowQpc());
+}
+
 enum class StatusCode : int {
-    Off = 0,
-    Loading,
+    Idle = 0,
     Active,
+    Bypassed1x,
     MissingDll,
-    UnsupportedDll,
     ScrgbGated,
-    UnsupportedFormat,
     InitFailed,
-    ExecFailed,
 };
 
-struct FrameInput {
-    ID3D12Resource* color = nullptr;
-    ID3D12Resource* depth = nullptr;
-    ID3D12Resource* mv = nullptr;
-    uint32_t colorW = 0, colorH = 0;
-    uint32_t depthW = 0, depthH = 0;
-    uint32_t mvW = 0, mvH = 0;
-    float jx = 0.0f, jy = 0.0f;
-    float mvScaleX = 1.0f, mvScaleY = 1.0f; // pixels per MV unit (matching NGX/DLSSG convention)
-    float frameRenderTimeMs = 16.6f;
-};
-
-class Engine {
+// 9-frame median filter of primary GPU's true source arrival period (ms),
+// preventing pacing-wait feedback self-lock in Intel's internal scheduler.
+class SourcePeriodFilter {
 public:
-    static constexpr uint32_t kMaxInterp = 5; // up to 6x (1 real + 5 interpolated)
-    static constexpr uint32_t kOutputSets = 2; // Ping-Pong trays so GenThread and PresentThread never contend
-    static constexpr uint32_t kXeFgOwnFrames = 3; // XeFG native flow-time accuracy up to 4x (3 generated)
+    static constexpr int kWin = 9;
 
-    Engine() = default;
-    ~Engine() { Shutdown(); }
+    void Reset() {
+        lastQpc_ = 0;
+        count_ = 0;
+        pos_ = 0;
+        medianMs_ = 16.667f;
+    }
 
-    Engine(const Engine&) = delete;
-    Engine& operator=(const Engine&) = delete;
+    // Returns median source frame period in milliseconds.
+    float Observe(int64_t srcArrivalQpc, bool discontinuity) {
+        if (srcArrivalQpc <= 0) return medianMs_;
+        if (discontinuity || lastQpc_ <= 0) {
+            lastQpc_ = srcArrivalQpc;
+            return medianMs_;
+        }
+        const double dtMs = (double)(srcArrivalQpc - lastQpc_) * 1000.0 / (double)QpcFreq();
+        lastQpc_ = srcArrivalQpc;
+        // Ignore pauses/stalls (>= 250 ms) or duplicate timestamps (< 1 ms)
+        if (dtMs >= 1.0 && dtMs < 250.0) {
+            ring_[pos_] = (float)dtMs;
+            pos_ = (pos_ + 1) % kWin;
+            if (count_ < kWin) ++count_;
+            float tmp[kWin];
+            for (int i = 0; i < count_; ++i) tmp[i] = ring_[i];
+            std::sort(tmp, tmp + count_);
+            medianMs_ = std::clamp(tmp[count_ / 2], 2.0f, 100.0f);
+        }
+        return medianMs_;
+    }
 
-    void SetLogger(TwoRadeonXeFgBridge::LogCallback fn) {
+    float MedianMs() const { return medianMs_; }
+    double SourceFps() const { return (medianMs_ > 0.5f) ? (1000.0 / (double)medianMs_) : 0.0; }
+
+private:
+    int64_t lastQpc_ = 0;
+    float ring_[kWin]{};
+    int count_ = 0;
+    int pos_ = 0;
+    float medianMs_ = 16.667f;
+};
+
+// Internal hook bridge for wrapping unexported xefgD3D12Execute inside libxess_fg.dll
+// with AMD NetworkPort kernels & GPU timestamp timing.
+namespace Detail {
+using PfnInternalExec = xefgd_result_t(*)(xefgd_handle_t, ID3D12GraphicsCommandList*, const xefgd_exec_params_t*);
+
+inline std::mutex g_hookMtx;
+inline void* g_hookTarget = nullptr;
+inline PfnInternalExec g_origExec = nullptr;
+inline bool g_hookInstalled = false;
+
+inline std::atomic<bool> g_hookActive{false};
+inline std::atomic<int> g_hookPortPath{(int)WaveMatrix::Path::None};
+inline std::atomic<bool> g_hookPaddedSplat{false};
+inline std::atomic<ID3D12Device*> g_hookDev{nullptr};
+inline std::mutex g_timerMtx;
+inline GpuTimer g_hookTimer;
+
+inline xefgd_result_t HookedInternalExec(xefgd_handle_t ctx, ID3D12GraphicsCommandList* cl, const xefgd_exec_params_t* p) {
+    if (!g_hookActive.load(std::memory_order_acquire) || !cl || !p) {
+        return g_origExec(ctx, cl, p);
+    }
+    const auto path = static_cast<WaveMatrix::Path>(g_hookPortPath.load(std::memory_order_relaxed));
+    const bool padded = g_hookPaddedSplat.load(std::memory_order_relaxed);
+    ID3D12Device* dev = g_hookDev.load(std::memory_order_acquire);
+
+    if (p->firstFrameIndex == 0) Timing::RealFrame();
+    const bool doTimer = (dev != nullptr && Timing::Wanted());
+    if (doTimer) {
+        std::lock_guard<std::mutex> lk(g_timerMtx);
+        g_hookTimer.Begin(dev, cl);
+    }
+    if (path != WaveMatrix::Path::None) {
+        NetworkPort::Begin(cl, path, 0.0f, {}, padded);
+    }
+    const xefgd_result_t r = g_origExec(ctx, cl, p);
+    if (path != WaveMatrix::Path::None) {
+        NetworkPort::End();
+    }
+    if (doTimer) {
+        std::lock_guard<std::mutex> lk(g_timerMtx);
+        g_hookTimer.End(cl);
+    }
+    return r;
+}
+
+inline bool EnsureInternalExecHook(void* target) {
+    if (!target) return false;
+    std::lock_guard<std::mutex> lk(g_hookMtx);
+    if (g_hookInstalled && g_hookTarget == target) return true;
+    const MH_STATUS stInit = MH_Initialize();
+    if (stInit != MH_OK && stInit != MH_ERROR_ALREADY_INITIALIZED) return false;
+    if (g_hookInstalled && g_hookTarget && g_hookTarget != target) {
+        MH_DisableHook(g_hookTarget);
+        MH_RemoveHook(g_hookTarget);
+        g_hookInstalled = false;
+        g_hookTarget = nullptr;
+        g_origExec = nullptr;
+    }
+    if (MH_CreateHook(target, reinterpret_cast<void*>(&HookedInternalExec),
+                      reinterpret_cast<void**>(&g_origExec)) != MH_OK) {
+        return false;
+    }
+    if (MH_EnableHook(target) != MH_OK) {
+        MH_RemoveHook(target);
+        g_origExec = nullptr;
+        return false;
+    }
+    g_hookTarget = target;
+    g_hookInstalled = true;
+    return true;
+}
+} // namespace Detail
+
+// Official Intel xefgSwapChain wrapper (owns xefg_swapchain_handle_t + xell_context_handle_t
+// + woken-up XeFGPacing + optional AMD WaveMatrix/NetworkPort hook).
+class OfficialSwapChain {
+public:
+    using LogFn = void (*)(const char*);
+
+    void SetLogger(LogFn fn) {
         logFn_ = fn;
         TwoRadeonXeFgBridge::SetLogCallback(fn);
+        XeFGPacing::SetLogger(fn);
     }
 
+    bool IsReady() const { return fgCtx_ != nullptr && xellCtx_ != nullptr; }
+    bool IsEnabled() const { return enabled_; }
+    uint32_t MaxSupportedInterp() const { return maxSupportedInterp_; }
+    int ActiveMult() const { return enabled_ ? (int)(curNumInterp_ + 1) : 1; }
     StatusCode GetStatus() const { return status_.load(std::memory_order_relaxed); }
+    bool IsNvidiaBypass() const { return nvidiaBypass_; }
+    bool OfficialSchedulerAwake() const { return XeFGPacing::IsOfficialSchedulerActive(); }
+    uint32_t Width() const { return width_; }
+    uint32_t Height() const { return height_; }
+    DXGI_FORMAT Format() const { return format_; }
+    bool InvertedDepth() const { return invertedDepth_; }
 
-    ID3D12Resource* Output(uint32_t setIdx, uint32_t idx) const {
-        return (setIdx < kOutputSets && idx < kMaxInterp) ? outputs_[setIdx][idx].Get() : nullptr;
+    // Checks if user toggled AMD WaveMatrix/NetworkPort options in menu (requires context rebuild).
+    bool NeedsOptionRebuild() const {
+        if (!IsReady() || nvidiaBypass_) return false;
+        const auto wantWm = PickWaveMatrixPath();
+        return (wantWm != activeWmPath_);
     }
 
-    bool IsActive() const {
-        return ctx_ != nullptr && status_.load(std::memory_order_relaxed) == StatusCode::Active;
-    }
-
-    void FormatStatus(char* out, size_t cap, int reqMult) const {
-        if (!out || cap == 0) return;
-        const StatusCode st = status_.load(std::memory_order_relaxed);
-        switch (st) {
-        case StatusCode::Off:
-            snprintf(out, cap, "已关闭");
-            return;
-        case StatusCode::Loading:
-            snprintf(out, cap, "等待首帧初始化 (%dx)", reqMult);
-            return;
-        case StatusCode::MissingDll:
-            snprintf(out, cap, "未找到 libxess_fg.dll (请将 1.3.1/1.3.4 放入 OptiScaler\\)");
-            return;
-        case StatusCode::UnsupportedDll:
-            snprintf(out, cap, "libxess_fg.dll 版本不兼容（需 1.3.1 或 1.3.4）");
-            return;
-        case StatusCode::ScrgbGated:
-            snprintf(out, cap, "scRGB FP16 HDR 自动门控回退 1x（切 HDR10 或 SDR 可用）");
-            return;
-        case StatusCode::UnsupportedFormat:
-            snprintf(out, cap, "输出格式不支持 XeFG，已回退 1x");
-            return;
-        case StatusCode::InitFailed:
-            snprintf(out, cap, "XeFG Init 失败 (err=%d)，已回退 1x", (int)lastErr_.load(std::memory_order_relaxed));
-            return;
-        case StatusCode::ExecFailed:
-            snprintf(out, cap, "XeFG Execute 异常 (err=%d)，已回退 1x", (int)lastErr_.load(std::memory_order_relaxed));
-            return;
-        case StatusCode::Active:
-            break;
-        }
-
-        const auto& lib = XeFG::Library();
-        const char* wmName = "默认着色器";
-        if (curWavePath_ == WaveMatrix::Path::AmdIntrinsics) wmName = "WMMA (AMD)";
-        else if (curWavePath_ == WaveMatrix::Path::LinAlg) wmName = "WMMA (LinAlg)";
-        const auto t = Timing::Get();
-        const auto prog = NetworkPort::Progress();
-        if (prog.total > 0) {
-            snprintf(out, cap, "运行中 %dx | XeFG %u.%u.%u | %s | 核编译 %u/%u",
-                     reqMult, lib.major, lib.minor, lib.patch, wmName, prog.done, prog.total);
-        } else if (t.generated > 0) {
-            snprintf(out, cap, "运行中 %dx | XeFG %u.%u.%u | %s | GPU %.2fms/插帧 (%.2fms/实帧)",
-                     reqMult, lib.major, lib.minor, lib.patch, wmName, t.perGenerated, t.perReal);
-        } else {
-            snprintf(out, cap, "运行中 %dx | XeFG %u.%u.%u | %s%s",
-                     reqMult, lib.major, lib.minor, lib.patch, wmName,
-                     Plugin::options.networkPort ? " + Port" : "");
-        }
-    }
-
-    bool EnsureReady(ID3D12Device* dev, uint32_t outW, uint32_t outH, DXGI_FORMAT fmt, bool depInv) {
-        if (!dev || outW < 64 || outH < 64) return false;
-
-        // scRGB FP16 hard gate (Intel XeFG internal Init returns -4 on RGBA16F)
-        if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS) {
-            if (status_.load(std::memory_order_relaxed) != StatusCode::ScrgbGated) {
-                LogMsg("XeFG: 检测到 scRGB FP16 (fmt=10)，Intel XeFG 底层核心不支持 FP16，自动门控回退 1x 直出（切 HDR10 或 SDR 后生效）");
-            }
-            DestroyContextOnly();
-            status_.store(StatusCode::ScrgbGated, std::memory_order_relaxed);
-            Plugin::Report({ outW, outH, 0, false, false, WaveMatrix::Path::None, true, true });
+    // Initializes official xefgSwapChain on `hwnd` using `queue` + `fac` and outputs proxy IDXGISwapChain3*.
+    // NOTE: Caller owns `outSc3` and MUST release it BEFORE calling Shutdown().
+    bool Init(ID3D12Device* dev,
+              ID3D12CommandQueue* queue,
+              IDXGIFactory2* fac,
+              HWND hwnd,
+              uint32_t width,
+              uint32_t height,
+              DXGI_FORMAT fmt,
+              DXGI_COLOR_SPACE_TYPE cs,
+              bool allowTearing,
+              bool invertedDepth,
+              bool isNvidia,
+              ComPtr<IDXGISwapChain3>& outSc3,
+              UINT& outResizeFlags,
+              UINT& outBufCount) {
+        Shutdown();
+        outSc3.Reset();
+        if (!dev || !queue || !fac || !hwnd || width < 64 || height < 64) {
+            status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
             return false;
         }
-
-        const DXGI_FORMAT typedFmt = TypedFormat(fmt);
-        if (typedFmt != DXGI_FORMAT_R8G8B8A8_UNORM &&
-            typedFmt != DXGI_FORMAT_B8G8R8A8_UNORM &&
-            typedFmt != DXGI_FORMAT_R10G10B10A2_UNORM) {
-            DestroyContextOnly();
-            status_.store(StatusCode::UnsupportedFormat, std::memory_order_relaxed);
-            Plugin::Report({ outW, outH, 0, false, false, WaveMatrix::Path::None, true, false });
+        if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            EmitLog("XeFG: scRGB FP16 暂不支持官方 XeFG 交换链，自动保持 1x 直出");
+            status_.store(StatusCode::ScrgbGated, std::memory_order_relaxed);
             return false;
         }
 
         if (!XeFG::Load()) {
-            const auto st = XeFG::State();
-            status_.store(st == XeFG::LoadState::Failed ? StatusCode::MissingDll : StatusCode::UnsupportedDll,
-                          std::memory_order_relaxed);
+            EmitLog("XeFG: 未找到兼容的 libxess_fg.dll (需要 1.3.x)");
+            status_.store(StatusCode::MissingDll, std::memory_order_relaxed);
+            return false;
+        }
+        HMODULE fgMod = XeFG::Module();
+        if (!fgMod || !BindFgExports(fgMod)) {
+            EmitLog("XeFG: libxess_fg.dll 缺少官方 xefgSwapChain 导出函数");
+            status_.store(StatusCode::MissingDll, std::memory_order_relaxed);
+            return false;
+        }
+        if (!LoadAndBindXeLL()) {
+            EmitLog("XeFG: 未找到兼容的 libxell.dll（官方 XeFG 交换链必需）");
+            status_.store(StatusCode::MissingDll, std::memory_order_relaxed);
             return false;
         }
 
-        // Probe device WMMA / XMX capabilities once per device
-        if (probedDev_ != dev) {
-            probedDev_ = dev;
-            wmSupport_ = WaveMatrix::Prepare(dev);
-            Plugin::amdIntrinsics = wmSupport_.amdIntrinsics ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported;
-            Plugin::linAlg = wmSupport_.linAlg ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported;
-            Plugin::cooperativeMatrices = Plugin::Xmx::Unsupported;
-            Plugin::vulkan = false;
-            Plugin::hudlessProvided = false;
+        // Create XeLL context; minimumIntervalUs MUST be 0 on secondary GPU!
+        // (Non-zero minimumIntervalUs makes XeLL+XeFG divide source FPS by multiplier.)
+        xell_result_t lr = xell_.createContext(dev, &xellCtx_);
+        if (lr != XELL_RESULT_SUCCESS || !xellCtx_) {
+            EmitLog("XeFG: xellD3D12CreateContext 失败 (%d)", (int)lr);
+            status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
+            return false;
+        }
+        xell_sleep_params_t sleepParams{};
+        sleepParams.bLowLatencyMode = 1;
+        sleepParams.minimumIntervalUs = 0;
+        sleepParams.bLowLatencyBoost = 0;
+        xell_.setSleepMode(xellCtx_, &sleepParams);
 
-            const int32_t autoModel = XeFG::AutoModel(dev);
-            xmxSupported_ = (autoModel == 17);
-            Plugin::xmx = xmxSupported_ ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported;
-
-            char capBuf[192];
-            snprintf(capBuf, sizeof(capBuf), "XeFG: 设备能力 AMD-WMMA=%d LinAlg=%d XMX=%d (Layout=%d)",
-                     (int)wmSupport_.amdIntrinsics, (int)wmSupport_.linAlg,
-                     (int)xmxSupported_, (int)WaveMatrix::Layout());
-            LogMsg(capBuf);
+        // Step 1 of non-invasive 2x..6x unlock: declare app version to AIL if exported
+        xefg_swapchain_version_t ver{};
+        if (fg_.getVersion && fg_.getVersion(&ver) == XEFG_SWAPCHAIN_RESULT_SUCCESS && fg_.ailSetAppVersion) {
+            fg_.ailSetAppVersion(ver);
         }
 
-        const bool wantXmx = xmxSupported_ && Plugin::options.xmxNetwork.load(std::memory_order_relaxed);
-        const WaveMatrix::Path wantWave = PickWavePath(wantXmx);
+        // Wake Intel's own internal software scheduler (0x21EE30 / 0x224B30) on 1.3.1.78
+        XeFGPacing::Install(reinterpret_cast<uint8_t*>(fgMod));
 
-        if (ctx_ && dev_ == dev && curW_ == outW && curH_ == outH &&
-            curFmt_ == typedFmt && curDepInv_ == depInv &&
-            curWavePath_ == wantWave && curXmx_ == wantXmx) {
+        // NVIDIA vs AMD acceleration guard
+        nvidiaBypass_ = isNvidia;
+        activeWmPath_ = WaveMatrix::Path::None;
+        if (isNvidia) {
+            Plugin::amdIntrinsics.store(Plugin::Xmx::Unsupported, std::memory_order_relaxed);
+            Plugin::linAlg.store(Plugin::Xmx::Unsupported, std::memory_order_relaxed);
+            WaveMatrix::Use(WaveMatrix::Path::None, 0, 0);
+            EmitLog("XeFG: N 卡副卡后端，已自动跳过 AMD 波矩阵/网络核心加速，使用 Intel 官方原生路径");
+        } else {
+            const WaveMatrix::Support sup = WaveMatrix::Prepare(dev);
+            Plugin::amdIntrinsics.store(sup.amdIntrinsics ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported,
+                                        std::memory_order_relaxed);
+            Plugin::linAlg.store(sup.linAlg ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported,
+                                 std::memory_order_relaxed);
+            activeWmPath_ = PickWaveMatrixPath();
+            WaveMatrix::Use(activeWmPath_, width, height);
+            EmitLog("XeFG: AMD 副卡加速检测 amdWm=%d linAlg=%d activePath=%d netPort=%d",
+                    sup.amdIntrinsics ? 1 : 0, sup.linAlg ? 1 : 0, (int)activeWmPath_,
+                    Plugin::options.networkPort.load(std::memory_order_relaxed) ? 1 : 0);
+        }
+
+        // Detect whether worker GPU is Intel (0x8086); all non-Intel GPUs (AMD and NVIDIA) require
+        // OverrideModel(18) so libxess_fg.dll 1.3.1 does not remap default model 18 -> missing model 16 (-4)
+        // when maxInterpolatedFrames > 1. Model 18 is Intel's official generic DP4a network (no AMD intrinsics).
+        bool isIntelGpu = false;
+        if (!isNvidia) {
+            const auto trueIds = NrIdentity::queryDeviceIds(dev->GetAdapterLuid());
+            if (trueIds.known) {
+                isIntelGpu = (trueIds.vendorId == 0x8086u);
+            } else {
+                ComPtr<IDXGIFactory4> facLuid;
+                ComPtr<IDXGIAdapter1> adLuid;
+                if (SUCCEEDED(fac->QueryInterface(IID_PPV_ARGS(&facLuid))) && facLuid &&
+                    SUCCEEDED(facLuid->EnumAdapterByLuid(dev->GetAdapterLuid(), IID_PPV_ARGS(&adLuid))) && adLuid) {
+                    DXGI_ADAPTER_DESC1 adDesc{};
+                    if (SUCCEEDED(adLuid->GetDesc1(&adDesc)) && adDesc.VendorId == 0x8086) {
+                        isIntelGpu = true;
+                    }
+                }
+            }
+        }
+
+        // Helper to (re)create a clean fgCtx_ with logging callback, 2x..6x unlock, Model 18 override, and XeLL bound.
+        auto prepareFgContext = [&]() -> bool {
+            if (fgCtx_) {
+                if (fg_.setEnabled) fg_.setEnabled(fgCtx_, 0);
+                if (fg_.destroy) fg_.destroy(fgCtx_);
+                fgCtx_ = nullptr;
+            }
+            xefg_swapchain_result_t frLoc = XEFG_SWAPCHAIN_RESULT_ERROR_UNKNOWN;
+            if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
+                RealVendor::Scope rv(dev);
+                frLoc = fg_.createContext(dev, &fgCtx_);
+            } else {
+                frLoc = fg_.createContext(dev, &fgCtx_);
+            }
+            if (frLoc != XEFG_SWAPCHAIN_RESULT_SUCCESS || !fgCtx_) {
+                EmitLog("XeFG: xefgSwapChainD3D12CreateContext 失败 (%d)", (int)frLoc);
+                return false;
+            }
+            if (fg_.setLoggingCallback) {
+                fg_.setLoggingCallback(fgCtx_, XEFG_SWAPCHAIN_LOGGING_LEVEL_WARNING, &OnXeFgSdkLog, this);
+            }
+            // Step 2 of non-invasive 2x..6x unlock: MUST happen AFTER CreateContext
+            // (CreateContext resets XefgSettings.maxFrames back to 1 on non-Intel GPUs).
+            XeFG::SetMaxInterpolatedFrames(5);
+            if (!isIntelGpu) {
+                // Model 18 is Intel's built-in generic DP4a network for all non-Intel GPUs (AMD & NVIDIA).
+                // Without OverrideModel(18), libxess_fg 1.3.1 remaps 18 -> non-existent model 16 and returns -4.
+                XeFG::OverrideModel(18);
+            }
+            // Attach XeLL latency reduction (mandatory for official xefgSwapChain)
+            frLoc = fg_.setLatencyReduction(fgCtx_, xellCtx_);
+            if (frLoc != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                EmitLog("XeFG: xefgSwapChainSetLatencyReduction 失败 (%d)", (int)frLoc);
+                return false;
+            }
             return true;
-        }
+        };
 
-        DestroyContextOnly();
-        status_.store(StatusCode::Loading, std::memory_order_relaxed);
-
-        XeFG::SetMaxInterpolatedFrames(kMaxInterp);
-        XeFG::OverrideModel(wantXmx ? 17 : 18);
-        WaveMatrix::Use(wantWave, outW, outH);
-
-        xefgd_handle_t newCtx = nullptr;
-        {
-            RealVendor::Scope vendorScope(dev);
-            xefgd_result_t r = XeFG::CreateContext(dev, &newCtx);
-            if (r != XEFGD_RESULT_SUCCESS || !newCtx) {
-                lastErr_.store(r, std::memory_order_relaxed);
-                status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
-                char msg[160];
-                snprintf(msg, sizeof(msg), "XeFG: CreateContext 失败 r=%d", (int)r);
-                LogMsg(msg);
-                return false;
-            }
-            XeFG::SetLoggingCallback(newCtx, XEFGD_LOGGING_LEVEL_WARNING, &Engine::LibLogCallback);
-
-            xefgd_init_params_t ip{};
-            ip.outputResolution = { outW, outH };
-            ip.backBufferFormat = (uint32_t)typedFmt;
-            ip.initFlags = depInv ? XEFGD_INIT_FLAG_INVERTED_DEPTH : XEFGD_INIT_FLAG_NONE;
-            ip.maxInterpolatedFrames = kMaxInterp;
-            ip.creationNodeMask = 1;
-            ip.visibleNodeMask = 1;
-            ip.uiMode = XEFGD_UI_MODE_AUTO;
-
-            r = XeFG::Init(newCtx, ip);
-            if (r != XEFGD_RESULT_SUCCESS) {
-                XeFG::Destroy(newCtx);
-                lastErr_.store(r, std::memory_order_relaxed);
-                status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
-                char msg[160];
-                snprintf(msg, sizeof(msg), "XeFG: Init 失败 r=%d (%ux%u fmt=%d)", (int)r, outW, outH, (int)typedFmt);
-                LogMsg(msg);
-                return false;
-            }
-        }
-
-        if (!CreateOutputTextures(dev, outW, outH, typedFmt)) {
-            XeFG::Destroy(newCtx);
+        if (!prepareFgContext()) {
+            Shutdown();
             status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
             return false;
         }
 
-        ctx_ = newCtx;
-        dev_ = dev;
-        curW_ = outW;
-        curH_ = outH;
-        curFmt_ = typedFmt;
-        curDepInv_ = depInv;
-        curWavePath_ = wantWave;
-        curXmx_ = wantXmx;
-        status_.store(StatusCode::Active, std::memory_order_relaxed);
+        // Query max supported interpolations
+        xefg_swapchain_properties_t props{};
+        maxSupportedInterp_ = 1;
+        if (fg_.getProperties && fg_.getProperties(fgCtx_, &props) == XEFG_SWAPCHAIN_RESULT_SUCCESS &&
+            props.maxSupportedInterpolations >= 1) {
+            maxSupportedInterp_ = (std::min)(5u, props.maxSupportedInterpolations);
+        }
+
+        // Create proxy swapchain while bypassing OptiScaler's DxgiFactory_Hooks::CreateSwapChainForHwnd
+        // (Util::IsOverlaySwapchain skips any swapchain created with width < 100 || height < 100):
+        //   Path 1: InitFromSwapChainDesc(64x64) -> GetSwapChainPtr -> ResizeBuffers(width, height)
+        //   Path 2: CreateSwapChainForHwnd(64x64) -> ResizeBuffers(width, height) -> InitFromSwapChain (keep appSc_ alive)
+        //   Path 3: Direct InitFromSwapChainDesc(width, height)
+        const UINT tryFlags[2] = { allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u, 0u };
+        const int flagAttempts = allowTearing ? 2 : 1;
+        UINT chosenFlags = 0;
+        const UINT bufCount = 3;
+        bool initOk = false;
+        ComPtr<IDXGISwapChain3> sc3;
+        xefg_swapchain_result_t fr = XEFG_SWAPCHAIN_RESULT_ERROR_UNKNOWN;
+
+        for (int attempt = 0; attempt < flagAttempts && !initOk; ++attempt) {
+            if (attempt > 0 && !prepareFgContext()) break;
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            sd.Width = width;
+            sd.Height = height;
+            sd.Format = fmt;
+            sd.SampleDesc.Count = 1;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.BufferCount = bufCount;
+            sd.Scaling = DXGI_SCALING_STRETCH;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            sd.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+            sd.Flags = tryFlags[attempt];
+
+            // Path 1: 64x64 InitFromSwapChainDesc -> ResizeBuffers(width, height)
+            if (fg_.initFromSwapChainDesc) {
+                DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
+                sdSmall.Width = 64;
+                sdSmall.Height = 64;
+                xefg_swapchain_d3d12_init_params_t ip{};
+                ip.maxInterpolatedFrames = maxSupportedInterp_;
+                ip.initFlags = invertedDepth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : XEFG_SWAPCHAIN_INIT_FLAG_NONE;
+                ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+
+                if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
+                    RealVendor::Scope rv(dev);
+                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sdSmall, nullptr, queue, fac, &ip);
+                } else {
+                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sdSmall, nullptr, queue, fac, &ip);
+                }
+                if (fr == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                    ComPtr<IDXGISwapChain3> scTmp;
+                    if (fg_.getSwapChainPtr(fgCtx_, IID_PPV_ARGS(&scTmp)) == XEFG_SWAPCHAIN_RESULT_SUCCESS && scTmp) {
+                        const HRESULT hrRes = scTmp->ResizeBuffers(bufCount, width, height, fmt, sd.Flags);
+                        if (SUCCEEDED(hrRes)) {
+                            sc3 = scTmp;
+                            chosenFlags = sd.Flags;
+                            initOk = true;
+                            EmitLog("XeFG: 通过 64x64->%ux%u InitFromSwapChainDesc+ResizeBuffers 绕过宿主包装成功 (flags=0x%X)",
+                                    width, height, sd.Flags);
+                            break;
+                        }
+                        EmitLog("XeFG: 64x64->%ux%u ResizeBuffers 失败 hr=0x%08X", width, height, (unsigned)hrRes);
+                        scTmp.Reset();
+                    }
+                    // Context was already initialized with 64x64; recreate clean fgCtx_ before trying next path
+                    if (!prepareFgContext()) break;
+                } else {
+                    EmitLog("XeFG: 64x64 InitFromSwapChainDesc 返回 %d，重建上下文后改试 InitFromSwapChain", (int)fr);
+                    // Failed InitFromSwapChainDesc may leave an internal swapchain bound to hwnd; destroy & recreate fgCtx_
+                    if (!prepareFgContext()) break;
+                }
+            }
+
+            // Path 2: 64x64 raw swapchain -> ResizeBuffers(width, height) -> InitFromSwapChain (keep appSc_ alive!)
+            if (!initOk && fg_.initFromSwapChain) {
+                DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
+                sdSmall.Width = 64;
+                sdSmall.Height = 64;
+                ComPtr<IDXGISwapChain1> rawSc1;
+                ComPtr<IDXGISwapChain3> rawSc3;
+                HRESULT hrSmall = fac->CreateSwapChainForHwnd(queue, hwnd, &sdSmall, nullptr, nullptr, &rawSc1);
+                if (FAILED(hrSmall) || !rawSc1 || FAILED(rawSc1.As(&rawSc3)) || !rawSc3) {
+                    EmitLog("XeFG: Path2 64x64 CreateSwapChainForHwnd 失败 (flags=0x%X hr=0x%08X)", sd.Flags, (unsigned)hrSmall);
+                } else {
+                    HRESULT hrRes = rawSc3->ResizeBuffers(bufCount, width, height, fmt, sd.Flags);
+                    if (FAILED(hrRes)) {
+                        EmitLog("XeFG: Path2 64x64->%ux%u ResizeBuffers 失败 (flags=0x%X hr=0x%08X)",
+                                width, height, sd.Flags, (unsigned)hrRes);
+                    } else {
+                        rawSc3->SetColorSpace1(cs);
+                        xefg_swapchain_d3d12_init_params_t ip{};
+                        ip.pApplicationSwapChain = rawSc3.Get();
+                        ip.maxInterpolatedFrames = maxSupportedInterp_;
+                        ip.initFlags = invertedDepth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : XEFG_SWAPCHAIN_INIT_FLAG_NONE;
+                        ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+
+                        if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
+                            RealVendor::Scope rv(dev);
+                            fr = fg_.initFromSwapChain(fgCtx_, queue, &ip);
+                        } else {
+                            fr = fg_.initFromSwapChain(fgCtx_, queue, &ip);
+                        }
+                        if (fr == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                            appSc_ = rawSc3; // keep alive until after xefgSwapChainDestroy!
+                            chosenFlags = sd.Flags;
+                            initOk = true;
+                            EmitLog("XeFG: 通过 64x64->%ux%u InitFromSwapChain 绕过宿主包装成功 (flags=0x%X)",
+                                    width, height, sd.Flags);
+                            break;
+                        } else {
+                            EmitLog("XeFG: InitFromSwapChain 失败 (flags=0x%X hr=%d)", sd.Flags, (int)fr);
+                            rawSc3.Reset();
+                            rawSc1.Reset();
+                            if (!prepareFgContext()) break;
+                        }
+                    }
+                }
+            }
+
+            // Path 3: Direct InitFromSwapChainDesc
+            if (!initOk && fg_.initFromSwapChainDesc) {
+                xefg_swapchain_d3d12_init_params_t ip{};
+                ip.maxInterpolatedFrames = maxSupportedInterp_;
+                ip.initFlags = invertedDepth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : XEFG_SWAPCHAIN_INIT_FLAG_NONE;
+                ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+
+                if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
+                    RealVendor::Scope rv(dev);
+                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sd, nullptr, queue, fac, &ip);
+                } else {
+                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sd, nullptr, queue, fac, &ip);
+                }
+                if (fr == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                    chosenFlags = sd.Flags;
+                    initOk = true;
+                } else {
+                    EmitLog("XeFG: InitFromSwapChainDesc 失败 (flags=0x%X maxInterp=%u hr=%d)",
+                            sd.Flags, ip.maxInterpolatedFrames, (int)fr);
+                }
+            }
+        }
+        if (!initOk) {
+            Shutdown();
+            status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
+            return false;
+        }
+
+        // Retrieve proxy IDXGISwapChain3* (if not already obtained in Path 1)
+        if (!sc3) {
+            fr = fg_.getSwapChainPtr(fgCtx_, IID_PPV_ARGS(&sc3));
+            if (fr != XEFG_SWAPCHAIN_RESULT_SUCCESS || !sc3) {
+                EmitLog("XeFG: GetSwapChainPtr 失败 (%d)", (int)fr);
+                Shutdown();
+                status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
+                return false;
+            }
+        }
+
+        if (fmt != DXGI_FORMAT_B8G8R8A8_UNORM) {
+            const HRESULT hrCs = sc3->SetColorSpace1(cs);
+            if (FAILED(hrCs)) {
+                EmitLog("XeFG: 官方交换链 SetColorSpace1(%d) 返回 0x%08X", (int)cs, (unsigned)hrCs);
+            }
+        } else {
+            sc3->SetColorSpace1(cs);
+        }
+
+        // Start disabled (1x); leave curNumInterp_=0 so first ApplyRuntimeOptions ALWAYS calls SetNumInterpolatedFrames
+        fg_.setEnabled(fgCtx_, 0);
+        enabled_ = false;
+        curNumInterp_ = 0;
+        width_ = width;
+        height_ = height;
+        format_ = fmt;
+        invertedDepth_ = invertedDepth;
+        presentId_ = 0;
+        lastFgResult_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        lastFramesPresented_ = 1;
+        periodFilter_.Reset();
+
+        // Install internal Execute MinHook for AMD NetworkPort + GPU Timing
+        if (void* execAddr = XeFG::InternalExecuteAddress()) {
+            const bool hooked = Detail::EnsureInternalExecHook(execAddr);
+            const bool wantPort = !isNvidia && activeWmPath_ != WaveMatrix::Path::None &&
+                                  Plugin::options.networkPort.load(std::memory_order_relaxed);
+            Detail::g_hookPortPath.store((int)(wantPort ? activeWmPath_ : WaveMatrix::Path::None),
+                                         std::memory_order_relaxed);
+            Detail::g_hookPaddedSplat.store(false, std::memory_order_relaxed);
+            Detail::g_hookDev.store(dev, std::memory_order_release);
+            Detail::g_hookActive.store(hooked, std::memory_order_release);
+            if (!isNvidia) {
+                EmitLog("XeFG: 内部执行挂钩 %s (NetworkPort=%s)",
+                        hooked ? "已就绪" : "跳过", wantPort ? "开启" : "关闭");
+            }
+        }
+
+        outSc3 = sc3;
+        outResizeFlags = chosenFlags;
+        outBufCount = bufCount;
+        status_.store(StatusCode::Bypassed1x, std::memory_order_relaxed);
 
         const auto& lib = XeFG::Library();
-        char msg[224];
-        snprintf(msg, sizeof(msg), "XeFG: 上下文就绪 %ux%u fmt=%d depInv=%d maxInterp=%u WMMA=%d Port=%d (DLL %u.%u.%u)",
-                 outW, outH, (int)typedFmt, (int)depInv, kMaxInterp,
-                 (int)wantWave, (int)Plugin::options.networkPort.load(),
-                 lib.major, lib.minor, lib.patch);
-        LogMsg(msg);
+        EmitLog("XeFG: 官方交换链初始化成功 %ux%u fmt=%d max=%ux | DLL %u.%u.%u | 官方发牌器=%s | 加速=%s",
+                width_, height_, (int)fmt, maxSupportedInterp_ + 1,
+                lib.major, lib.minor, lib.patch,
+                XeFGPacing::IsOfficialSchedulerActive() ? "已唤醒" : "默认",
+                nvidiaBypass_ ? "N卡跳过" : (activeWmPath_ != WaveMatrix::Path::None ? "AMD波矩阵" : "原版"));
         return true;
     }
 
-    // Generates a single interpolated frame `frameIndex` (1..numInterp) into outputs_[setIdx][frameIndex - 1].
-    bool RecordInterpolateOne(ID3D12GraphicsCommandList* cl,
-                              const FrameInput& prev, const FrameInput& next,
-                              uint32_t setIdx, uint32_t frameIndex, uint32_t numInterp, bool resetHistory) {
-        if (!ctx_ || !cl || setIdx >= kOutputSets || numInterp == 0 || numInterp > kMaxInterp ||
-            frameIndex == 0 || frameIndex > numInterp) {
-            return false;
-        }
-        if (!prev.color || !next.color || !prev.depth || !next.depth || !prev.mv || !next.mv) {
-            return false;
+    // Hot-switches multiplier (0/1 = 1x bypass, 2..6 = 2x..6x) and live options without rebuilding swapchain.
+    void ApplyRuntimeOptions(int mult, bool debugLines) {
+        if (!IsReady()) return;
+
+        // Live debug lines toggle
+        if (debugLines != lastDebugLines_) {
+            XeFG::SetDebugLines(debugLines);
+            lastDebugLines_ = debugLines;
         }
 
-        const uint32_t prevGW = (std::min)(prev.depthW, prev.mvW);
-        const uint32_t prevGH = (std::min)(prev.depthH, prev.mvH);
-        const uint32_t nextGW = (std::min)(next.depthW, next.mvW);
-        const uint32_t nextGH = (std::min)(next.depthH, next.mvH);
-        if (prevGW == 0 || prevGH == 0 || nextGW == 0 || nextGH == 0) return false;
-
-        if (frameIndex == 1) {
-            Timing::RealFrame();
-            DeferredDestroy::Collect();
-            XeFG::SetDebugLines(Plugin::options.debugLines.load(std::memory_order_relaxed));
+        // Live NetworkPort toggle on AMD (no rebuild required!)
+        if (!nvidiaBypass_ && activeWmPath_ != WaveMatrix::Path::None) {
+            const bool wantPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
+            Detail::g_hookPortPath.store((int)(wantPort ? activeWmPath_ : WaveMatrix::Path::None),
+                                         std::memory_order_relaxed);
         }
 
-        // Check HalfInputs usability (only when depth/mv are full output size)
-        const bool halfUsable = (nextGW >= curW_ && nextGH >= curH_ && prevGW >= curW_ && prevGH >= curH_);
-        Plugin::halfInputsUsable.store(halfUsable, std::memory_order_relaxed);
-        const bool doHalf = halfUsable && Plugin::options.halfInputs.load(std::memory_order_relaxed);
-
-        ID3D12Resource* usePrevDepth = prev.depth;
-        ID3D12Resource* usePrevMv    = prev.mv;
-        ID3D12Resource* useNextDepth = next.depth;
-        ID3D12Resource* useNextMv    = next.mv;
-        uint32_t usePrevGW = prevGW, usePrevGH = prevGH;
-        uint32_t useNextGW = nextGW, useNextGH = nextGH;
-        float prevMvScaleX = prev.mvScaleX, prevMvScaleY = prev.mvScaleY;
-        float nextMvScaleX = next.mvScaleX, nextMvScaleY = next.mvScaleY;
-        bool halved = false;
-
-        if (doHalf) {
-            if (frameIndex == 1) {
-                halfValid_ = RunHalfInputs(cl, prev.depth, prev.mv, prevGW, prevGH, 0) &&
-                             RunHalfInputs(cl, next.depth, next.mv, nextGW, nextGH, 1);
+        if (mult < 2) {
+            if (enabled_) {
+                fg_.setEnabled(fgCtx_, 0);
+                enabled_ = false;
+                EmitLog("XeFG: 已即时切换至 1x 原生直出");
             }
-            if (halfValid_) {
-                halved = true;
-                usePrevDepth = halfDepth_[0].Get();
-                usePrevMv    = halfMv_[0].Get();
-                useNextDepth = halfDepth_[1].Get();
-                useNextMv    = halfMv_[1].Get();
-                usePrevGW = (prevGW + 1) / 2; usePrevGH = (prevGH + 1) / 2;
-                useNextGW = (nextGW + 1) / 2; useNextGH = (nextGH + 1) / 2;
-                prevMvScaleX *= (float)usePrevGW / (float)prevGW;
-                prevMvScaleY *= (float)usePrevGH / (float)prevGH;
-                nextMvScaleX *= (float)useNextGW / (float)nextGW;
-                nextMvScaleY *= (float)useNextGH / (float)nextGH;
+            status_.store(StatusCode::Bypassed1x, std::memory_order_relaxed);
+            return;
+        }
+
+        const uint32_t wantInterp = std::clamp<uint32_t>((uint32_t)(mult - 1), 1u, maxSupportedInterp_);
+        if (wantInterp != curNumInterp_ && fg_.setNumInterpolatedFrames) {
+            const xefg_swapchain_result_t r = fg_.setNumInterpolatedFrames(fgCtx_, wantInterp);
+            if (r == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                curNumInterp_ = wantInterp;
+                EmitLog("XeFG: 已即时切换倍率 -> %ux (%u 张插帧)", wantInterp + 1, wantInterp);
+            } else {
+                EmitLog("XeFG: SetNumInterpolatedFrames(%u) 失败 (%d)", wantInterp, (int)r);
             }
-        } else {
-            halfValid_ = false;
         }
-
-        const bool smallInputs = (useNextGW < curW_ && useNextGH < curH_);
-        const bool paddedSplat = halved || smallInputs;
-
-        auto fillFrame = [&](const FrameInput& src, ID3D12Resource* dep, ID3D12Resource* mv,
-                             uint32_t gw, uint32_t gh, float mvSx, float mvSy, bool rst, xefgd_frame_t& dst) {
-            dst = {};
-            dst.backBuffer = { src.color, {0, 0}, {src.colorW, src.colorH} };
-            dst.depth = { dep, {0, 0}, {gw, gh} };
-            dst.motionVectors = { mv, {0, 0}, {gw, gh} };
-            dst.outputResolution[0] = (float)curW_;
-            dst.outputResolution[1] = (float)curH_;
-            dst.jitterOffset[0] = std::isfinite(src.jx) ? src.jx : 0.0f;
-            dst.jitterOffset[1] = std::isfinite(src.jy) ? src.jy : 0.0f;
-            dst.motionVectorScale[0] = (std::isfinite(mvSx) && fabsf(mvSx) > 1e-6f) ? mvSx : 1.0f;
-            dst.motionVectorScale[1] = (std::isfinite(mvSy) && fabsf(mvSy) > 1e-6f) ? mvSy : 1.0f;
-            dst.resetHistory = rst ? 1u : 0u;
-            dst.frameRenderTime = (src.frameRenderTimeMs > 0.1f && src.frameRenderTimeMs < 500.0f)
-                ? src.frameRenderTimeMs : 16.6f;
-        };
-
-        xefgd_exec_params_t ep{};
-        fillFrame(prev, usePrevDepth, usePrevMv, usePrevGW, usePrevGH, prevMvScaleX, prevMvScaleY, false, ep.prev);
-        fillFrame(next, useNextDepth, useNextMv, useNextGW, useNextGH, nextMvScaleX, nextMvScaleY, resetHistory, ep.next);
-        ep.ppOutputs = outPtrs_[setIdx];
-        ep.pOutputBases = outBases_[setIdx];
-        ep.numInterpolatedFrames = (uint8_t)numInterp;
-        ep.firstFrameIndex = frameIndex - 1;
-        ep.frameCount = 1;
-
-        // Deduplicated transitions COMMON -> NON_PIXEL_SHADER_RESOURCE (half textures are already in SRV)
-        ID3D12Resource* uniqueIn[6] = {};
-        int uniqueCount = 0;
-        auto addUnique = [&](ID3D12Resource* r) {
-            if (!r) return;
-            for (int i = 0; i < uniqueCount; ++i) if (uniqueIn[i] == r) return;
-            uniqueIn[uniqueCount++] = r;
-        };
-        addUnique(prev.color); addUnique(next.color);
-        if (!halved) {
-            addUnique(prev.depth); addUnique(next.depth);
-            addUnique(prev.mv);    addUnique(next.mv);
-        }
-
-        D3D12_RESOURCE_BARRIER bars[6]{};
-        for (int i = 0; i < uniqueCount; ++i) {
-            bars[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            bars[i].Transition.pResource = uniqueIn[i];
-            bars[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            bars[i].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-            bars[i].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        }
-        cl->ResourceBarrier((UINT)uniqueCount, bars);
-
-        // Upstream NetworkPort + ShareFlows + GpuTimer orchestration (matching FrameGenerator.cpp:824-832)
-        const bool ownTimes = (numInterp <= kXeFgOwnFrames);
-        const bool shareFlows = Plugin::options.shareFlows.load(std::memory_order_relaxed);
-        const bool middle = !ownTimes || (numInterp > 1 && shareFlows);
-        const float flowTime = !middle ? 0.0f : (float)frameIndex * (1.0f / (float)(numInterp + 1));
-        const bool scaleFlows = !curXmx_;
-        const WaveMatrix::Path portPath =
-            (!curXmx_ && Plugin::options.networkPort.load(std::memory_order_relaxed))
-                ? curWavePath_ : WaveMatrix::Path::None;
-
-        NetworkPort::Begin(
-            cl, portPath,
-            scaleFlows ? flowTime : 0.0f,
-            { (scaleFlows && numInterp > 1) ? (const void*)ctx_ : nullptr, frameIndex == 1 },
-            paddedSplat);
-
-        gpuTimer_.Begin(dev_, cl);
-        const xefgd_result_t r = XeFG::Execute(ctx_, cl, ep, 0.0f);
-        gpuTimer_.End(cl);
-        NetworkPort::End();
-
-        for (int i = 0; i < uniqueCount; ++i) {
-            bars[i].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            bars[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        }
-        cl->ResourceBarrier((UINT)uniqueCount, bars);
-
-        if (r < 0) {
-            lastErr_.store(r, std::memory_order_relaxed);
-            status_.store(StatusCode::ExecFailed, std::memory_order_relaxed);
-            if (execFailLogs_ < 10) {
-                ++execFailLogs_;
-                char buf[160];
-                snprintf(buf, sizeof(buf), "XeFG: Execute 错误 r=%d (frame %u/%u)", (int)r, frameIndex, numInterp);
-                LogMsg(buf);
+        if (!enabled_) {
+            const xefg_swapchain_result_t r = fg_.setEnabled(fgCtx_, 1);
+            if (r == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                enabled_ = true;
+                EmitLog("XeFG: 已开启官方补帧 (%ux)", curNumInterp_ + 1);
+            } else {
+                EmitLog("XeFG: SetEnabled(1) 失败 (%d)", (int)r);
             }
-            return false;
         }
-
-        status_.store(StatusCode::Active, std::memory_order_relaxed);
-        if (frameIndex == 1) {
-            Plugin::Report({ curW_, curH_, numInterp, false, curXmx_, curWavePath_, false, false });
-        }
-        return true;
+        status_.store(enabled_ ? StatusCode::Active : StatusCode::Bypassed1x, std::memory_order_relaxed);
     }
 
-    void DestroyContextOnly() {
-        for (uint32_t s = 0; s < kOutputSets; ++s) {
-            for (uint32_t i = 0; i < kMaxInterp; ++i) {
-                outputs_[s][i].Reset();
-                outPtrs_[s][i] = nullptr;
+    // Feeds XeLL markers + tags frame constants and resources before calling proxy sc3->Present().
+    void PrepareFrame(int64_t srcArrivalQpc,
+                      bool discontinuity,
+                      ID3D12Resource* depth, uint32_t depthW, uint32_t depthH, D3D12_RESOURCE_STATES depthState,
+                      ID3D12Resource* mv, uint32_t mvW, uint32_t mvH, D3D12_RESOURCE_STATES mvState,
+                      ID3D12Resource* hudlessColor, D3D12_RESOURCE_STATES colorState,
+                      ID3D12Resource* uiTex, D3D12_RESOURCE_STATES uiState,
+                      float mvScaleX, float mvScaleY,
+                      float& outMedianMs) {
+        outMedianMs = periodFilter_.Observe(srcArrivalQpc, discontinuity);
+        if (!IsReady()) return;
+
+        ++presentId_;
+        // Feed XeLL frame markers (0..5) using the exact same presentId
+        if (xell_.addMarkerData && xellCtx_) {
+            xell_.addMarkerData(xellCtx_, presentId_, XELL_SIMULATION_START);
+            xell_.addMarkerData(xellCtx_, presentId_, XELL_SIMULATION_END);
+            xell_.addMarkerData(xellCtx_, presentId_, XELL_RENDERSUBMIT_START);
+            xell_.addMarkerData(xellCtx_, presentId_, XELL_RENDERSUBMIT_END);
+            xell_.addMarkerData(xellCtx_, presentId_, XELL_PRESENT_START);
+            xell_.addMarkerData(xellCtx_, presentId_, XELL_INPUT_SAMPLE);
+        }
+
+        if (!enabled_) return;
+
+        if (fg_.setPresentId) fg_.setPresentId(fgCtx_, presentId_);
+
+        xefg_swapchain_frame_constant_data_t fc{};
+        fc.motionVectorScaleX = (std::isfinite(mvScaleX) && fabsf(mvScaleX) > 1e-6f) ? mvScaleX : 1.0f;
+        fc.motionVectorScaleY = (std::isfinite(mvScaleY) && fabsf(mvScaleY) > 1e-6f) ? mvScaleY : 1.0f;
+        fc.resetHistory = discontinuity ? 1u : 0u;
+        fc.frameRenderTime = outMedianMs;
+        if (fg_.tagFrameConstants) fg_.tagFrameConstants(fgCtx_, presentId_, &fc);
+
+        const bool padded = (depthW < width_ || depthH < height_ || mvW < width_ || mvH < height_);
+        Detail::g_hookPaddedSplat.store(padded, std::memory_order_relaxed);
+
+        if (fg_.tagFrameResource) {
+            if (depth && depthW > 0 && depthH > 0) {
+                xefg_swapchain_d3d12_resource_data_t rd{};
+                rd.type = XEFG_SWAPCHAIN_RES_DEPTH;
+                rd.validity = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
+                rd.resourceSize = { depthW, depthH };
+                rd.pResource = depth;
+                rd.incomingState = depthState;
+                fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &rd);
+            }
+            if (mv && mvW > 0 && mvH > 0) {
+                xefg_swapchain_d3d12_resource_data_t rm{};
+                rm.type = XEFG_SWAPCHAIN_RES_MOTION_VECTOR;
+                rm.validity = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
+                rm.resourceSize = { mvW, mvH };
+                rm.pResource = mv;
+                rm.incomingState = mvState;
+                fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &rm);
+            }
+            if (hudlessColor) {
+                xefg_swapchain_d3d12_resource_data_t rh{};
+                rh.type = XEFG_SWAPCHAIN_RES_HUDLESS_COLOR;
+                rh.validity = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
+                rh.resourceSize = { width_, height_ };
+                rh.pResource = hudlessColor;
+                rh.incomingState = colorState;
+                fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &rh);
+
+                if (uiTex) {
+                    xefg_swapchain_d3d12_resource_data_t ru{};
+                    ru.type = XEFG_SWAPCHAIN_RES_UI;
+                    ru.validity = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
+                    ru.resourceSize = { width_, height_ };
+                    ru.pResource = uiTex;
+                    ru.incomingState = uiState;
+                    fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &ru);
+                }
+
+                if (fg_.setUiCompositionState) fg_.setUiCompositionState(fgCtx_, 1);
+            } else {
+                if (fg_.setUiCompositionState) fg_.setUiCompositionState(fgCtx_, 0);
             }
         }
-        for (int i = 0; i < 2; ++i) {
-            halfDepth_[i].Reset();
-            halfMv_[i].Reset();
-        }
-        halfValid_ = false;
-        if (ctx_) {
-            XeFG::Destroy(ctx_);
-            ctx_ = nullptr;
-        }
-        curW_ = curH_ = 0;
-        curFmt_ = DXGI_FORMAT_UNKNOWN;
     }
 
+    // Call immediately after proxy sc3->Present() succeeds.
+    void OnPostPresent(uint32_t& outFramesPresented, int32_t& outFgResult) {
+        outFramesPresented = 1;
+        outFgResult = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        if (!IsReady()) return;
+
+        if (xell_.addMarkerData && xellCtx_) {
+            xell_.addMarkerData(xellCtx_, presentId_, XELL_PRESENT_END);
+        }
+        if (enabled_ && fg_.getLastPresentStatus) {
+            xefg_swapchain_present_status_t st{};
+            if (fg_.getLastPresentStatus(fgCtx_, &st) == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                lastFramesPresented_ = (st.framesPresented >= 1) ? st.framesPresented : 1u;
+                lastFgResult_ = st.frameGenResult;
+                outFramesPresented = lastFramesPresented_;
+                outFgResult = (int32_t)lastFgResult_;
+            }
+        }
+    }
+
+    // Caller MUST release external IDXGISwapChain3 reference before calling Shutdown().
     void Shutdown() {
-        DestroyContextOnly();
-        halfPso_.Reset();
-        halfRs_.Reset();
-        halfHeap_.Reset();
-        if (dev_) {
-            NetworkPort::Release(dev_);
-            dev_ = nullptr;
+        Detail::g_hookActive.store(false, std::memory_order_release);
+        Detail::g_hookDev.store(nullptr, std::memory_order_release);
+        Detail::g_hookPortPath.store((int)WaveMatrix::Path::None, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(Detail::g_timerMtx);
+            Detail::g_hookTimer = GpuTimer{};
         }
-        probedDev_ = nullptr;
-        TwoRadeonXeFgBridge::ClearStatus();
-        status_.store(StatusCode::Off, std::memory_order_relaxed);
+
+        if (fgCtx_) {
+            if (fg_.setEnabled) fg_.setEnabled(fgCtx_, 0);
+            if (fg_.destroy) {
+                const xefg_swapchain_result_t r = fg_.destroy(fgCtx_);
+                if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                    EmitLog("XeFG: xefgSwapChainDestroy 返回 %d", (int)r);
+                }
+            }
+            fgCtx_ = nullptr;
+        }
+        appSc_.Reset();
+        if (xellCtx_) {
+            if (xell_.destroyContext) xell_.destroyContext(xellCtx_);
+            xellCtx_ = nullptr;
+        }
+        enabled_ = false;
+        curNumInterp_ = 1;
+        maxSupportedInterp_ = 1;
+        width_ = 0;
+        height_ = 0;
+        format_ = DXGI_FORMAT_UNKNOWN;
+        presentId_ = 0;
+        lastDebugLines_ = false;
+        activeWmPath_ = WaveMatrix::Path::None;
+        periodFilter_.Reset();
+        status_.store(StatusCode::Idle, std::memory_order_relaxed);
+    }
+
+    void FormatStatus(char* out, size_t cap, int wantMult) const {
+        if (!out || cap == 0) return;
+        const StatusCode st = GetStatus();
+        if (wantMult < 2) {
+            snprintf(out, cap, "状态: 已关闭 (1x 原生直出)");
+            return;
+        }
+        if (st == StatusCode::MissingDll) {
+            snprintf(out, cap, "状态: 缺少 libxess_fg.dll 或 libxell.dll (自动退回 1x)");
+            return;
+        }
+        if (st == StatusCode::ScrgbGated) {
+            snprintf(out, cap, "状态: scRGB FP16 暂不支持官方 XeFG，已退回 1x 直出");
+            return;
+        }
+        if (st == StatusCode::InitFailed) {
+            snprintf(out, cap, "状态: 官方 XeFG 交换链初始化失败 (查看日志)");
+            return;
+        }
+        if (st != StatusCode::Active) {
+            snprintf(out, cap, "状态: 等待下一帧进入 %dx 官方补帧...", wantMult);
+            return;
+        }
+        const auto tm = Timing::Get();
+        const char* schedTag = OfficialSchedulerAwake() ? "官方发牌器已唤醒" : "官方默认调度";
+        const char* accelTag = nvidiaBypass_ ? "N卡原生"
+            : (activeWmPath_ == WaveMatrix::Path::AmdIntrinsics
+                   ? (Plugin::options.networkPort.load(std::memory_order_relaxed) ? "AMD波矩阵+核移植" : "AMD波矩阵")
+                   : (activeWmPath_ == WaveMatrix::Path::LinAlg ? "LinAlg矩阵" : "原版着色器"));
+        if (tm.perReal > 0.05) {
+            snprintf(out, cap, "状态: 运行中 %dx (上限%ux) | %s | %s | 副卡FG %.2fms/实帧",
+                     ActiveMult(), maxSupportedInterp_ + 1, schedTag, accelTag, tm.perReal);
+        } else {
+            snprintf(out, cap, "状态: 运行中 %dx (上限%ux) | %s | %s",
+                     ActiveMult(), maxSupportedInterp_ + 1, schedTag, accelTag);
+        }
     }
 
 private:
-    WaveMatrix::Path PickWavePath(bool useXmx) const {
-        if (useXmx) return WaveMatrix::Path::None;
+    struct FgApi {
+        using PfnGetVersion = xefg_swapchain_result_t(*)(xefg_swapchain_version_t*);
+        using PfnAilSetAppVersion = xefg_swapchain_result_t(*)(xefg_swapchain_version_t);
+        using PfnCreateContext = xefg_swapchain_result_t(*)(ID3D12Device*, xefg_swapchain_handle_t*);
+        using PfnDestroy = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t);
+        using PfnGetProperties = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, xefg_swapchain_properties_t*);
+        using PfnSetLatencyReduction = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, void*);
+        using PfnInitFromSwapChain = xefg_swapchain_result_t(*)(
+            xefg_swapchain_handle_t, ID3D12CommandQueue*, const xefg_swapchain_d3d12_init_params_t*);
+        using PfnInitFromSwapChainDesc = xefg_swapchain_result_t(*)(
+            xefg_swapchain_handle_t, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
+            ID3D12CommandQueue*, IDXGIFactory2*, const xefg_swapchain_d3d12_init_params_t*);
+        using PfnGetSwapChainPtr = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, REFIID, void**);
+        using PfnSetEnabled = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint8_t);
+        using PfnSetNumInterp = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint32_t);
+        using PfnSetPresentId = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint32_t);
+        using PfnTagConstants = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint32_t, const xefg_swapchain_frame_constant_data_t*);
+        using PfnTagResource = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, ID3D12CommandList*, uint32_t, const xefg_swapchain_d3d12_resource_data_t*);
+        using PfnSetUiState = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint8_t);
+        using PfnGetLastPresentStatus = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, xefg_swapchain_present_status_t*);
+        using PfnSetLoggingCallback = xefg_swapchain_result_t(*)(
+            xefg_swapchain_handle_t, xefg_swapchain_logging_level_t, xefg_swapchain_app_log_callback_t, void*);
+
+        PfnGetVersion getVersion = nullptr;
+        PfnAilSetAppVersion ailSetAppVersion = nullptr;
+        PfnCreateContext createContext = nullptr;
+        PfnDestroy destroy = nullptr;
+        PfnGetProperties getProperties = nullptr;
+        PfnSetLatencyReduction setLatencyReduction = nullptr;
+        PfnInitFromSwapChain initFromSwapChain = nullptr;
+        PfnInitFromSwapChainDesc initFromSwapChainDesc = nullptr;
+        PfnGetSwapChainPtr getSwapChainPtr = nullptr;
+        PfnSetEnabled setEnabled = nullptr;
+        PfnSetNumInterp setNumInterpolatedFrames = nullptr;
+        PfnSetPresentId setPresentId = nullptr;
+        PfnTagConstants tagFrameConstants = nullptr;
+        PfnTagResource tagFrameResource = nullptr;
+        PfnSetUiState setUiCompositionState = nullptr;
+        PfnGetLastPresentStatus getLastPresentStatus = nullptr;
+        PfnSetLoggingCallback setLoggingCallback = nullptr;
+    } fg_{};
+
+    static void OnXeFgSdkLog(const char* message, xefg_swapchain_logging_level_t level, void* userData) {
+        auto* self = reinterpret_cast<OfficialSwapChain*>(userData);
+        if (!self || !message || !*message) return;
+        const char* tag = (level == XEFG_SWAPCHAIN_LOGGING_LEVEL_ERROR) ? "err"
+            : (level == XEFG_SWAPCHAIN_LOGGING_LEVEL_WARNING) ? "warn" : "info";
+        self->EmitLog("XeFG-SDK[%s]: %s", tag, message);
+    }
+
+    struct XeLLApi {
+        using PfnCreate = xell_result_t(*)(ID3D12Device*, xell_context_handle_t*);
+        using PfnDestroy = xell_result_t(*)(xell_context_handle_t);
+        using PfnSetSleep = xell_result_t(*)(xell_context_handle_t, const xell_sleep_params_t*);
+        using PfnAddMarker = xell_result_t(*)(xell_context_handle_t, uint32_t, xell_latency_marker_type_t);
+
+        PfnCreate createContext = nullptr;
+        PfnDestroy destroyContext = nullptr;
+        PfnSetSleep setSleepMode = nullptr;
+        PfnAddMarker addMarkerData = nullptr;
+    } xell_{};
+
+    bool BindFgExports(HMODULE m) {
+        fg_ = {};
+        auto get = [&](auto& dst, const char* name) {
+            dst = reinterpret_cast<std::decay_t<decltype(dst)>>(GetProcAddress(m, name));
+        };
+        get(fg_.getVersion, "xefgSwapChainGetVersion");
+        get(fg_.ailSetAppVersion, "xefgAILSetAppXeFGVersion");
+        get(fg_.createContext, "xefgSwapChainD3D12CreateContext");
+        get(fg_.destroy, "xefgSwapChainDestroy");
+        get(fg_.getProperties, "xefgSwapChainGetProperties");
+        get(fg_.setLatencyReduction, "xefgSwapChainSetLatencyReduction");
+        get(fg_.initFromSwapChain, "xefgSwapChainD3D12InitFromSwapChain");
+        get(fg_.initFromSwapChainDesc, "xefgSwapChainD3D12InitFromSwapChainDesc");
+        get(fg_.getSwapChainPtr, "xefgSwapChainD3D12GetSwapChainPtr");
+        get(fg_.setEnabled, "xefgSwapChainSetEnabled");
+        get(fg_.setNumInterpolatedFrames, "xefgSwapChainSetNumInterpolatedFrames");
+        get(fg_.setPresentId, "xefgSwapChainSetPresentId");
+        get(fg_.tagFrameConstants, "xefgSwapChainTagFrameConstants");
+        get(fg_.tagFrameResource, "xefgSwapChainD3D12TagFrameResource");
+        get(fg_.setUiCompositionState, "xefgSwapChainSetUiCompositionState");
+        get(fg_.getLastPresentStatus, "xefgSwapChainGetLastPresentStatus");
+        get(fg_.setLoggingCallback, "xefgSwapChainSetLoggingCallback");
+        return fg_.createContext && fg_.destroy && fg_.setLatencyReduction &&
+               fg_.initFromSwapChainDesc && fg_.getSwapChainPtr && fg_.setEnabled &&
+               fg_.tagFrameConstants && fg_.tagFrameResource;
+    }
+
+    bool BindXeLLExports(HMODULE m) {
+        xell_ = {};
+        if (!m) return false;
+        auto get = [&](auto& dst, const char* name) {
+            dst = reinterpret_cast<std::decay_t<decltype(dst)>>(GetProcAddress(m, name));
+        };
+        get(xell_.createContext, "xellD3D12CreateContext");
+        get(xell_.destroyContext, "xellDestroyContext");
+        get(xell_.setSleepMode, "xellSetSleepMode");
+        get(xell_.addMarkerData, "xellAddMarkerData");
+        return xell_.createContext && xell_.destroyContext && xell_.setSleepMode && xell_.addMarkerData;
+    }
+
+    bool LoadAndBindXeLL() {
+        if (xellMod_ && BindXeLLExports(xellMod_)) return true;
+
+        std::vector<std::filesystem::path> cands;
+        const auto fgDir = XeFG::SourceDirectory();
+        if (!fgDir.empty()) cands.push_back(fgDir / L"libxell.dll");
+
+        wchar_t exeBuf[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exeBuf, MAX_PATH) > 0) {
+            const auto exeDir = std::filesystem::path(exeBuf).parent_path();
+            cands.push_back(exeDir / L"OptiScaler" / L"libxell.dll");
+            cands.push_back(exeDir / L"mgpu" / L"libxell.dll");
+            cands.push_back(exeDir / L"libxell.dll");
+        }
+        HMODULE selfMod = nullptr;
+        wchar_t modBuf[MAX_PATH]{};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&NowQpc), &selfMod) &&
+            selfMod && GetModuleFileNameW(selfMod, modBuf, MAX_PATH) > 0) {
+            const auto modDir = std::filesystem::path(modBuf).parent_path();
+            cands.push_back(modDir / L"OptiScaler" / L"libxell.dll");
+            cands.push_back(modDir.parent_path() / L"libxell.dll");
+            cands.push_back(modDir / L"libxell.dll");
+        }
+
+        for (const auto& p : cands) {
+            if (p.empty() || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+
+            // Always isolate libxell.dll via a unique-basename shadow copy so OptiScaler's
+            // XeLLProxy / XeFGInputs hooks on the game's libxell.dll never intercept our secondary-GPU context!
+            wchar_t wantFull[MAX_PATH]{};
+            GetFullPathNameW(p.c_str(), MAX_PATH, wantFull, nullptr);
+            HMODULE m = nullptr;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (wantFull[0] && GetFileAttributesExW(wantFull, GetFileExInfoStandard, &fad)) {
+                wchar_t tmpDir[MAX_PATH]{};
+                if (GetTempPathW(MAX_PATH, tmpDir)) {
+                    std::wstring cacheDir = std::wstring(tmpDir) + L"2radeonnr_xefg_cache\\";
+                    CreateDirectoryW(cacheDir.c_str(), nullptr);
+                    wchar_t shadowName[128]{};
+                    swprintf_s(shadowName, L"2r_xell_%lu_%lu.dll",
+                               (unsigned long)fad.nFileSizeLow,
+                               (unsigned long)fad.ftLastWriteTime.dwLowDateTime);
+                    std::wstring shadowPath = cacheDir + shadowName;
+                    if (GetFileAttributesW(shadowPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        CopyFileW(wantFull, shadowPath.c_str(), FALSE);
+                    }
+                    if (HMODULE sm = LoadLibraryExW(shadowPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
+                        EmitLog("XeFG: 已通过影子副本加载独立干净的 libxell.dll (%s)", p.string().c_str());
+                        m = sm;
+                        // libxess_fg.dll calls GetModuleHandleW(L"libxell.dll") inside SetLatencyReduction;
+                        // ensure a module with basename libxell.dll is present when host hasn't loaded one.
+                        if (!GetModuleHandleW(L"libxell.dll")) {
+                            LoadLibraryExW(wantFull, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                        }
+                    }
+                }
+            }
+            if (!m) {
+                m = LoadLibraryExW(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            }
+            if (!m) continue;
+
+            if (BindXeLLExports(m)) {
+                xellMod_ = m;
+                EmitLog("XeFG: 已加载 libxell.dll (%s)", p.string().c_str());
+                return true;
+            }
+        }
+        if (HMODULE existing = GetModuleHandleW(L"libxell.dll")) {
+            if (BindXeLLExports(existing)) {
+                xellMod_ = existing;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    WaveMatrix::Path PickWaveMatrixPath() const {
+        if (nvidiaBypass_) return WaveMatrix::Path::None;
+        const bool hasAmd = (Plugin::amdIntrinsics.load(std::memory_order_relaxed) == Plugin::Xmx::Supported);
+        const bool hasLin = (Plugin::linAlg.load(std::memory_order_relaxed) == Plugin::Xmx::Supported);
         const auto picked = Plugin::ForApi(Plugin::options.waveMatrices.load(std::memory_order_relaxed), false);
         switch (picked) {
-        case Plugin::WaveMatrices::Off:
-            return WaveMatrix::Path::None;
-        case Plugin::WaveMatrices::AmdIntrinsics:
-            return wmSupport_.amdIntrinsics ? WaveMatrix::Path::AmdIntrinsics : WaveMatrix::Path::None;
-        case Plugin::WaveMatrices::LinAlg:
-            return wmSupport_.linAlg ? WaveMatrix::Path::LinAlg : WaveMatrix::Path::None;
+        case Plugin::WaveMatrices::Off: return WaveMatrix::Path::None;
+        case Plugin::WaveMatrices::AmdIntrinsics: return hasAmd ? WaveMatrix::Path::AmdIntrinsics : WaveMatrix::Path::None;
+        case Plugin::WaveMatrices::LinAlg: return hasLin ? WaveMatrix::Path::LinAlg : WaveMatrix::Path::None;
         case Plugin::WaveMatrices::Auto:
         default:
-            if (wmSupport_.amdIntrinsics) return WaveMatrix::Path::AmdIntrinsics;
-            if (wmSupport_.linAlg) return WaveMatrix::Path::LinAlg;
+            if (hasAmd) return WaveMatrix::Path::AmdIntrinsics;
+            if (hasLin) return WaveMatrix::Path::LinAlg;
             return WaveMatrix::Path::None;
         }
     }
 
-    bool CreateOutputTextures(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = w;
-        rd.Height = h;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = fmt;
-        rd.SampleDesc.Count = 1;
-        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
-        for (uint32_t s = 0; s < kOutputSets; ++s) {
-            for (uint32_t i = 0; i < kMaxInterp; ++i) {
-                outputs_[s][i].Reset();
-                if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outputs_[s][i])))) {
-                    return false;
-                }
-                outPtrs_[s][i] = outputs_[s][i].Get();
-                outBases_[s][i] = { 0, 0 };
-            }
-        }
-        return true;
-    }
-
-    bool EnsureHalfPass(uint32_t srcW, uint32_t srcH) {
-        if (!dev_) return false;
-        if (!halfPso_) {
-            D3D12_DESCRIPTOR_RANGE ranges[2]{};
-            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            ranges[0].NumDescriptors = 2;
-            ranges[0].BaseShaderRegister = 0;
-            ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            ranges[1].NumDescriptors = 2;
-            ranges[1].BaseShaderRegister = 0;
-            ranges[1].OffsetInDescriptorsFromTableStart = 2;
-
-            D3D12_ROOT_PARAMETER params[2]{};
-            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[0].Constants = { 0, 0, 7 };
-            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            params[1].DescriptorTable = { 2, ranges };
-
-            D3D12_ROOT_SIGNATURE_DESC rsd{ 2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
-            ComPtr<ID3DBlob> sig, err;
-            if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
-                FAILED(dev_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&halfRs_)))) {
-                return false;
-            }
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-            pd.pRootSignature = halfRs_.Get();
-            pd.CS = { HalfInputs, sizeof(HalfInputs) };
-            if (FAILED(dev_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&halfPso_)))) {
-                return false;
-            }
-            D3D12_DESCRIPTOR_HEAP_DESC hd{};
-            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = kHalfSets * 4;
-            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-            if (FAILED(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&halfHeap_)))) {
-                return false;
-            }
-        }
-        const uint32_t hw = (srcW + 1) / 2;
-        const uint32_t hh = (srcH + 1) / 2;
-        if (halfDepth_[0] && halfDepth_[0]->GetDesc().Width == hw && halfDepth_[0]->GetDesc().Height == hh) {
-            return true;
-        }
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        for (int i = 0; i < 2; ++i) {
-            D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rd.Width = hw; rd.Height = hh; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-            rd.SampleDesc.Count = 1;
-            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            rd.Format = DXGI_FORMAT_R32_FLOAT;
-            halfDepth_[i].Reset();
-            if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&halfDepth_[i]))))
-                return false;
-            rd.Format = DXGI_FORMAT_R16G16_FLOAT;
-            halfMv_[i].Reset();
-            if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&halfMv_[i]))))
-                return false;
-        }
-        return true;
-    }
-
-    bool RunHalfInputs(ID3D12GraphicsCommandList* cl, ID3D12Resource* dep, ID3D12Resource* mv,
-                       uint32_t srcW, uint32_t srcH, int slot) {
-        if (!EnsureHalfPass(srcW, srcH)) return false;
-        const uint32_t hw = (srcW + 1) / 2;
-        const uint32_t hh = (srcH + 1) / 2;
-        const uint32_t inc = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        const uint32_t first = (halfNext_++ % kHalfSets) * 4;
-        auto cpu = halfHeap_->GetCPUDescriptorHandleForHeapStart();
-        auto gpu = halfHeap_->GetGPUDescriptorHandleForHeapStart();
-        cpu.ptr += (size_t)first * inc;
-        gpu.ptr += (uint64_t)first * inc;
-
-        auto mkSrv = [&](ID3D12Resource* r, DXGI_FORMAT f) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-            d.Format = TypedFormat(f);
-            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            d.Texture2D.MipLevels = 1;
-            dev_->CreateShaderResourceView(r, &d, cpu);
-            cpu.ptr += inc;
-        };
-        auto mkUav = [&](ID3D12Resource* r, DXGI_FORMAT f) {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-            d.Format = f;
-            d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            dev_->CreateUnorderedAccessView(r, nullptr, &d, cpu);
-            cpu.ptr += inc;
-        };
-        mkSrv(dep, dep->GetDesc().Format);
-        mkSrv(mv, mv->GetDesc().Format);
-        mkUav(halfDepth_[slot].Get(), DXGI_FORMAT_R32_FLOAT);
-        mkUav(halfMv_[slot].Get(), DXGI_FORMAT_R16G16_FLOAT);
-
-        auto xefgBar = [](ID3D12GraphicsCommandList* c, ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-            if (before == after) return;
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = r;
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b.Transition.StateBefore = before;
-            b.Transition.StateAfter = after;
-            c->ResourceBarrier(1, &b);
-        };
-        const uint32_t c[7] = { 0, 0, 0, 0, srcW, srcH, curDepInv_ ? 1u : 0u };
-        ID3D12DescriptorHeap* heaps[] = { halfHeap_.Get() };
-        xefgBar(cl, dep, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        xefgBar(cl, mv, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        xefgBar(cl, halfDepth_[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        xefgBar(cl, halfMv_[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cl->SetDescriptorHeaps(1, heaps);
-        cl->SetComputeRootSignature(halfRs_.Get());
-        cl->SetPipelineState(halfPso_.Get());
-        cl->SetComputeRoot32BitConstants(0, 7, c, 0);
-        cl->SetComputeRootDescriptorTable(1, gpu);
-        cl->Dispatch((hw + 7) / 8, (hh + 7) / 8, 1);
-        xefgBar(cl, dep, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        xefgBar(cl, mv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-        xefgBar(cl, halfDepth_[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        xefgBar(cl, halfMv_[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        return true;
-    }
-
-    static void LibLogCallback(const char* msg, xefgd_logging_level_t level, void*) {
-        (void)msg;
-        (void)level;
-    }
-
-    void LogMsg(const char* msg) const {
-        if (logFn_ && msg) logFn_(msg);
-    }
-
-    TwoRadeonXeFgBridge::LogCallback logFn_ = nullptr;
-    xefgd_handle_t ctx_ = nullptr;
-    ID3D12Device* dev_ = nullptr;
-    ID3D12Device* probedDev_ = nullptr;
-    WaveMatrix::Support wmSupport_{};
-    bool xmxSupported_ = false;
-    WaveMatrix::Path curWavePath_ = WaveMatrix::Path::None;
-    bool curXmx_ = false;
-    uint32_t curW_ = 0, curH_ = 0;
-    DXGI_FORMAT curFmt_ = DXGI_FORMAT_UNKNOWN;
-    bool curDepInv_ = false;
-
-    ComPtr<ID3D12Resource> outputs_[kOutputSets][kMaxInterp];
-    ID3D12Resource* outPtrs_[kOutputSets][kMaxInterp]{};
-    xefgd_2d_t outBases_[kOutputSets][kMaxInterp]{};
-
-    static constexpr uint32_t kHalfSets = 16;
-    ComPtr<ID3D12RootSignature> halfRs_;
-    ComPtr<ID3D12PipelineState> halfPso_;
-    ComPtr<ID3D12DescriptorHeap> halfHeap_;
-    ComPtr<ID3D12Resource> halfDepth_[2];
-    ComPtr<ID3D12Resource> halfMv_[2];
-    uint32_t halfNext_ = 0;
-    bool halfValid_ = false;
-
-    GpuTimer gpuTimer_;
-    std::atomic<StatusCode> status_{ StatusCode::Off };
-    std::atomic<int32_t> lastErr_{ 0 };
-    uint32_t execFailLogs_ = 0;
-};
-
-// Bounded 9-frame moving mean frame pacer (replaces EMA to avoid post-hitch surge)
-class BoundedPacer {
-public:
-    static constexpr int kWindow = 9;
-
-    BoundedPacer() {
-        QueryPerformanceFrequency(&qpcFreq_);
-        timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!timer_) timer_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
-    }
-    ~BoundedPacer() {
-        if (timer_) { CloseHandle(timer_); timer_ = nullptr; }
-    }
-
-    void Reset() {
-        count_ = 0;
-        pos_ = 0;
-        prevQpc_ = 0;
-    }
-
-    double NoteArrival(int64_t qpcNow, bool discontinuity) {
-        if (discontinuity || qpcFreq_.QuadPart <= 0) {
-            Reset();
-            prevQpc_ = qpcNow;
-            return meanMs_;
-        }
-        if (prevQpc_ > 0 && qpcNow > prevQpc_) {
-            const double dtMs = (double)(qpcNow - prevQpc_) * 1000.0 / (double)qpcFreq_.QuadPart;
-            if (dtMs >= 500.0) {
-                Reset();
-            } else if (dtMs > 0.5) {
-                ring_[pos_] = dtMs;
-                pos_ = (pos_ + 1) % kWindow;
-                if (count_ < kWindow) ++count_;
-                double sum = 0.0;
-                for (int i = 0; i < count_; ++i) sum += ring_[i];
-                meanMs_ = sum / (double)count_;
-            }
-        }
-        prevQpc_ = qpcNow;
-        return meanMs_;
-    }
-
-    double MeanMs() const { return meanMs_; }
-    int64_t Freq() const { return qpcFreq_.QuadPart; }
-
-    static int64_t NowQpc() {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        return now.QuadPart;
-    }
-
-    void WaitUntilQpc(int64_t targetQpc, const std::atomic<bool>& abortFlag) const {
-        if (qpcFreq_.QuadPart <= 0) return;
-        for (;;) {
-            if (abortFlag.load(std::memory_order_acquire)) return;
-            const int64_t now = NowQpc();
-            if (now >= targetQpc) return;
-            const double remMs = (double)(targetQpc - now) * 1000.0 / (double)qpcFreq_.QuadPart;
-            if (remMs > 1.0 && timer_) {
-                const double sleepMs = (std::min)(remMs - 0.5, 4.0);
-                LARGE_INTEGER due{};
-                due.QuadPart = -(LONGLONG)(sleepMs * 10000.0);
-                if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(timer_, 10);
-                    continue;
-                }
-            }
-            if (remMs > 0.25) {
-                SwitchToThread();
-            } else {
-                YieldProcessor();
-            }
-        }
-    }
-
-private:
-    LARGE_INTEGER qpcFreq_{};
-    HANDLE timer_ = nullptr;
-    double ring_[kWindow]{};
-    int count_ = 0;
-    int pos_ = 0;
-    int64_t prevQpc_ = 0;
-    double meanMs_ = 16.6;
-};
-
-// Phase-locked input moment clock: smooths raw game-frame arrival stamps into steady logical
-// moments M(i) so single-frame arrival jitter does not bend visual playback speed.
-class PhaseClock {
-public:
-    void Reset() {
-        everySec_ = 0.0;
-        momentSec_ = 0.0;
-        lastStampSec_ = 0.0;
-        known_ = 0;
-        offBeat_ = 0;
-        spanCount_ = 0;
-        spanPos_ = 0;
-    }
-
-    double Filter(double stampSec, bool discontinuity, bool evenPacing) {
-        if (discontinuity || known_ == 0 || lastStampSec_ <= 0.0 || stampSec <= lastStampSec_) {
-            Reset();
-            everySec_ = 1.0 / 60.0;
-            momentSec_ = stampSec;
-            lastStampSec_ = stampSec;
-            known_ = 1;
-            return momentSec_;
-        }
-        const double rawSpan = stampSec - lastStampSec_;
-        lastStampSec_ = stampSec;
-        if (rawSpan >= 0.25) {
-            Reset();
-            everySec_ = 1.0 / 60.0;
-            momentSec_ = stampSec;
-            lastStampSec_ = stampSec;
-            known_ = 1;
-            return momentSec_;
-        }
-        if (known_ == 1) {
-            everySec_ = std::clamp(rawSpan, 0.002, 0.12);
-            momentSec_ = stampSec;
-            known_ = 2;
-            PushSpan(rawSpan);
-            return momentSec_;
-        }
-        PushSpan(rawSpan);
-        const double prevMoment = momentSec_;
-        const double pred = prevMoment + everySec_;
-        const double off = stampSec - pred;
-        const double posHold = evenPacing ? 1.0 : 0.6;
-        const double negHold = 0.6;
-
-        if (off <= posHold * everySec_ && -off <= negHold * everySec_) {
-            const double alphaEvery = (known_ < 30) ? 0.10 : 0.04;
-            const double alphaMom   = (known_ < 30) ? 0.12 : 0.06;
-            everySec_ = std::clamp(everySec_ + alphaEvery * (rawSpan - everySec_), 0.002, 0.12);
-            momentSec_ = pred + alphaMom * off;
-            if (known_ < 1000) ++known_;
-            offBeat_ = 0;
+    template <typename... Args>
+    void EmitLog(const char* fmt, Args... args) const {
+        if (!logFn_) return;
+        char buf[512];
+        if constexpr (sizeof...(Args) == 0) {
+            snprintf(buf, sizeof(buf), "%s", fmt);
         } else {
-            ++offBeat_;
-            if (offBeat_ >= 3 || fabs(off) > 3.5 * everySec_) {
-                everySec_ = std::clamp(RecentSpanMean(), 0.002, 0.12);
-                momentSec_ = (fabs(off) > 3.5 * everySec_)
-                    ? stampSec
-                    : std::clamp(stampSec, prevMoment + 0.5 * everySec_, prevMoment + 2.0 * everySec_);
-                known_ = 2;
-                offBeat_ = 0;
-            } else {
-                momentSec_ = std::clamp(stampSec, prevMoment + 0.5 * everySec_, prevMoment + 2.0 * everySec_);
-            }
+            snprintf(buf, sizeof(buf), fmt, args...);
         }
-        if (momentSec_ <= prevMoment) momentSec_ = prevMoment + 0.001;
-        return momentSec_;
+        logFn_(buf);
     }
 
-    double EveryMs() const { return everySec_ * 1000.0; }
+    LogFn logFn_;
+    HMODULE xellMod_ = nullptr;
+    xell_context_handle_t xellCtx_ = nullptr;
+    xefg_swapchain_handle_t fgCtx_ = nullptr;
+    ComPtr<IDXGISwapChain3> appSc_;
 
-private:
-    void PushSpan(double s) {
-        spans_[spanPos_] = s;
-        spanPos_ = (spanPos_ + 1) % 8;
-        if (spanCount_ < 8) ++spanCount_;
-    }
-    double RecentSpanMean() const {
-        if (spanCount_ <= 0) return everySec_;
-        double sum = 0.0;
-        for (int i = 0; i < spanCount_; ++i) sum += spans_[i];
-        return sum / (double)spanCount_;
-    }
-
-    double everySec_ = 1.0 / 60.0;
-    double momentSec_ = 0.0;
-    double lastStampSec_ = 0.0;
-    int known_ = 0;
-    int offBeat_ = 0;
-    double spans_[8]{};
-    int spanCount_ = 0;
-    int spanPos_ = 0;
+    std::atomic<StatusCode> status_{StatusCode::Idle};
+    bool enabled_ = false;
+    bool nvidiaBypass_ = false;
+    bool invertedDepth_ = false;
+    bool lastDebugLines_ = false;
+    WaveMatrix::Path activeWmPath_ = WaveMatrix::Path::None;
+    uint32_t maxSupportedInterp_ = 1;
+    uint32_t curNumInterp_ = 1;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
+    uint32_t presentId_ = 0;
+    uint32_t lastFramesPresented_ = 1;
+    xefg_swapchain_result_t lastFgResult_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    SourcePeriodFilter periodFilter_;
 };
 
-// Unified (moment + delay) presentation scheduler:
-// Every frame (real N and interpolated N.1..N.(M-1)) is displayed at `its_moment + delay`,
-// where `delay` tracks a 96-pair sliding window of required lead time via an asymmetric slow ratchet
-// (+1.0 ms/pair up, -0.05 ms/pair down) — eliminating seam jitter AND preventing unbounded drift.
-class MomentDelayPacer {
-public:
-    static constexpr int kNeeds = 96;
-    static constexpr int kSettled = 6;
-
-    MomentDelayPacer() {
-        QueryPerformanceFrequency(&qpcFreq_);
-        timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!timer_) timer_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
-    }
-    ~MomentDelayPacer() {
-        if (timer_) { CloseHandle(timer_); timer_ = nullptr; }
-    }
-
-    void Reset() {
-        count_ = 0;
-        pos_ = 0;
-        settled_ = false;
-        delaySec_ = 0.0;
-        usualSpanSec_ = 0.0;
-    }
-
-    double NowSec() const {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        return (qpcFreq_.QuadPart > 0) ? ((double)now.QuadPart / (double)qpcFreq_.QuadPart) : 0.0;
-    }
-
-    double QpcToSec(int64_t qpc) const {
-        return (qpcFreq_.QuadPart > 0) ? ((double)qpc / (double)qpcFreq_.QuadPart) : 0.0;
-    }
-
-    // Updates `delaySec_` for pair (m0 -> m1) whose XeFG outputs completed at `genDoneSec`,
-    // and returns the unified delay (seconds) to add to every frame's moment in this pair.
-    double UpdateDelay(double m0, double m1, double prevArrivalSec, double genDoneSec,
-                       int mult, int queueTarget
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-                       , VulkanXeFgTrace::Delay* trace = nullptr
-#endif
-                       ) {
-        const double span = (std::max)(0.002, m1 - m0);
-        const double step = span / (double)(std::max)(mult, 1);
-
-        // Reject irregular idle/menu spikes so a single pause never poisons `delay`
-        const bool irregular = (usualSpanSec_ > 0.0 && span > (std::max)(2.5 * usualSpanSec_, usualSpanSec_ + 0.025));
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-        if (trace) trace->ignored = irregular;
-#endif
-        usualSpanSec_ = (usualSpanSec_ > 0.0)
-            ? (usualSpanSec_ + (irregular ? 0.04 : 0.12) * (span - usualSpanSec_))
-            : span;
-
-        if (!irregular) {
-            // Minimum delay so frame N (at m0 + delay) >= genDoneSec (when pkt arrives at PresentThread),
-            // clamped to Ping-Pong 2-tray capacity so a single hitch can NEVER wedge PresentThread behind GenThread.
-            const double maxCap = (std::min)(2.2 * span, 0.110);
-            const double need = std::clamp((std::max)(genDoneSec - m0, prevArrivalSec - m0), 0.002, maxCap);
-            needs_[pos_] = need;
-            pos_ = (pos_ + 1) % kNeeds;
-            if (count_ < kNeeds) ++count_;
-
-            double sorted[kNeeds];
-            for (int i = 0; i < count_; ++i) sorted[i] = needs_[i];
-            std::sort(sorted, sorted + count_);
-
-            const int idxP90 = (std::min)(count_ - 1, (count_ * 9) / 10);
-            const int idxP95 = (std::min)(count_ - 1, (count_ * 19) / 20);
-            double wanted = sorted[idxP90] + 0.0005; // default QT=1: P90 + 0.5ms (immune to single-frame spikes)
-            if (queueTarget <= 0) {
-                wanted = sorted[count_ / 2]; // QT=0: median (lowest latency)
-            } else if (queueTarget >= 2) {
-                wanted = sorted[idxP95] + 0.5 * step; // QT=2: P95 + half step (smoothest)
-            }
-            wanted = std::clamp(wanted, 0.002, maxCap);
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
-            if (trace) {
-                trace->rawNeed = (std::max)(genDoneSec - m0, prevArrivalSec - m0);
-                trace->cap = maxCap;
-                trace->wanted = wanted;
-            }
-#endif
-
-            if (!settled_) {
-                delaySec_ = wanted;
-                if (count_ >= kSettled) settled_ = true;
-            } else if (wanted > delaySec_) {
-                delaySec_ = (std::min)(wanted, delaySec_ + 0.001); // <= +1.0 ms/pair
-            } else {
-                delaySec_ = (std::max)(wanted, delaySec_ - 0.0005); // <= -0.5 ms/pair (recovers in ~2-3s, invisible per interp frame)
-            }
-        }
-        return delaySec_;
-    }
-
-    double DelayMs() const { return delaySec_ * 1000.0; }
-
-    void WaitUntilSec(double targetSec, const std::atomic<bool>& abortFlag) const {
-        if (qpcFreq_.QuadPart <= 0) return;
-        const int64_t targetQpc = (int64_t)(targetSec * (double)qpcFreq_.QuadPart);
-        for (;;) {
-            if (abortFlag.load(std::memory_order_acquire)) return;
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            if (now.QuadPart >= targetQpc) return;
-            const double remMs = (double)(targetQpc - now.QuadPart) * 1000.0 / (double)qpcFreq_.QuadPart;
-            if (remMs > 1.0 && timer_) {
-                const double sleepMs = (std::min)(remMs - 0.5, 4.0);
-                LARGE_INTEGER due{};
-                due.QuadPart = -(LONGLONG)(sleepMs * 10000.0);
-                if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(timer_, 10);
-                    continue;
-                }
-            }
-            if (remMs > 0.25) {
-                SwitchToThread();
-            } else {
-                YieldProcessor();
-            }
-        }
-    }
-
-private:
-    LARGE_INTEGER qpcFreq_{};
-    HANDLE timer_ = nullptr;
-    double needs_[kNeeds]{};
-    int count_ = 0;
-    int pos_ = 0;
-    bool settled_ = false;
-    double delaySec_ = 0.0;
-    double usualSpanSec_ = 0.0;
-};
-
-// High-precision game-Present FPS limiter (equivalent to OptiScaler / RTSS frame limiter):
-// Supports Off (0), Auto-fit secondary GPU budget (1), and Manual fixed FPS (2).
+// Manual FPS Limiter + Continuity-Only Closed-Loop Auto FPS Cap.
+// Auto mode monitors ONLY ONE condition: whether real frames fed to XeFG are continuous.
+// - Fake discontinuity (first frame, uiEpoch/modeEpoch/modelGen change, arrival gap >= 0.25s):
+//   NEVER lowers FPS cap; only resets clean streak timer.
+// - Real drop discontinuity (frameDelta > 1 with all epochs unchanged and gap < 0.25s):
+//   Steps target FPS down once, waits cooldown (~2.0s) before checking again.
+// - Sustained continuous feed (no real drops for `probeWaitSec`):
+//   Gently probes target FPS up (+2 FPS), repeating while continuous; when hitting a real drop
+//   again, steps back down gently and lengthens the next probe-up wait interval.
 class GameFpsLimiter {
 public:
-    GameFpsLimiter() {
-        QueryPerformanceFrequency(&qpcFreq_);
-        timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!timer_) timer_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
-    }
-    ~GameFpsLimiter() {
-        if (timer_) { CloseHandle(timer_); timer_ = nullptr; }
-    }
+    GameFpsLimiter() = default;
+    ~GameFpsLimiter() = default;
 
     void Reset() {
-        nextDeadlineSec_ = 0.0;
+        std::lock_guard<std::mutex> lk(mtx_);
+        targetFps_ = 0.0;
+        cooldownUntilSec_ = 0.0;
+        cleanStreakStartSec_ = 0.0;
+        probeWaitSec_ = kInitialProbeWaitSec;
+        inProbeUp_ = false;
+        dropCount_ = 0;
+        probeUpCount_ = 0;
+        publishedFps_.store(0.0, std::memory_order_relaxed);
     }
 
-    void UpdateAutoBudget(double nrMs, double fgRealMs, double genWaitMs, int fgJobPending, bool hadDrop) {
-        const double estGpuMs = (nrMs > 0.5 ? nrMs : 11.0) + (fgRealMs > 0.5 ? fgRealMs : 8.0);
-        const double rawNeedMs = (std::max)(estGpuMs, genWaitMs) * 1.12;
-        double target = autoTargetMs_.load(std::memory_order_relaxed);
-        if (target <= 0.0) {
-            target = std::clamp(rawNeedMs, 8.33, 50.0);
-        } else {
-            const double alpha = (rawNeedMs > target) ? 0.08 : 0.02;
-            target += alpha * (rawNeedMs - target);
-            if (hadDrop || fgJobPending >= 2) {
-                target += 0.35;
-            } else if (fgJobPending == 0 && target > rawNeedMs) {
-                target = (std::max)(rawNeedMs, target - 0.05);
+    // Call once per real frame fed to XeFG (when mult >= 2 and auto cap mode is active).
+    // `isRealDrop`: true ONLY when frameDelta > 1 while all epochs/model are unchanged and gap < 0.25s.
+    // `isFakeDisc`: true when first frame / uiEpoch / modeEpoch / modelGen changed / gap >= 0.25s.
+    // `srcFps`: recent measured primary-GPU source FPS (e.g. from 9-frame median).
+    void ObserveFeed(bool isRealDrop, bool isFakeDisc, double srcFps, double nowSec = 0.0) {
+        if (nowSec <= 0.0) nowSec = NowSec();
+        std::lock_guard<std::mutex> lk(mtx_);
+
+        if (isFakeDisc) {
+            // Fake discontinuity: NEVER step down! Just reset clean streak & give a short settle window.
+            cleanStreakStartSec_ = nowSec + 1.0;
+            inProbeUp_ = false;
+            return;
+        }
+
+        if (isRealDrop) {
+            if (nowSec < cooldownUntilSec_) {
+                // Still inside post-step-down cooldown; let conveyor flush before deciding again.
+                return;
             }
-            target = std::clamp(target, 8.33, 50.0);
+            ++dropCount_;
+            if (targetFps_ <= 0.5) {
+                // First real drop while uncapped: engage cap just below current source FPS
+                const double seed = (srcFps >= 24.0 && srcFps <= 240.0) ? srcFps : 60.0;
+                targetFps_ = std::clamp(std::floor(seed) - kStepDownFps, kMinFps, kMaxFps);
+                probeWaitSec_ = kInitialProbeWaitSec;
+                inProbeUp_ = false;
+            } else if (inProbeUp_) {
+                // Hit discontinuity after probing up: gently step back down & lengthen next probe wait
+                targetFps_ = std::clamp(targetFps_ - kProbeBackoffFps, kMinFps, kMaxFps);
+                probeWaitSec_ = (std::min)(kMaxProbeWaitSec, probeWaitSec_ * 1.5);
+                inProbeUp_ = false;
+            } else {
+                // Still dropping: step down once and wait cooldown
+                targetFps_ = std::clamp(targetFps_ - kStepDownFps, kMinFps, kMaxFps);
+                probeWaitSec_ = kInitialProbeWaitSec;
+            }
+            cooldownUntilSec_ = nowSec + kStepDownCooldownSec;
+            cleanStreakStartSec_ = cooldownUntilSec_;
+            publishedFps_.store(targetFps_, std::memory_order_relaxed);
+            return;
         }
-        autoTargetMs_.store(target, std::memory_order_relaxed);
+
+        // Continuous frame fed to XeFG!
+        if (targetFps_ <= 0.5) {
+            // Uncapped and completely continuous: do not interfere!
+            return;
+        }
+        if (nowSec < cooldownUntilSec_) {
+            cleanStreakStartSec_ = cooldownUntilSec_;
+            return;
+        }
+        if (cleanStreakStartSec_ <= 0.0) {
+            cleanStreakStartSec_ = nowSec;
+            return;
+        }
+
+        // Only probe up when the game is actually reaching near our current cap (avoid blind climb in menus)
+        if (srcFps > 1.0 && srcFps < targetFps_ - 4.0) {
+            cleanStreakStartSec_ = nowSec;
+            return;
+        }
+
+        const double needCleanSec = inProbeUp_ ? kProbeStepIntervalSec : probeWaitSec_;
+        if ((nowSec - cleanStreakStartSec_) >= needCleanSec) {
+            if (targetFps_ >= kMaxFps - 0.5) {
+                // Reached ceiling cleanly — release cap back to unlimited
+                targetFps_ = 0.0;
+                inProbeUp_ = false;
+                probeWaitSec_ = kInitialProbeWaitSec;
+                publishedFps_.store(0.0, std::memory_order_relaxed);
+            } else {
+                targetFps_ = std::clamp(targetFps_ + kProbeUpFps, kMinFps, kMaxFps);
+                inProbeUp_ = true;
+                ++probeUpCount_;
+                cleanStreakStartSec_ = nowSec;
+                publishedFps_.store(targetFps_, std::memory_order_relaxed);
+            }
+        }
     }
 
-    double AutoTargetMs() const { return autoTargetMs_.load(std::memory_order_relaxed); }
     double AutoTargetFps() const {
-        const double ms = AutoTargetMs();
-        return (ms > 0.5) ? (1000.0 / ms) : 0.0;
+        return publishedFps_.load(std::memory_order_relaxed);
     }
 
-    // Returns actual slept milliseconds (>= 0.0). No-op when mode <= 0.
-    double Pace(int mode, int manualFps, const std::atomic<bool>& abortFlag) {
-        if (mode <= 0 || qpcFreq_.QuadPart <= 0) {
-            nextDeadlineSec_ = 0.0;
-            return 0.0;
-        }
-        double targetSec = 0.0;
-        if (mode == 2) {
-            const int fps = std::clamp(manualFps, 20, 120);
-            targetSec = 1.0 / (double)fps;
-        } else {
-            const double ms = autoTargetMs_.load(std::memory_order_relaxed);
-            if (ms <= 0.5) return 0.0;
-            targetSec = std::clamp(ms, 8.33, 50.0) / 1000.0;
-        }
+    double AutoTargetMs() const {
+        const double fps = AutoTargetFps();
+        return (fps > 0.5) ? (1000.0 / fps) : 0.0;
+    }
 
-        const double now = NowSec();
-        if (nextDeadlineSec_ <= 0.0 || (now - nextDeadlineSec_) > 0.15) {
-            nextDeadlineSec_ = now + targetSec;
-            return 0.0;
-        }
-        double sleptMs = 0.0;
-        if (now < nextDeadlineSec_) {
-            WaitUntilSec(nextDeadlineSec_, abortFlag);
-            sleptMs = (std::max)(0.0, (NowSec() - now) * 1000.0);
-        }
-        const double after = NowSec();
-        nextDeadlineSec_ += targetSec;
-        if (after > nextDeadlineSec_ + targetSec) {
-            nextDeadlineSec_ = after + targetSec;
-        }
-        return sleptMs;
+    void GetDiag(uint32_t& outDrops, uint32_t& outProbes, bool& outInProbeUp) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        outDrops = dropCount_;
+        outProbes = probeUpCount_;
+        outInProbeUp = inProbeUp_;
     }
 
 private:
-    double NowSec() const {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        return (qpcFreq_.QuadPart > 0) ? ((double)now.QuadPart / (double)qpcFreq_.QuadPart) : 0.0;
-    }
-    void WaitUntilSec(double targetSec, const std::atomic<bool>& abortFlag) const {
-        const int64_t targetQpc = (int64_t)(targetSec * (double)qpcFreq_.QuadPart);
-        for (;;) {
-            if (abortFlag.load(std::memory_order_acquire)) return;
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            if (now.QuadPart >= targetQpc) return;
-            const double remMs = (double)(targetQpc - now.QuadPart) * 1000.0 / (double)qpcFreq_.QuadPart;
-            if (remMs > 1.2 && timer_) {
-                const double sleepMs = (std::min)(remMs - 0.8, 4.0);
-                LARGE_INTEGER due{};
-                due.QuadPart = -(LONGLONG)(sleepMs * 10000.0);
-                if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(timer_, 10);
-                    continue;
-                }
-            }
-            if (remMs > 0.25) SwitchToThread();
-            else YieldProcessor();
-        }
-    }
+    static constexpr double kMinFps = 20.0;
+    static constexpr double kMaxFps = 120.0;
+    static constexpr double kStepDownFps = 4.0;
+    static constexpr double kProbeUpFps = 2.0;
+    static constexpr double kProbeBackoffFps = 2.0;
+    static constexpr double kStepDownCooldownSec = 2.0;
+    static constexpr double kInitialProbeWaitSec = 10.0;
+    static constexpr double kProbeStepIntervalSec = 4.0;
+    static constexpr double kMaxProbeWaitSec = 30.0;
 
-    LARGE_INTEGER qpcFreq_{};
-    HANDLE timer_ = nullptr;
-    double nextDeadlineSec_ = 0.0;
-    std::atomic<double> autoTargetMs_{0.0};
+    mutable std::mutex mtx_;
+    double targetFps_ = 0.0;
+    double cooldownUntilSec_ = 0.0;
+    double cleanStreakStartSec_ = 0.0;
+    double probeWaitSec_ = kInitialProbeWaitSec;
+    bool inProbeUp_ = false;
+    uint32_t dropCount_ = 0;
+    uint32_t probeUpCount_ = 0;
+    std::atomic<double> publishedFps_{0.0};
 };
 
 } // namespace TwoRadeonXeFg

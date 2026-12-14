@@ -95,6 +95,8 @@ static void NgxLogOpen() {
 #include "nr_ngx_param.h"
 #include "ngx_nvidia_backend.h"
 #include "nr_backend_config.h"
+#include "nr_nv_model.h"
+#include "nr_gpu_timing.h"
 typedef int (*PFN_Init)(unsigned long long, const wchar_t*, ID3D12Device*, const void*, int);
 typedef int (*PFN_Alloc)(void**);
 typedef int (*PFN_Destroy)(void*);
@@ -199,9 +201,17 @@ extern "C" void NgxBackendSetNeutralOverride(bool neutral) {
 // preceding Eval submission. Size changes also drain downstream readers.
 static NvidiaNR::Session nvSession;
 static NvidiaNR::Feature nvSlots[8];
-static NvidiaNR::Controls nvPending, nvApplied;
-static ULONGLONG nvChanged=0;
+static NvidiaNR::Controls nvApplied;
+
 static bool nvProduced=false;
+// Worker calls this only after fencing the previous evaluation and its consumers.
+extern "C" void NgxRetireNvModel(){
+    for(unsigned i=0;i<8;++i){
+        nvSession.retire(nvSlots[i]);
+        g_nb.slotResetPending[i]=true;
+    }
+    nvProduced=false;
+}
 static bool NvEnsure(unsigned w,unsigned h,DXGI_FORMAT fmt,unsigned count) {
     nvProduced=false;
     if (!g_nb.ok || !count || count>8) return false;
@@ -224,11 +234,7 @@ static bool NvEnsure(unsigned w,unsigned h,DXGI_FORMAT fmt,unsigned count) {
 }
 extern "C" void NgxNativeControls(float intensity,unsigned style,float tone,float structure,float skin,bool mask) {
     const NvidiaNR::Controls next{intensity,structure,tone,skin,int(style),int(mask)};
-    if(next!=nvPending){
-        nvPending=next;
-        nvChanged=GetTickCount64();
-    }
-    if(!nvSlots[0].handle || GetTickCount64()-nvChanged>=200) nvApplied=nvPending;
+    nvApplied=next;
 }
 static bool NvEval(NvidiaNR::Cmd cmd,NvidiaNR::Res color,NvidiaNR::Res motion,NvidiaNR::Res depth,
                    unsigned w,unsigned h,bool reset,bool inverted,float sx,float sy,unsigned slot){
@@ -240,13 +246,18 @@ static bool NvEval(NvidiaNR::Cmd cmd,NvidiaNR::Res color,NvidiaNR::Res motion,Nv
     if(slot) c.tone=0;
     auto& f=nvSlots[slot];
     try{
-        if(!f.handle || c!=f.controls){
-            nvSession.retire(f);
-            f=nvSession.make(cmd,w,h,c);
+        if(!f.handle){
+            const auto start=GetTickCount64();
+            f=nvSession.make(cmd,w,h,c,NvidiaNR::ModelPreset(NrNvModel::worker.active));
+            NgxLog("NV model preset=%d slot=%u create_cpu_ms=%llu",int(f.preset),slot,GetTickCount64()-start);
             g_nb.slotResetPending[slot]=true;
             NgxLog("NVIDIA create %ux%u slot=%u intensity=%.3f style=%d",w,h,slot,c.intensity,c.style);
         }
+        // The existing forwarder writes all six values to the private block on every Evaluate.
+        f.controls=c;
+        NrGpuTiming::eval.begin(cmd);
         nvSession.record(cmd,f,color,motion,depth,g_nb.out,g_nb.slotResetPending[slot],inverted,sx,sy);
+        NrGpuTiming::eval.end(cmd);
         g_nb.slotResetPending[slot]=false;
         nvProduced=true;
         return true;
@@ -264,8 +275,10 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev, bool amdRender) {
     if(NrBackend::nvidia()){
         try{
             auto runtime=NrBackend::root()/L"2radeonnr-nvidia";
+            const bool dual=NvidiaNR::hasDualModels(runtime/L"nvngx_dlssnr.dll");
             nvSession.amdRender=amdRender; nvSession.trace=[](const char* msg){NgxLog("%s",msg);}; NgxLog("NVIDIA amdRender=%d preloaded=%d",int(amdRender),int(GetModuleHandleW(L"_nvngx.dll")!=nullptr)); nvSession.bind(dev,runtime,runtime/L"cache");
-            NgxLog("NVIDIA native bound float slot=%d",nvSession.floatSlot);
+            NrNvModel::supported.store(dual?1:0);
+            NgxLog("NVIDIA native bound float slot=%d dualPreset=%d",nvSession.floatSlot,int(dual));
             g_nb.ok=true;
         }catch(const std::exception& e){NgxLog("NVIDIA bind failed: %s",e.what());}
         return g_nb.ok;
@@ -470,7 +483,9 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
     const auto setHdr = g_coreHdr.load(std::memory_order_acquire);
     if (setProcessing && processing) setProcessing(processing);
     if (setHdr && hdr) setHdr(hdr);
+    NrGpuTiming::eval.begin(cl);
     const int rc = g_nb.Eval(cl, activeHandle, g_nb.params, nullptr);
+    NrGpuTiming::eval.end(cl);
     if (setHdr && hdr) setHdr(nullptr);
     if (setProcessing && processing) setProcessing(nullptr);
     static int bad = 0;

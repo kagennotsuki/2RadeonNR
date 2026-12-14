@@ -66,7 +66,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot '使用帮助.txt') -Destination
 $files = [Collections.Generic.List[object]]::new()
 $legacy = @{}
 $proxyNames = @('dxgi.dll','d3d12.dll','OptiScaler.dll','version.dll','winmm.dll','dbghelp.dll',
-                'wininet.dll','dinput8.dll','xinput1_3.dll','xinput1_4.dll','nvngx.dll')
+                'wininet.dll','winhttp.dll','dinput8.dll','xinput1_3.dll','xinput1_4.dll','nvngx.dll')
 
 function Add-Legacy([string]$Target, [string]$Hash) {
     if (-not $legacy.ContainsKey($Target)) { $legacy[$Target] = [Collections.Generic.HashSet[string]]::new() }

@@ -176,7 +176,7 @@ namespace RadeonInstaller
         };
         static readonly Encoding Utf8 = new UTF8Encoding(false);
         static readonly string[] Proxies = { "dxgi.dll", "d3d12.dll", "OptiScaler.dll", "version.dll", "winmm.dll", "dbghelp.dll",
-            "wininet.dll", "dinput8.dll", "xinput1_3.dll", "xinput1_4.dll", "nvngx.dll" };
+            "wininet.dll", "winhttp.dll", "dinput8.dll", "xinput1_3.dll", "xinput1_4.dll", "nvngx.dll" };
 
         readonly string appRoot;
         readonly string state;
@@ -196,25 +196,29 @@ namespace RadeonInstaller
             known = new HashSet<string>(oldFiles.Keys.Concat(Proxies).Concat(package.Files.Select(f => f.Target)), StringComparer.OrdinalIgnoreCase);
             known.UnionWith(new[] { OptiIni, Settings.IniName, Settings.StartName, SingleCardRuntime, SingleCard,
                 @"plugins\dlssnr-amd.asi", "dlssnr-amd.asi", "xess_proxy.gpu.txt", "xess_proxy.saved.ini",
-                "xess_proxy.log.txt", "xess_proxy.backend.txt", "nvngx_dlssd.dll", @"openrr-amd\nvngx_dlssd.dll" });
+                "xess_proxy.log.txt", "xess_proxy.backend.txt", "nvngx_dlssd.dll", @"openrr-amd\nvngx_dlssd.dll",
+                "2radeonnr.backend.ini", @"2radeonnr-nvidia\nvngx_dlssnr.dll", @"2radeonnr-nvidia\nvngx.dll_dlssnr.dll" });
             known.UnionWith(OldCogpuBins);
             known.UnionWith(OldCogpuTexts);
             known.UnionWith(Settings.AllWeightFiles().Select(w => @"dlssnr-amd\" + w));
             nrFiles = new HashSet<string>(package.Files.Where(f =>
-                f.Group == "nr" || f.Group == "dx12" || f.Group == "dxopenrr" ||
+                f.Group == "nr" || f.Group == "nvbackend" || f.Group == "dx12" || f.Group == "dxopenrr" ||
                 f.Group == "reframework" || f.Group == "reopenrr" || f.Group == "reframework_fw" || f.Group == "vulkan")
                 .Select(f => f.Target), StringComparer.OrdinalIgnoreCase);
             nrFiles.UnionWith(new[] { SingleCard, @"plugins\dlssnr-amd.asi", "dlssnr-amd.asi", SingleCardRuntime,
                 Settings.IniName, Settings.StartName, "xess_proxy.gpu.txt", "xess_proxy.saved.ini",
                 "xess_proxy.log.txt", "xess_proxy.backend.txt", "amd_fidelityfx_upscaler_dx12.dll",
                 "openrr-amd.ini", @"OptiScaler\plugins\openrr-amd.asi", "OpenNrRrRuntime.dll",
-                "nvngx_dlssd.dll", @"openrr-amd\nvngx_dlssd.dll" });
+                "nvngx_dlssd.dll", @"openrr-amd\nvngx_dlssd.dll",
+                "2radeonnr.backend.ini", @"2radeonnr-nvidia\nvngx_dlssnr.dll", @"2radeonnr-nvidia\nvngx.dll_dlssnr.dll" });
             nrFiles.UnionWith(OldCogpuBins);
             nrFiles.UnionWith(OldCogpuTexts);
             nrFiles.UnionWith(Settings.AllWeightFiles().Select(w => @"dlssnr-amd\" + w));
         }
 
         public string Version { get { return package.Version; } }
+        public bool HasAutoBackend { get { return package.Files.Any(f => f.Group == "nr" && Paths.Same(f.Target, "2radeonnr.backend.ini")); } }
+        public bool HasNvidiaBackendPayload { get { return package.Files.Any(f => f.Group == "nvbackend"); } }
         public string PackageWeightDir { get { return Path.Combine(appRoot, "dlssnr-amd"); } }
         public string FallbackWeightDir { get { return Path.Combine(Path.GetDirectoryName(state), "model-cache"); } }
 
@@ -286,6 +290,25 @@ namespace RadeonInstaller
             return record.OptiPatcher ?? record.Files.ContainsKey(OptiPatcherTarget);
         }
 
+        public bool? InstalledNvidiaBackend(Game game)
+        {
+            if (game == null || !game.Supported) return null;
+            Record record = Open(game);
+            if (record.Files.Count == 0) return null;
+            return record.Files.ContainsKey("2radeonnr.backend.ini") ||
+                record.Files.ContainsKey(@"2radeonnr-nvidia\nvngx_dlssnr.dll");
+        }
+
+        string DetectRecordedProxy(Record record)
+        {
+            if (record == null || record.Files == null || record.Files.Count == 0) return null;
+            if (!string.IsNullOrWhiteSpace(record.Proxy) && record.Files.ContainsKey(record.Proxy))
+                return record.Proxy;
+            string detected = Proxies.FirstOrDefault(p =>
+                !Paths.Same(p, "dinput8.dll") && record.Files.ContainsKey(p));
+            return !string.IsNullOrWhiteSpace(detected) ? detected : record.Proxy;
+        }
+
         public void ApplySavedProfile(Game game)
         {
             if (game == null || !game.Supported) return;
@@ -293,7 +316,8 @@ namespace RadeonInstaller
             if (record.Files.Count == 0) return;
             if (!string.IsNullOrWhiteSpace(record.Api)) game.Api = record.Api;
             if (record.IsReframework.HasValue) game.IsReframework = record.IsReframework.Value;
-            if (!string.IsNullOrWhiteSpace(record.Proxy)) game.Proxy = record.Proxy;
+            string proxy = DetectRecordedProxy(record);
+            if (!string.IsNullOrWhiteSpace(proxy)) game.Proxy = proxy;
         }
 
         public string InstalledMode(Game game)
@@ -342,7 +366,7 @@ namespace RadeonInstaller
         {
             return Paths.Same(relative, OptiIni) || Paths.Same(relative, Settings.IniName) ||
                 Paths.Same(relative, Settings.StartName) || Paths.Same(relative, "openrr-amd.ini") ||
-                Paths.Same(relative, "xess_proxy.saved.ini") || Paths.Same(relative, "xess_proxy.gpu.txt") ||
+                Paths.Same(relative, "xess_proxy.saved.ini") || Paths.Same(relative, "xess_proxy.gpu.txt") || Paths.Same(relative, "2radeonnr.backend.ini") ||
                 Paths.Same(relative, "xess_proxy.log.txt") || Paths.Same(relative, "xess_proxy.backend.txt") ||
                 (relative.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase) &&
                  (relative.EndsWith("pipeline.cache", StringComparison.OrdinalIgnoreCase) ||
@@ -399,6 +423,8 @@ namespace RadeonInstaller
                 nr |= nrFiles.Contains(name) && (name.EndsWith(".asi", StringComparison.OrdinalIgnoreCase) ||
                     Paths.Same(name, "dlssnr_core.dll") || Paths.Same(name, SingleCardRuntime));
             }
+            if (HasAutoBackend || HasNvidiaBackendPayload)
+                LegacyText(game, record, plan, "2radeonnr.backend.ini", nr, path => true);
             LegacyText(game, record, plan, OptiIni, opti, OptiConfig);
             LegacyText(game, record, plan, Settings.IniName, nr, NrConfig);
             LegacyText(game, record, plan, @"dlssnr-amd\lang\English.txt", nr, path =>
@@ -443,6 +469,8 @@ namespace RadeonInstaller
             if (record.Files.Count > 0)
             {
                 if (record.Mode == null) record.Mode = "adopted";
+                string adoptedProxy = DetectRecordedProxy(record);
+                if (!string.IsNullOrWhiteSpace(adoptedProxy)) record.Proxy = adoptedProxy;
                 Save(game, record);
             }
         }
@@ -466,6 +494,7 @@ namespace RadeonInstaller
             bool useOpenNrRr = useOpenNr && installOpenRr;
             bool useRedOtterDxOpenRr = !useOpenNr && installOpenRr;
             bool needReframeworkFw = reEngine && (useOpenNrRr || installNr);
+            bool installNvBackend = installNr && options.NvidiaBackend && HasNvidiaBackendPayload;
 
             var weightImports = new List<Tuple<string, string>>();
             if (installOpenRr)
@@ -510,6 +539,20 @@ namespace RadeonInstaller
                 plan.DllVersion = wr.DllVersion;
                 plan.WeightSource = options.WeightSource;
                 plan.RequiredModel = settings;
+
+                if (installNvBackend)
+                {
+                    NvidiaDllReport nv = NvidiaDllReport.Inspect(game, options.NvidiaDllSource, options.WeightSource);
+                    if (!nv.Ready)
+                        throw new IOException(nv.Error);
+                    string nvTarget = @"2radeonnr-nvidia\nvngx_dlssnr.dll";
+                    if (!targets.Add(nvTarget)) throw new IOException("离线包有重复目标：" + nvTarget);
+                    AddChange(game, record, plan, new Change {
+                        Target = nvTarget,
+                        ExternalSource = nv.SourcePath,
+                        Hash = Paths.Hash(nv.SourcePath)
+                    });
+                }
             }
 
             bool preserveDinput = needReframeworkFw && File.Exists(Paths.Under(game.Root, "dinput8.dll")) &&
@@ -521,6 +564,10 @@ namespace RadeonInstaller
                 if (file.Group == "optipatcher")
                 {
                     include = installOptiPatcher;
+                }
+                else if (file.Group == "nvbackend")
+                {
+                    include = installNvBackend;
                 }
                 else if (vulkan && installNr)
                 {
@@ -546,7 +593,8 @@ namespace RadeonInstaller
                                        (!reEngine && file.Group == "dx12")));
                 }
                 if (!include) continue;
-                string target = file.Group == "host" || file.Group == "vkhost" || file.Group == "rehost" ? game.Proxy : file.Target;
+                string proxyTarget = string.IsNullOrWhiteSpace(game.Proxy) ? (vulkan ? "d3d12.dll" : "dxgi.dll") : game.Proxy;
+                string target = file.Group == "host" || file.Group == "vkhost" || file.Group == "rehost" ? proxyTarget : file.Target;
                 if (Paths.Same(target, @"OptiScaler\dlssg_to_fsr3_amd_is_better.dll"))
                 {
                     string existing = Existing(Paths.Under(game.Root, target));
@@ -555,7 +603,7 @@ namespace RadeonInstaller
                 }
                 if (!targets.Add(target)) throw new IOException("离线包有重复目标：" + target);
                 var change = new Change { Target = target, Source = file.Source, Hash = file.Hash };
-                if (Paths.Same(target, "xess_proxy.gpu.txt"))
+                if (Paths.Same(target, "xess_proxy.gpu.txt") || Paths.Same(target, "2radeonnr.backend.ini"))
                 {
                     string gpuFile = Paths.Under(game.Root, target);
                     string gpuHash = Existing(gpuFile);
@@ -794,7 +842,9 @@ namespace RadeonInstaller
             record.OptiPatcher = options.OptiPatcher;
             record.Api = game.Api;
             record.IsReframework = game.IsReframework;
-            record.Proxy = game.Proxy;
+            record.Proxy = string.IsNullOrWhiteSpace(game.Proxy)
+                ? (string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase) ? "d3d12.dll" : "dxgi.dll")
+                : game.Proxy;
             Save(game, record);
             report("安装完成。");
         }
@@ -1152,7 +1202,20 @@ namespace RadeonInstaller
                     report("待处理 " + file + " · " + ex.Message);
                 }
             }
-            if (remaining == 0) CleanupGameWeightArtifacts(game, true);
+            if (remaining == 0)
+            {
+                if (record.Files.Count == 0)
+                {
+                    record.Mode = null;
+                    record.OptiSource = null;
+                    record.OptiPatcher = null;
+                    record.Api = null;
+                    record.IsReframework = null;
+                    record.Proxy = null;
+                    Save(game, record);
+                }
+                CleanupGameWeightArtifacts(game, true);
+            }
             report(remaining == 0 ? "卸载完成。" : "仍有 " + remaining + " 项待处理。");
             return remaining;
         }

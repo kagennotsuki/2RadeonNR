@@ -14,7 +14,7 @@ if (!$vcvars) { throw 'Visual Studio x64 C++ tools not found.' }
 Push-Location -LiteralPath $build
 try {
     $compile = '"{0}" >nul && cl /nologo /LD /O2 /MT /EHsc /W4 /std:c++20 /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I"{1}\third_party\optiscaler-plugin-sdk" "{1}\src\dx11\dx11_capture.cpp"' -f $vcvars, $repo
-    $link = '/link /MACHINE:x64 d3d12.lib d3dcompiler.lib user32.lib'
+    $link = '/link /MACHINE:x64 dxgi.lib dxguid.lib d3d12.lib d3dcompiler.lib user32.lib'
     & cmd.exe /c "$compile $link /OUT:2radeonnr_dx11.asi"
     if ($LASTEXITCODE -ne 0) { throw "DX11 provider compile failed ($LASTEXITCODE)." }
     Get-Item -LiteralPath '2radeonnr_dx11.asi'

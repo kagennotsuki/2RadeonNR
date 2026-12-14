@@ -1,11 +1,8 @@
-; 2RadeonNR neural GPU selection (optional)
-; Leave all lines commented for automatic GPU selection:
-;   - Skips the game rendering GPU (by LUID) and software adapters
-;   - NVIDIA rendering GPU: selects a separate AMD GPU, preferring dedicated VRAM and discrete GPUs.
-;   - Other rendering GPUs: prefers discrete RDNA4 (0x75xx) -> highest-VRAM AMD dGPU -> other hardware GPU
-;   - Works for dual identical-model GPUs (e.g. dual 0x7550 / dual 0x7590) automatically
-;
-; Uncomment ONE line below only if you want to pin a specific neural GPU manually:
+; Optional neural GPU binding. Leave commented for automatic selection.
+; 2radeonnr.backend.ini controls the vendor. Missing backend file keeps legacy AMD.
+; A binding must match exactly one verified non-render GPU. Remove it before swapping GPUs.
+; Bus is decimal bus:device:function. LUID and DXGI index may change after restart.
+; nr=bus:7:0:0
 ; nr=dev:0x7550
 ; nr=luid:00000000:00016E22
 ; nr=sub:2435148C

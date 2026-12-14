@@ -1,6 +1,7 @@
 #include "ngx_nvidia_backend.h"
 #include <cstdio>
 #include "nr_ngx_param.h"
+#include "nr_real_nvapi.h"
 #include <stdexcept>
 namespace NvidiaNR {
 namespace fs=std::filesystem;
@@ -91,11 +92,14 @@ void Session::bind(ID3D12Device* device,fs::path runtime,fs::path cache){
     dev=device;
     data=fs::absolute(cache);
     fs::create_directories(data);
+    RealNvapi::Ensure(data,trace);
+    RealNvapi::Scope realNvapiScope;
     auto root=fs::canonical(runtime);
     model=root/L"nvngx_dlssnr.dll";
     if(!fs::is_regular_file(model)) throw std::runtime_error("Missing nvngx_dlssnr.dll");
     if(GetModuleHandleW(model.filename().c_str())) throw std::runtime_error("Existing NR module");
     auto fw=load(root/L"nvngx.dll_dlssnr.dll");
+    RealNvapi::TrackModule(fw);
     resolve(fw,"dlssnr_call_create",create);
     resolve(fw,"dlssnr_call_evaluate_v2",eval);
     resolve(fw,"dlssnr_call_release",release);
@@ -108,6 +112,7 @@ void Session::bind(ID3D12Device* device,fs::path runtime,fs::path cache){
         HMODULE core=nullptr;
         if(!GetModuleHandleExW(0,L"_nvngx.dll",&core)) throw std::runtime_error("Lost NGX core");
         adoptedCore=core;
+        RealNvapi::TrackModule(core);
         int (*allocate)(void**);
         resolve(core,"NVSDK_NGX_D3D12_AllocateParameters",allocate);
         check(allocate(&caps),"AllocateParameters");
@@ -115,14 +120,30 @@ void Session::bind(ID3D12Device* device,fs::path runtime,fs::path cache){
         puts("NGX adopted existing core with private parameters");
     }else{
         caps=initCore(dev,data);
+        RealNvapi::TrackModule(GetModuleHandleW(L"_nvngx.dll"));
     }
     floatSlot=discoverFloatSlot(fw,caps);
     puts("NGX parameters ready");
 }
-Feature Session::make(Cmd cmd,U w,U h,Controls c){
+// Inspect resources without executing the model or keeping a loader reference.
+// Expose experimental switching only for the known SF 310.9.16 resource layout.
+bool hasDualModels(const fs::path& file){
+    HMODULE data=LoadLibraryExW(file.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if(!data) return false;
+    auto size=[&](const wchar_t* name){
+        auto r=FindResourceW(data,name,MAKEINTRESOURCEW(10));
+        return r ? SizeofResource(data,r) : 0ul;
+    };
+    const bool both=size(L"WEIGHTS_HT")==147695410 && size(L"WEIGHTS_CC_SMALL_FP8")==113893343;
+    FreeLibrary(data);
+    return both;
+}
+Feature Session::make(Cmd cmd,U w,U h,Controls c,ModelPreset preset){
     if(!caps) throw std::runtime_error("NGX not bound");
+    RealNvapi::Scope realNvapiScope;
     auto attempt=[&](){
-        auto hnd=create(model.c_str(),data.c_str(),dev,cmd,caps,w,h,0,c.intensity,c.style,c.structure,c.tone,c.skin,c.mask,0);
+        auto hnd=create(model.c_str(),data.c_str(),dev,cmd,caps,w,h,int(preset),c.intensity,c.style,c.structure,c.tone,c.skin,c.mask,0);
+        RealNvapi::TrackModule(GetModuleHandleW(L"nvngx_dlssnr.dll"));
         if(trace){
             char msg[180];
             sprintf_s(msg,"NR %ux%u snippetInit=0x%08X lastCreate=0x%08X handle=%d",w,h,unsigned(*lastInit),unsigned(*lastCreate),int(hnd!=nullptr));
@@ -161,9 +182,10 @@ Feature Session::make(Cmd cmd,U w,U h,Controls c){
     float value=-999;
     const int rc=static_cast<NgxParam*>(caps)->Get("DLSSNR.Intensity",&value);
     printf("intensity requested=%f get=%08X actual=%f\n",c.intensity,unsigned(rc),value);
-    return {handle,w,h,c};
+    return {handle,w,h,c,preset};
 }
 void Session::record(Cmd cmd,const Feature& f,Res color,Res motion,Res depth,Res output,bool reset,bool inverted,float sx,float sy){
+    RealNvapi::Scope realNvapiScope;
     U w=f.w,h=f.h;
     const auto& c=f.controls;
     int rc=eval(cmd,f.handle,caps,color,depth,motion,output,w,h,w,h,w,h,0,0,0,0,inverted,reset,
@@ -172,6 +194,7 @@ void Session::record(Cmd cmd,const Feature& f,Res color,Res motion,Res depth,Res
     check(rc,"Evaluate");
 }
 void Session::retire(Feature& f){
+    RealNvapi::Scope realNvapiScope;
     if(f.handle) release(f.handle);
     f={};
 }

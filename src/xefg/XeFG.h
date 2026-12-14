@@ -160,6 +160,13 @@ namespace XeFG
 	// Can be called from any thread, Library is only set once this says Loaded
 	LoadState State();
 	const LibraryInfo& Library();
+	// The resolved libxess_fg.dll module handle (may be a shadow-copied module)
+	HMODULE Module();
+	// Address of the internal unexported xefgD3D12Execute function (for NetworkPort/Timing hook)
+	void* InternalExecuteAddress();
+	// Original directory where libxess_fg.dll was located prior to shadow-copying (to find matching libxell.dll)
+	const std::filesystem::path& SourceDirectory();
+	void SetSourceDirectory(const std::filesystem::path& dir);
 
 	// Locates the hidden API in module, false when it isn't a build we can drive. Replaces the previous module's API
 	bool Resolve(HMODULE module);
@@ -167,6 +174,7 @@ namespace XeFG
 	// Process wide settings, they apply to contexts created afterwards
 	void SetMaxInterpolatedFrames(uint32_t maxFrames); // the library's default cap is 3
 	void OverrideModel(int32_t modelId);
+	void ClearModelOverride();
 	// The model a context on device picks without an override: the XMX network (17) only on Intel GPUs whose driver
 	// reports XMX. Creates and destroys a context, 0 when that fails
 	int32_t AutoModel(ID3D12Device* device);

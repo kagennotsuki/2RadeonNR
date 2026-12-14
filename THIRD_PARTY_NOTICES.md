@@ -104,4 +104,15 @@ The fork records its additional contributions and upstream attribution in its [N
 ### dlssg-to-xefg (XeFG Direct API, WaveMatrix WMMA, NetworkPort, HalfInputs, Timing)
 - **Upstream**: `FakeMichau/dlssg-to-xefg` — https://github.com/FakeMichau/dlssg-to-xefg
 - **License**: GNU General Public License v3.0 (`Licenses/dlssg-to-xefg-GPL3-LICENSE.txt`)
-- **Usage in 2RadeonNR**: Ported into `src/xefg/` (including precompiled shader headers in `src/xefg/shaders/`) to power B-form post-NR XeFG multi-frame generation, AMD int8 WMMA acceleration, NetworkPort flow/U-Net kernels, ShareFlows, padded MV splat, HalfInputs, and D3D12 GPU timestamp timing. Proprietary `libxess_fg.dll` is NOT bundled and is loaded dynamically at runtime from the user's installation.
+- **Usage in 2RadeonNR**: Ported into `src/xefg/` (including precompiled shader headers in `src/xefg/shaders/`) to power AMD int8 WMMA (`WaveMatrix`), NetworkPort flow/U-Net kernels, `libxess_fg.dll` 1.3.x loader & multi-frame unlock (`XeFG::SetMaxInterpolatedFrames`), and D3D12 GPU timestamp timing inside the official `xefgSwapChain` pipeline. Proprietary `libxess_fg.dll` and `libxell.dll` are NOT bundled and are loaded dynamically at runtime from the user's installation.
+
+### Coldwood1026/OptiScalerDp4aUnlock (`XeFGPacing`)
+- **Upstream**: <https://github.com/Coldwood1026/OptiScalerDp4aUnlock>
+- **License**: GNU General Public License v3.0 (GPL-3.0)
+- **Local license copy**: `Licenses/dlssg-to-xefg-GPL3-LICENSE.txt` (GPL-3.0 text)
+- **Usage in 2RadeonNR**: Adapted `OptiScaler/proxies/XeFGPacing.h` into `src/xefg/XeFGPacing.h` to wake up and repair Intel `libxess_fg.dll` (1.3.1.78)'s own internal software frame scheduler (`0x21EE30` / `0x224B30`) for smooth 2x-6x frame pacing on AMD and NVIDIA GPUs.
+
+### Intel XeSS-FG & XeLL SDK Headers
+- **Files**: `src/xefg/inc/xess_fg/xefg_swapchain.h`, `xefg_swapchain_d3d12.h`, `src/xefg/inc/xell/xell.h`, `xell_d3d12.h`
+- **License**: Intel XeSS SDK License (header notices preserved verbatim)
+- **Usage in 2RadeonNR**: Public C ABI headers for dynamically calling `libxess_fg.dll` (`xefgSwapChain*`) and `libxell.dll` (`xell*`) at runtime.

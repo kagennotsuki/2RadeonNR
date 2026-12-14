@@ -5,7 +5,7 @@
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
-#include "../nr_backend_config.h"
+#include "../nr_gpu_selection.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -160,22 +160,21 @@ HRESULT Prepare(State& s, ID3D11DeviceContext* context) {
         FAILED(parent->GetParent(IID_PPV_ARGS(&factory)))) return E_NOTIMPL;
 
     // The shared textures live on the game's adapter. The worker uses the existing cross-adapter transport.
-    ComPtr<IDXGIAdapter1> other;
-    unsigned bestRank = 0;
-    for (UINT i = 0;; ++i) {
-        ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(i, &adapter) != S_OK) break;
-        DXGI_ADAPTER_DESC1 desc{};
-        if (FAILED(adapter->GetDesc1(&desc)) || SameLuid(desc.AdapterLuid, gameDesc.AdapterLuid) ||
-            !NrBackend::matches(NrBackend::current(),desc.VendorId,gameDesc.AdapterLuid,desc.AdapterLuid) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
-        const unsigned rank = NrBackend::nvidia() ? 1u : desc.DeviceId == 0x7550 ? 3u : (desc.DeviceId & 0xff00) == 0x7500 ? 2u : 1u;
-        if (rank > bestRank) { bestRank = rank; other = std::move(adapter); }
-    }
-    if (!other) return DXGI_ERROR_NOT_FOUND;
+    auto options=NrGpu::enumerate(gameDesc.AdapterLuid,nullptr,factory.Get());
+    if(options.error) return DXGI_ERROR_NOT_FOUND;
     ComPtr<ID3D12Device> render, neural;
     HRESULT hr = D3D12CreateDevice(parent.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&render));
-    if (SUCCEEDED(hr)) hr = D3D12CreateDevice(other.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&neural));
     if (FAILED(hr)) return hr;
+    LUID selected{};
+    for(const auto& c:options.cards){
+        hr=D3D12CreateDevice(c.adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&neural));
+        if(SUCCEEDED(hr) && neural && SameLuid(neural->GetAdapterLuid(),c.luid)){
+            selected=c.luid;
+            break;
+        }
+        neural.Reset();
+    }
+    if(!neural) return DXGI_ERROR_NOT_FOUND;
     // ReShade 6.7+ exposes its native device through IID_UnwrappedObject. The worker owns these queues.
     constexpr GUID unwrapped = {0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
     const auto useNativeDevice = [&](ComPtr<ID3D12Device>& device) {
@@ -185,7 +184,7 @@ HRESULT Prepare(State& s, ID3D11DeviceContext* context) {
     };
     useNativeDevice(render);
     useNativeDevice(neural);
-    if (!SameLuid(render->GetAdapterLuid(), gameDesc.AdapterLuid) || SameLuid(render->GetAdapterLuid(), neural->GetAdapterLuid()))
+    if (!SameLuid(neural->GetAdapterLuid(),selected) || !SameLuid(render->GetAdapterLuid(), gameDesc.AdapterLuid) || SameLuid(render->GetAdapterLuid(), neural->GetAdapterLuid()))
         return DXGI_ERROR_INVALID_CALL;
 
     ComPtr<ID3D12Fence> ready, retired;

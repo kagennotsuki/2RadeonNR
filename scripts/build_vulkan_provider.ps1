@@ -30,7 +30,7 @@ $args = @(
     "/I""$src"" /I""$pluginSdk"" /I""$VulkanInclude"""
     """$src\vulkan\vulkan_provider.cpp"" ""$src\vulkan\vulkan_interop.cpp"" ""$src\vulkan\vulkan_present_copy.cpp"""
     """$src\vulkan\vulkan_shared_resources.cpp"" ""$src\vulkan\vulkan_b_capture.cpp"" ""$src\vulkan\vulkan_compute.cpp"""
-    '/link /MACHINE:x64 dxgi.lib dxcore.lib d3d12.lib user32.lib'
+    '/link /MACHINE:x64 dxgi.lib dxguid.lib dxcore.lib d3d12.lib user32.lib'
     "/OUT:""$target"" /IMPLIB:""$Out\2radeonnr_vk.lib"""
 ) -join ' '
 
@@ -51,7 +51,7 @@ try {
             '/DNOMINMAX /DWIN32_LEAN_AND_MEAN /DVK_USE_PLATFORM_WIN32_KHR'
             "/I""$src"" /I""$src\vulkan"" /I""$VulkanInclude"""
             """$project\verification\$probeName.cpp"" ""$src\vulkan\vulkan_compute.cpp"" ""$src\vulkan\vulkan_shared_resources.cpp"" ""$src\vulkan\vulkan_present_copy.cpp"" ""$src\vulkan\vulkan_interop.cpp"""
-            '/link /MACHINE:x64 dxgi.lib dxcore.lib d3d12.lib user32.lib'
+            '/link /MACHINE:x64 dxgi.lib dxguid.lib dxcore.lib d3d12.lib user32.lib'
             $probeLibrary
             "/OUT:""$Out\$probeName.exe"""
         ) -join ' '

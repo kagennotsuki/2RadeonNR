@@ -554,13 +554,93 @@ namespace RadeonInstaller
         }
     }
 
+    sealed class NvidiaDllReport
+    {
+        public bool Ready;
+        public string SourcePath;
+        public string Version;
+        public bool FromGameDir;
+        public bool ReusedWeightDll;
+        public string Error;
+
+        public static NvidiaDllReport Inspect(Game game, string nvDllSource, string weightSource)
+        {
+            if (!string.IsNullOrWhiteSpace(nvDllSource))
+            {
+                string found = FindNvDllPath(nvDllSource);
+                if (found == null)
+                    return new NvidiaDllReport { Error = "未在所选路径找到有效的 nvngx_dlssnr.dll（请重新选择 N 卡副卡 DLL）。" };
+                return MakeReady(found, false, false);
+            }
+            if (!string.IsNullOrWhiteSpace(weightSource))
+            {
+                string reused = FindNvDllPath(weightSource);
+                if (reused != null)
+                    return MakeReady(reused, false, true);
+            }
+            if (game != null && game.Supported)
+            {
+                string existing = Paths.Under(game.Root, @"2radeonnr-nvidia\nvngx_dlssnr.dll");
+                if (File.Exists(existing) && new FileInfo(existing).Length > 0)
+                    return MakeReady(existing, true, false);
+            }
+            return new NvidiaDllReport
+            {
+                Error = "已勾选「同时安装 N 卡副卡后端（实验）」，但尚未提供 nvngx_dlssnr.dll（RTX 50 系可用原版，RTX 20/30/40 系需用 ShortFuse OpenNR 跨代重建版）。请点击「选 N卡 DLL…」，或取消勾选。"
+            };
+        }
+
+        static NvidiaDllReport MakeReady(string path, bool fromGame, bool reusedWeight)
+        {
+            string ver = "";
+            try
+            {
+                var info = FileVersionInfo.GetVersionInfo(path);
+                if (info.FileMajorPart > 0)
+                    ver = string.Format("{0}.{1}.{2}", info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
+            }
+            catch { }
+            return new NvidiaDllReport
+            {
+                Ready = true,
+                SourcePath = path,
+                Version = ver,
+                FromGameDir = fromGame,
+                ReusedWeightDll = reusedWeight
+            };
+        }
+
+        static string FindNvDllPath(string input)
+        {
+            try
+            {
+                string trimmed = input.Trim().Trim('"');
+                if (File.Exists(trimmed) &&
+                    string.Equals(Path.GetFileName(trimmed), "nvngx_dlssnr.dll", StringComparison.OrdinalIgnoreCase) &&
+                    new FileInfo(trimmed).Length > 0)
+                    return Path.GetFullPath(trimmed);
+                if (Directory.Exists(trimmed))
+                {
+                    string direct = Path.Combine(trimmed, "nvngx_dlssnr.dll");
+                    if (File.Exists(direct) && new FileInfo(direct).Length > 0) return Path.GetFullPath(direct);
+                    string nested = Path.Combine(trimmed, "2radeonnr-nvidia", "nvngx_dlssnr.dll");
+                    if (File.Exists(nested) && new FileInfo(nested).Length > 0) return Path.GetFullPath(nested);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException || ex is IOException) { }
+            return null;
+        }
+    }
+
     sealed class InstallOptions
     {
         public string OptiSource = "redotter";
         public bool OptiPatcher;
         public bool OpenRr;
         public bool CrossGpuNr;
+        public bool NvidiaBackend;
         public string WeightSource;
+        public string NvidiaDllSource;
         public string DlssdSource;
         public bool IsOpenNr { get { return string.Equals(OptiSource, "opennr", StringComparison.OrdinalIgnoreCase); } }
         public string ModeId

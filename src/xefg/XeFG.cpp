@@ -398,13 +398,20 @@ namespace
 	}
 
 	XeFG::LibraryInfo library;
+	HMODULE resolvedModule = nullptr;
+	std::filesystem::path sourceDir;
 } // namespace
 
 const XeFG::LibraryInfo& XeFG::Library() { return library; }
+HMODULE XeFG::Module() { return resolvedModule; }
+void* XeFG::InternalExecuteAddress() { return reinterpret_cast<void*>(api.execute); }
+const std::filesystem::path& XeFG::SourceDirectory() { return sourceDir; }
+void XeFG::SetSourceDirectory(const std::filesystem::path& dir) { sourceDir = dir; }
 
 bool XeFG::Resolve(HMODULE module)
 {
 	api = {};
+	resolvedModule = nullptr;
 	library = { ModulePath(module) };
 	timeSite = nullptr;
 	timePatched = false;
@@ -483,20 +490,32 @@ bool XeFG::Resolve(HMODULE module)
 		!WriteCode(const_cast<uint8_t*>(residency[0]) + ResidencySiteOffset, Nop, sizeof(Nop)))
 		Log::Warn("Couldn't patch XeFG's residency priority check, it can fail to create heaps on AMD");
 
+	resolvedModule = module;
 	return true;
 }
 
 void XeFG::SetMaxInterpolatedFrames(uint32_t maxFrames)
 {
+	if (!api.settings || !api.layout)
+		return;
 	api.settings[api.layout->maxFramesSet] = 1;
 	memcpy(api.settings + api.layout->maxFrames, &maxFrames, sizeof(maxFrames));
 }
 
 void XeFG::OverrideModel(int32_t modelId)
 {
+	if (!api.settings || !api.layout)
+		return;
 	api.settings[api.layout->allowModelOverride] = 1;
 	api.settings[api.layout->modelOverrideSet] = 1;
 	memcpy(api.settings + api.layout->modelOverride, &modelId, sizeof(modelId));
+}
+
+void XeFG::ClearModelOverride()
+{
+	if (!api.settings || !api.layout)
+		return;
+	api.settings[api.layout->modelOverrideSet] = 0;
 }
 
 int32_t XeFG::AutoModel(ID3D12Device* device)

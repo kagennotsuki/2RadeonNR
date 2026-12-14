@@ -1,6 +1,7 @@
 #build scripts - portable standalone repo builds
 param(
-    [string]$Out = (Join-Path $PSScriptRoot '..\out\asi')
+    [string]$Out = (Join-Path $PSScriptRoot '..\out\asi'),
+    [switch]$XeFgD1
 )
 $ErrorActionPreference = 'Stop'
 $repo = Resolve-Path (Join-Path $PSScriptRoot '..')
@@ -21,6 +22,7 @@ $incs = @(
     (Join-Path $imgui 'backends'),
     $src,
     (Join-Path $src 'xefg'),
+    (Join-Path $src 'xefg\inc'),
     (Join-Path $minhook 'include')
 ) | ForEach-Object { "/I`"$_`"" }
 
@@ -55,6 +57,7 @@ $cl = @(
     'cl /nologo /LD /O2 /Ob2 /MT /GR /EHsc /std:c++20 /utf-8',
     '/DWIN32 /D_WINDOWS /DNDEBUG /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN',
     '/DTWO_RADEON_NR_ASI_BUILD /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release"',
+    $(if ($XeFgD1) { "/DNR_XEFG_D1" })
     ($incs -join ' '),
     ($cSrcs -join ' '),
     ($cppSrcs -join ' '),

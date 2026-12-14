@@ -207,8 +207,23 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
                               (float)g_nrTone, (float)g_nrStruct, (float)g_nrSkin, g_nrAutoMask ? 1u : 0u);
     };
 
+    const bool nv=NrBackend::nvidia();
+    const bool amd=NrBackend::current()==NrBackend::Choice::Amd || NrBackend::current()==NrBackend::Choice::LegacyAmd;
     const bool nrActive = ioNrOn ? (*ioNrOn != 0) : g_nrOn;
     if (BeginMenuSection(api, "运行状态 (2RadeonNR)", true)) {
+        if(api->Text){
+            std::string render,worker,why;
+            {
+                std::lock_guard guard(g_wiringLock);
+                render=g_renderLabel; worker=g_workerLabel; why=g_pickError;
+            }
+            if(!render.empty()) api->Text(("渲染卡  "+render).c_str());
+            if(!worker.empty()) api->Text(("NR 副卡  "+worker).c_str());
+            if(!why.empty()) api->Text(("选卡失败  "+why).c_str());
+            const char* backend=nv ? "NVIDIA" : amd ? "AMD" :
+                NrBackend::requested()==NrBackend::Choice::Auto ? "等待选卡" : "配置无效";
+            api->Text((std::string(NrBackend::requested()==NrBackend::Choice::Auto ? "后端（自动）  " : "后端  ")+backend).c_str());
+        }
         if (statusText && statusText[0] && api->Text) api->Text(statusText);
         if (api->TextDisabled) {
             const std::string hkSummary = "当前快捷键：" +
@@ -227,7 +242,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         const LONG failure=nrStartupError;
         if(failure || g_hardFail){
             if(ioNrOn) *ioNrOn=0;
-            const char* reason=failure==1 ? (NrBackend::nvidia() ? "找不到可用的 NVIDIA 副卡，请检查 Backend" : "找不到可用的 AMD 副卡，请检查 Backend") :
+            const char* reason=failure==1 ? (NrBackend::requested()==NrBackend::Choice::Auto ? "没有匹配的独立副卡，请检查显卡绑定" : NrBackend::nvidia() ? "找不到可用的 NVIDIA 副卡，请检查 Backend" : "找不到可用的 AMD 副卡，请检查 Backend") :
                 failure==2 ? "副卡队列或 NR 后端加载失败，检查运行库和 ngx_backend.log" :
                 failure==3 ? "初始化失败，检查 xess_proxy.log" :
                 failure==4 ? "NVIDIA 模型创建或推理失败，检查 ngx_backend.log" : "运行中断，检查 xess_proxy.log";
@@ -245,12 +260,12 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         }
         }
 
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
         bool keepOverlay = g_keepBOverlayUnfocused.load(std::memory_order_relaxed);
-        if (api->Checkbox && api->Checkbox("失焦时保留覆盖层", &keepOverlay))
+        if (api->Checkbox && api->Checkbox("失焦时保留覆盖层", &keepOverlay)) {
             g_keepBOverlayUnfocused.store(keepOverlay, std::memory_order_relaxed);
-        tip("开启后，切到其他窗口时继续输出 NR 覆盖层画面。游戏最小化时隐藏。可随其他设置一起保存。");
-#endif
+            BformPresentRetarget();
+        }
+        tip("开启后，切到其他窗口时继续保留独立覆盖层显示（自动退让到游戏窗口正上方，不遮挡前台窗口）；游戏最小化时自动隐藏。可随其他设置一起保存。");
 
         bool diagOn = (g_diagLogOn != 0);
         if (api->Checkbox && api->Checkbox("启用诊断日志（默认开启 · 上限 30MB）", &diagOn)) {
@@ -259,7 +274,9 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         tip("写 xess_proxy.log / ngx_backend.log 并自动控制在 30MB 内；零写盘时可关闭。");
 
         if (api->Button && api->Button("保存设置 (saved.ini)")) {
-            SaveParamsToFile(CaptureParams());
+            auto snapshot=CaptureParams();
+            if(nv && (nrActive || NrNvModel::busy.load())) snapshot.nvModelPreset=NrNvModel::forSave();
+            SaveParamsToFile(snapshot);
         }
         tip("将当前全部参数写入 xess_proxy.saved.ini。");
         if (api->SameLine) api->SameLine();
@@ -292,7 +309,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
 
     DrawTwoRadeonNrHotkeyMenu(api);
 
-    if (g_backendNgx && BeginMenuSection(api, NgxBackendHas010() ? "0.1.0-hotfix 网络模型与显存" : "0.0.9 网络模型与显存", true)) {
+    if (amd && g_backendNgx && BeginMenuSection(api, NgxBackendHas010() ? "0.1.0-hotfix 网络模型与显存" : "0.0.9 网络模型与显存", true)) {
         DrawNrNetworkMenu(
             [api](const char* label, int& value, const char* const* items, int count) {
                 return api->Combo && api->Combo(label, &value, items, count, nullptr);
@@ -305,9 +322,38 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
             [api](const char* label) { return api->Button && api->Button(label); });
     }
 
-    DrawTwoRadeonNrProcessingMenu(api, nrActive);
+    if(nv && BeginMenuSection(api,"NVIDIA 网络模型（实验）",true)){
+        const char* choices[]={"默认（沿用原行为）","预设 A · 旧模型","预设 B · 新模型"};
+        const int capability=NrNvModel::supported.load();
+        const int requested=NrNvModel::wanted();
+        const int applied=NrNvModel::applied.load();
+        static int lastRequest=-1;
+        static int32_t selection=0;
+        if(lastRequest!=requested){selection=requested; lastRequest=requested;}
+        if(capability==1){
+            if(api->Combo) api->Combo("模型预设",&selection,choices,3,nullptr);
+            if(api->Button && api->Button("应用模型")) NrNvModel::request(selection);
+            if(api->TextDisabled) api->TextDisabled("切换时可能短暂停顿。确认生效后点“保存设置”记住选择。");
+        }else if(api->TextDisabled){
+            api->TextDisabled(capability<0 ? "等待 NVIDIA 运行库初始化" : "未识别双模型资源，仅使用默认预设");
+        }
+        if(api->Text){
+            const int wanted=NrNvModel::wanted();
+            const std::string status=std::string("已应用预设  ")+(applied>=0 ? choices[applied] : "尚未确认");
+            api->Text(status.c_str());
+            if(NrNvModel::busy.load() || wanted!=applied)
+                api->Text((std::string(nrActive ? "等待推理确认  " : "启用 NR 后应用  ")+choices[wanted]).c_str());
+            if(NrNvModel::failed.load()>=0)
+                api->Text("上次预设请求未成功，请检查 ngx_backend.log 和 xess_proxy.log。");
+        }
+    }
+
+    if(amd) DrawTwoRadeonNrProcessingMenu(api, nrActive);
 
     if (BeginMenuSection(api, "NR 网络控制与推理分辨率", true)) {
+        if(!amd && !nv){
+            if(api->TextDisabled) api->TextDisabled("确定副卡后显示专属网络控制");
+        } else {
         bool ctrlOn = g_nrCtrlOn;
         if (api->Checkbox && api->Checkbox("启用网络参数控制", &ctrlOn)) { g_nrCtrlOn = ctrlOn; syncNgxControls(); }
         float fi = (float)g_nrIntensity, ft = (float)g_nrTone, fs = (float)g_nrStruct, fsk = (float)g_nrSkin;
@@ -326,6 +372,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         bool am = g_nrAutoMask;
         if (api->Checkbox && api->Checkbox("自动人物与皮肤掩码", &am)) { g_nrAutoMask = am; syncNgxControls(); }
 
+        }
         const char* scaleItems[] = {
             "0 固定 1080p (1920x1080 · 默认经典)",
             "1 50% 渲染分辨率",
@@ -350,7 +397,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         }
     }
 
-    if (BeginMenuSection(api, "图像预处理 (dlssnr-amd.ini)", false)) {
+    if (amd && BeginMenuSection(api, "图像预处理 (dlssnr-amd.ini)", false)) {
         static ULONGLONG lastPpWrite = 0;
         auto ppPut = [](const char* k, const std::string& v) { IniSetValue("Preprocess", k, v); };
         auto ppPutThrottled = [&](const char* k, const std::string& v) {
@@ -437,7 +484,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         }
     }
 
-    if (BeginMenuSection(api, "XeFG 帧生成（副卡后置多倍 · dlssg-to-xefg 核心）", true)) {
+    if (BeginMenuSection(api, "XeFG 帧生成（官方完整交换链 · 2x-6x）", true)) {
         Timing::TabDrawn();
         const char* xefgItems[] = {
             "关闭 (1x 原生直出)",
@@ -455,7 +502,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
             g_xefgMult.store(newMult, std::memory_order_relaxed);
             Log("菜单(XeFG): 切换倍率 %dx", newMult >= 2 ? newMult : 1);
         }
-        tip("在副卡 NR 合成与上采样完成后由 libxess_fg.dll 生成中间帧；默认关闭。可用快捷键在 1x 与上次倍率（默认 2x）间一键切换；scRGB FP16 将自动退回 1x 直出。");
+        tip("在副卡 NR 合成后由官方 libxess_fg.dll + libxell.dll 托管交换链并唤醒官方发牌器生成 2x-6x 中间帧；scRGB FP16 自动保持 1x 直出。");
 
         if (api->TextDisabled) {
             char xefgBuf[256];
@@ -463,46 +510,32 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
             api->TextDisabled(xefgBuf);
         }
 
-        const char* qtItems[] = {
-            "0 低延迟 (中位数目标 · 最低输入延迟)",
-            "1 默认均衡 (窗口峰值+0.5ms · 推荐防微卡)",
-            "2 极致顺滑 (窗口峰值+半步长 · 最稳间隔)"
-        };
-        int32_t qt = std::clamp(g_xefgQueueTarget.load(std::memory_order_relaxed), 0, 2);
-        if (api->Combo && api->Combo("步调队列目标 (Queue target)", &qt, qtItems, 3, nullptr)) {
-            g_xefgQueueTarget.store(qt, std::memory_order_relaxed);
-            Log("菜单(XeFG): QueueTarget -> %d", qt);
-        }
-        tip("控制统一呈交延迟余量：0 追求最低跟手延迟；1 消除 99% 微卡顿（推荐）；2 再加半步长余量追求极致匀速。");
-
-        bool evenPace = g_xefgEvenPacing.load(std::memory_order_relaxed);
-        if (api->Checkbox && api->Checkbox("均匀节拍锁相 (Even pacing)", &evenPace)) {
-            g_xefgEvenPacing.store(evenPace, std::memory_order_relaxed);
-            Log("菜单(XeFG): EvenPacing -> %d", (int)evenPace);
-        }
-        tip("开启后对原始帧到达时间做锁相滤波，容忍单帧 ±1 帧抖动而不弯曲画面播放速度（默认开启）。");
-
         static const char* kFpsCapLabels[] = {
             "关闭 (Off)",
-            "自动贴合副卡 (Auto)",
+            "自动锁帧 (按喂帧连续性)",
             "手动固定 (Manual)"
         };
         int32_t capMode = std::clamp(g_xefgFpsCapMode.load(std::memory_order_relaxed), 0, 2);
         if (api->Combo && api->Combo("原帧锁帧 (XeFG FPS cap)", &capMode, kFpsCapLabels, 3, nullptr)) {
             g_xefgFpsCapMode.store(capMode, std::memory_order_relaxed);
-            if (!g_useOptiFrameLimit) g_gameFpsLimiter.Reset();
+            g_gameFpsLimiter.Reset();
             Log("菜单(XeFG): FpsCapMode -> %d", capMode);
         }
+        tip("自动锁帧只检测喂给 XeFG 的真帧是否连续：发现真掉帧才降一档，长时间连续后轻微上抬试探，过滤切屏/开关菜单等假不连续。");
         if (capMode == 1 && api->Text) {
             const double autoFps = g_gameFpsLimiter.AutoTargetFps();
             const double autoMs  = g_gameFpsLimiter.AutoTargetMs();
+            uint32_t drops = 0, probes = 0;
+            bool inProbe = false;
+            g_gameFpsLimiter.GetDiag(drops, probes, inProbe);
+            char autoBuf[160];
             if (autoFps > 1.0) {
-                char autoBuf[128];
-                snprintf(autoBuf, sizeof(autoBuf), "  自动锁帧当前目标: %.1f FPS (%.1f ms)", autoFps, autoMs);
-                api->Text(autoBuf);
+                snprintf(autoBuf, sizeof(autoBuf), "  自动锁帧当前目标: %.0f FPS (%.1f ms)%s [降档:%u 试探上抬:%u]",
+                         autoFps, autoMs, inProbe ? " · 试探上抬中" : "", drops, probes);
             } else {
-                api->Text("  自动锁帧当前目标: 等待副卡采样...");
+                snprintf(autoBuf, sizeof(autoBuf), "  自动锁帧当前状态: 喂帧连续，暂无需限速 [降档:%u]", drops);
             }
+            api->Text(autoBuf);
         } else if (capMode == 2 && api->SliderInt) {
             int32_t capFps = std::clamp(g_xefgFpsCapManual.load(std::memory_order_relaxed), 20, 120);
             if (api->SliderInt("手动锁帧上限 (FPS)", &capFps, 20, 120, "%d FPS")) {
@@ -520,65 +553,38 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
             }
         }
 
-        // Upstream FakeMichau/dlssg-to-xefg settings
-        const bool noAmd = (Plugin::amdIntrinsics == Plugin::Xmx::Unsupported);
-        const bool noLinAlg = (Plugin::linAlg == Plugin::Xmx::Unsupported);
-        const bool noWm = noAmd && noLinAlg;
+        // AMD WaveMatrix + NetworkPort acceleration (auto-bypassed on NVIDIA secondary GPU)
+        if (amd) {
+            const bool noAmd = (Plugin::amdIntrinsics == Plugin::Xmx::Unsupported);
+            const bool noLinAlg = (Plugin::linAlg == Plugin::Xmx::Unsupported);
+            const bool noWm = noAmd && noLinAlg;
 
-        const char* wmItems[] = {
-            "关闭 (XeFG 原版着色器)",
-            "自动 (优先 AMD 扩展 / LinAlg)",
-            "AMD 驱动扩展 (RDNA4/3 int8 WMMA)",
-            "LinAlg (SM 6.10 矩阵)"
-        };
-        const bool wmDisabled[] = { false, noWm, noAmd, noLinAlg };
-        const auto curWm = Plugin::ForApi(Plugin::options.waveMatrices.load(std::memory_order_relaxed), false);
-        int32_t wmIdx = std::clamp((int32_t)curWm, 0, 3);
-        if (api->Combo && api->Combo("波矩阵加速 (Wave matrices)", &wmIdx, wmItems, 4, wmDisabled)) {
-            Plugin::options.waveMatrices.store((Plugin::WaveMatrices)wmIdx, std::memory_order_relaxed);
-            Log("菜单(XeFG): WaveMatrices -> %d", wmIdx);
+            const char* wmItems[] = {
+                "关闭 (XeFG 原版着色器)",
+                "自动 (优先 AMD 扩展 / LinAlg)",
+                "AMD 驱动扩展 (RDNA4/3 int8 WMMA)",
+                "LinAlg (SM 6.10 矩阵)"
+            };
+            const bool wmDisabled[] = { false, noWm, noAmd, noLinAlg };
+            const auto curWm = Plugin::ForApi(Plugin::options.waveMatrices.load(std::memory_order_relaxed), false);
+            int32_t wmIdx = std::clamp((int32_t)curWm, 0, 3);
+            if (api->Combo && api->Combo("波矩阵加速 (Wave matrices)", &wmIdx, wmItems, 4, wmDisabled)) {
+                Plugin::options.waveMatrices.store((Plugin::WaveMatrices)wmIdx, std::memory_order_relaxed);
+                Log("菜单(XeFG): WaveMatrices -> %d", wmIdx);
+            }
+            tip("使用 int8 波矩阵运行默认网络最重卷积层（等价输出，大幅降耗时）；切换后会安全重建 XeFG 上下文。");
+
+            bool netPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
+            if (api->Disabled) api->Disabled(noWm);
+            if (api->Checkbox && api->Checkbox("网络核心移植 (Network port)", &netPort)) {
+                Plugin::options.networkPort.store(netPort, std::memory_order_relaxed);
+                Log("菜单(XeFG): NetworkPort -> %d", (int)netPort);
+            }
+            if (api->Disabled) api->Disabled(false);
+            tip("用自研 WMMA 核替换整段光流网与融合 U-Net（与原版等价输出，显著降低 4K 3x-6x 副卡耗时）。");
+        } else if (api->TextDisabled) {
+            api->TextDisabled("副卡加速: 当前为 N 卡副卡后端，已自动跳过 AMD 波矩阵/网络核心移植，走 Intel 官方原生路径。");
         }
-        tip("使用 int8 波矩阵运行默认网络最重卷积层（等价输出，大幅降耗时）；切换后会安全重建 XeFG 上下文。");
-
-        bool netPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
-        if (api->Disabled) api->Disabled(noWm);
-        if (api->Checkbox && api->Checkbox("网络核心移植 (Network port)", &netPort)) {
-            Plugin::options.networkPort.store(netPort, std::memory_order_relaxed);
-            Log("菜单(XeFG): NetworkPort -> %d", (int)netPort);
-        }
-        if (api->Disabled) api->Disabled(false);
-        tip("用自研 WMMA 核替换整段光流网与融合 U-Net（与原版等价输出，显著降低 4K 4x/6x 副卡耗时）。");
-
-        bool shareFlows = Plugin::options.shareFlows.load(std::memory_order_relaxed);
-        if (api->Checkbox && api->Checkbox("多倍帧共享光流 (Share flow nets)", &shareFlows)) {
-            Plugin::options.shareFlows.store(shareFlows, std::memory_order_relaxed);
-            Log("菜单(XeFG): ShareFlows -> %d", (int)shareFlows);
-        }
-        tip("3x/4x 时多张插帧共享同一套光流推理以大幅提速（5x/6x 始终启用）。");
-
-        const bool halfUsable = Plugin::halfInputsUsable.load(std::memory_order_relaxed);
-        bool halfIn = halfUsable && Plugin::options.halfInputs.load(std::memory_order_relaxed);
-        if (api->Disabled) api->Disabled(!halfUsable);
-        if (api->Checkbox && api->Checkbox("半分辨率 MV 与深度 (Half-res inputs)", &halfIn)) {
-            Plugin::options.halfInputs.store(halfIn, std::memory_order_relaxed);
-            Log("菜单(XeFG): HalfInputs -> %d", (int)halfIn);
-        }
-        if (api->Disabled) api->Disabled(false);
-        tip("仅在未开启超分或 Native AA（MV/深度与输出同尺寸）时生效，可进一步降低副卡耗时。");
-
-        const bool noXmx = (Plugin::xmx == Plugin::Xmx::Unsupported);
-        bool xmxOn = !noXmx && Plugin::options.xmxNetwork.load(std::memory_order_relaxed);
-        if (api->Disabled) api->Disabled(noXmx);
-        if (api->Checkbox && api->Checkbox("XMX 网络 (仅 Intel GPU)", &xmxOn)) {
-            Plugin::options.xmxNetwork.store(xmxOn, std::memory_order_relaxed);
-        }
-        if (api->Disabled) api->Disabled(false);
-
-        bool uiInterp = true;
-        if (api->Disabled) api->Disabled(true);
-        if (api->Checkbox) api->Checkbox("UI 插帧 (B 形态无独立 HUDless)", &uiInterp);
-        if (api->Disabled) api->Disabled(false);
-        tip("B 形态在 NR 合成后取色，无游戏独立 HUDless 纹理，因此 UI 与画面一同插帧。");
 
         bool dbgLines = Plugin::options.debugLines.load(std::memory_order_relaxed);
         if (api->Checkbox && api->Checkbox("调试线 (Debug lines · 不保存)", &dbgLines)) {
@@ -592,6 +598,8 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         if (api->Checkbox && api->Checkbox("显示角落浮层 (PgUp 开关)", &hudOn)) {
             g_hudOn.store(hudOn, std::memory_order_relaxed);
         }
+        if(api->TextDisabled && hudOn)
+            api->TextDisabled("NR GPU 为副卡推理耗时，预热 8 帧后统计最近 120 个有效样本。详细模式显示分位数（毫秒）。");
         const char* hudModeItems[] = { "精简模式 (FPS + NR/XeFG)", "详细模式 (含估算 PC 延迟 / 副卡耗时 / 格式)" };
         int32_t hudDet = g_hudDetail.load(std::memory_order_relaxed) ? 1 : 0;
         if (api->Combo && api->Combo("浮层信息量 (PgDn 切换)", &hudDet, hudModeItems, 2, nullptr)) {

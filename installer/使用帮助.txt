@@ -1,6 +1,8 @@
 2RadeonNR 安装器（完全免费，如付费购买请立即退款！）
 作者：kagennotsuki · 仓库：https://github.com/kagennotsuki/2RadeonNR
-Windows x64 · 2026-12-08
+Windows x64 · 2026-12-14 v26.2（全路线官方 XeFG 2x–6x + 官方发牌器 + 宿主原帧锁帧 + 全代理自选与主A副N兼容修复）
+
+三条安装路线（普通 DX12 / Vulkan / RE 引擎）均已接入官方 XeFG 补帧模块（支持 2x–6x 补帧与官方均匀发牌器）、连续性自动锁帧与宿主原帧限速。NR 菜单设置手动档或自动档均直接委托给宿主执行，关闭后恢复宿主既有设置，不写入 OptiScaler.ini。
 
 安装与组件自由组合
 1. 把下载的压缩包（共三块，按需解压合并到同一个普通文件夹：Part 1 跨卡 NR 与安装器、Part 2 DX12/Vulkan RedOtter、Part 3 RE 引擎 OpenNR）解压后双击 2RadeonNR-Installer.exe。
@@ -35,7 +37,7 @@ Windows x64 · 2026-12-08
 离线包内 payload\ 与 Licenses\ 已按来源清晰隔离，详见根目录 来源目录说明.md：
 - payload\redotter\：RedOtter（原 TheAutomatic，2.3.0-alpha1）提供的主线 OptiScaler 10.0.0-dev、DX12 内置 OpenRR（openrr-amd）、Vulkan FFX/XeSS 依赖库及 modeltools\ 权重转换工具。
 - payload\opennr\：OpenNR（zmodelerlover/OpenNR-Installer 1.0.1 与 MatheusFerreiraS/OpenNR-OptiScaler 0.7.1-opennr）提供的 RE 引擎版 OptiScaler、OpenRR 0.1.8 运行时与 praydog REFramework（dinput8.dll）。
-- payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix，https://gitlab.com/mochizuki0323/DLSSNR-AMD）的跨卡 NR 插件、Vulkan Host/Worker 与共享核心 dlssnr_core.dll；B 形态副卡后置 XeFG 多倍帧生成与 WMMA/NetworkPort 加速核心参考来自 FakeMichau / dlssg-to-xefg（https://github.com/FakeMichau/dlssg-to-xefg · GPL-3.0，详见 Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt）。
+- payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix，https://gitlab.com/mochizuki0323/DLSSNR-AMD）的跨卡 NR 插件、Vulkan Host/Worker 与共享核心 dlssnr_core.dll；副卡后置 XeFG 多倍帧生成（2x–6x）与 AMD WMMA/NetworkPort 加速参考来自 FakeMichau / dlssg-to-xefg（https://github.com/FakeMichau/dlssg-to-xefg · GPL-3.0，详见 Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt）；官方 XeFG 发牌器（独立均匀发牌调度）唤醒实现参考来自 Coldwood1026 / OptiScalerDp4aUnlock（https://github.com/Coldwood1026/OptiScalerDp4aUnlock · GPL-3.0，详见 Licenses\2RadeonNR-THIRD_PARTY_NOTICES.md）。
 
 快捷键与 XeFG / 锁帧调试说明（进游戏后）
 - 通用：Insert 打开 OptiScaler 菜单；Ctrl + F11 循环切换 NR 模型。
@@ -46,9 +48,11 @@ Windows x64 · 2026-12-08
   · Page Up：开启 / 关闭角落性能与延迟浮层
   · Page Down：切换角落浮层精简 / 详细模式
   （以上热键均可在面板「快捷键设置」中单键重绑，随「保存设置」写入 xess_proxy.saved.ini。）
-- 【重要】XeFG 补帧倍率（2x–6x）与原帧锁帧需要玩家自行调试：
-  · 不同游戏分辨率、主副卡负载与显示器刷新率差异较大，请结合角落浮层（Page Up）实测自行调整 XeFG 倍率（2x–6x）以及「原帧锁帧」（关闭 / 自动贴合副卡 / 手动固定 20–120 FPS）。
-  · 开启 2RadeonNR 内置原帧锁帧时，请勿同时开启 OptiScaler、RTSS、驱动或游戏内置锁帧（多处锁帧叠加会导致节拍抖动或帧率对半跌落）。
+- 【重要】XeFG 补帧倍率（2x–6x）与原帧锁帧说明：
+  · 本版已改为完整官方 XeFG 模块并唤醒官方均匀发牌器，副卡会自动把补出来的帧均匀铺平输出。
+  · 不同游戏分辨率、主副卡负载与显示器刷新率差异较大，可结合角落浮层（Page Up）自行调整 XeFG 倍率（2x–6x）以及「原帧锁帧」（关闭 / 自动贴合副卡 / 手动固定 20–120 FPS）。
+  · 「原帧锁帧」完全委托给各路线的 OptiScaler 宿主执行（无内置休眠锁帧，输入延迟更低）；「自动贴合副卡」会根据喂给 XeFG 模块的帧是否连续自动微调上限。
+  · 开启 NR 菜单原帧锁帧时，请勿同时开启 RTSS、驱动或游戏内置锁帧（多处锁帧叠加会导致节拍抖动或帧率跌落）。
 - 默认内置 UI 自动直通：打开游戏内 UI/菜单期间自动隐藏 DComp 覆盖层并走原生直通，关闭 UI 后自动恢复 NR 画面。
 
 接管与卸载
@@ -57,3 +61,10 @@ Windows x64 · 2026-12-08
 
 排查
 查看游戏目录 OptiScaler.log、dlssnr-amd.log、xess_proxy.log、%LOCALAPPDATA%\2RadeonNR\Installer\installer.log，以及 来源目录说明.md。
+
+双后端可选安装（同时安装 N 卡副卡后端 · 实验性）
+- 默认不勾选「同时安装 N 卡副卡后端（实验）」，仅按常规 AMD 副卡模式安装（支持双 A 与主 N 副 A）。
+- 勾选后，安装器会额外写入 2radeonnr.backend.ini（默认 Backend=Auto，升级保留手动修改）与开源转发器 2radeonnr-nvidia\nvngx.dll_dlssnr.dll，并将您提供的本地 nvngx_dlssnr.dll 部署到 2radeonnr-nvidia\nvngx_dlssnr.dll（离线包不含任何 NVIDIA 专有权重）：
+  · RTX 50 系：可直接使用 NVIDIA 原版 nvngx_dlssnr.dll（若上方已选 nvngx_dlssnr.dll，安装器会自动复用）；
+  · RTX 20 / 30 / 40 系：需使用 ShortFuse OpenNR（clshortfuse/openNR）离线重建的跨代兼容版 nvngx_dlssnr.dll，可通过「选 N卡 DLL…」单独指定。
+- 取消勾选重新安装或卸载时，安装器会自动清理 2radeonnr.backend.ini 与 2radeonnr-nvidia\ 目录。提示：N 卡副卡模式仍属实验性，当前 v26 已完成双 A 与主 N 副 A 三路线实机验收。

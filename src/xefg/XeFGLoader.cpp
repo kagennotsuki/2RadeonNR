@@ -67,51 +67,50 @@ namespace
 		if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
 			return false;
 
-		HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		// Always isolate via a unique-basename shadow copy in %TEMP%\2radeonnr_xefg_cache\ so we get
+		// a clean, unhooked instance even when the game or OptiScaler already loaded & hooked libxess_fg.dll.
+		wchar_t wantFull[MAX_PATH]{};
+		GetFullPathNameW(path.c_str(), MAX_PATH, wantFull, nullptr);
+		HMODULE module = nullptr;
+		bool isShadow = false;
+		WIN32_FILE_ATTRIBUTE_DATA fad{};
+		if (wantFull[0] && GetFileAttributesExW(wantFull, GetFileExInfoStandard, &fad))
+		{
+			wchar_t tmpDir[MAX_PATH]{};
+			if (GetTempPathW(MAX_PATH, tmpDir))
+			{
+				std::wstring cacheDir = std::wstring(tmpDir) + L"2radeonnr_xefg_cache\\";
+				CreateDirectoryW(cacheDir.c_str(), nullptr);
+				wchar_t shadowName[128]{};
+				swprintf_s(shadowName, L"2r_xefg_%lu_%lu.dll",
+					(unsigned long)fad.nFileSizeLow,
+					(unsigned long)fad.ftLastWriteTime.dwLowDateTime);
+				std::wstring shadowPath = cacheDir + shadowName;
+				if (GetFileAttributesW(shadowPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+					CopyFileW(wantFull, shadowPath.c_str(), FALSE);
+				if (HMODULE sm = LoadLibraryExW(shadowPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))
+				{
+					Log::Info("Isolated clean libxess_fg.dll via shadow copy ({})", path.string());
+					module = sm;
+					isShadow = true;
+				}
+			}
+		}
+		if (!module)
+		{
+			module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		}
 		if (!module)
 		{
 			Log::Warn("Can't load {}", path.string());
 			return false;
 		}
 
-		// If the game already loaded an older libxess_fg.dll (e.g. 1.1.0.19 in bin\x64),
-		// Windows returns that existing handle by basename instead of loading `path`.
-		// Load via a unique-basename shadow copy in %TEMP%\2radeonnr_xefg_cache\.
-		wchar_t loadedPath[MAX_PATH]{};
-		wchar_t wantFull[MAX_PATH]{};
-		GetModuleFileNameW(module, loadedPath, MAX_PATH);
-		GetFullPathNameW(path.c_str(), MAX_PATH, wantFull, nullptr);
-		bool isShadow = false;
-		if (loadedPath[0] && wantFull[0] && _wcsicmp(loadedPath, wantFull) != 0)
-		{
-			WIN32_FILE_ATTRIBUTE_DATA fad{};
-			if (GetFileAttributesExW(wantFull, GetFileExInfoStandard, &fad))
-			{
-				wchar_t tmpDir[MAX_PATH]{};
-				if (GetTempPathW(MAX_PATH, tmpDir))
-				{
-					std::wstring cacheDir = std::wstring(tmpDir) + L"2radeonnr_xefg_cache\\";
-					CreateDirectoryW(cacheDir.c_str(), nullptr);
-					wchar_t shadowName[128]{};
-					swprintf_s(shadowName, L"2r_xefg_%lu_%lu.dll",
-						(unsigned long)fad.nFileSizeLow,
-						(unsigned long)fad.ftLastWriteTime.dwLowDateTime);
-					std::wstring shadowPath = cacheDir + shadowName;
-					if (GetFileAttributesW(shadowPath.c_str()) == INVALID_FILE_ATTRIBUTES)
-						CopyFileW(wantFull, shadowPath.c_str(), FALSE);
-					if (HMODULE sm = LoadLibraryExW(shadowPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))
-					{
-						Log::Info("Isolated newer libxess_fg.dll via shadow copy ({})", path.string());
-						FreeLibrary(module);
-						module = sm;
-						isShadow = true;
-					}
-				}
-			}
-		}
-
 		if (TryModule(module))
+		{
+			XeFG::SetSourceDirectory(path.parent_path());
 			return true;
+		}
 
 		if (!isShadow)
 			FreeLibrary(module);
@@ -172,6 +171,7 @@ namespace
 			if (!TryModule(module))
 				continue;
 
+			XeFG::SetSourceDirectory(ModulePath(module).parent_path());
 			HMODULE pinned = nullptr;
 			GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(module), &pinned);
 			return true;

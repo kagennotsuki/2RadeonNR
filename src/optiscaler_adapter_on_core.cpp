@@ -1134,6 +1134,7 @@ namespace Step2bDxgi {
 
     static void AdoptSwapChain(IUnknown* device, IDXGISwapChain* sc) {
         if (!device || !sc) return;
+        if (AmdNrIsBformSwapChain(sc)) return;
         ComPtr<ID3D12CommandQueue> queue;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) return;
 
@@ -1314,14 +1315,24 @@ static bool HasNgxD3D12Exports(HMODULE m) {
            GetProcAddress(m, "NVSDK_NGX_D3D12_ReleaseFeature") != nullptr;
 }
 
+static bool IsOptiScalerHostModule(HMODULE m) {
+    return HasNgxD3D12Exports(m) &&
+           (GetProcAddress(m, "OptiScaler_SetNrFrameLimit") != nullptr ||
+            GetProcAddress(m, "CreateDXGIFactory1") != nullptr ||
+            GetProcAddress(m, "GetFileVersionInfoW") != nullptr);
+}
+
 static HMODULE FindOptiScalerHostModule() {
     HMODULE selfMod = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&FindOptiScalerHostModule), &selfMod);
 
-    for (const wchar_t* name : { L"dxgi.dll", L"OptiScaler.dll", L"d3d12.dll", L"version.dll", L"winmm.dll", L"dbghelp.dll" }) {
+    for (const wchar_t* name : { L"dxgi.dll", L"OptiScaler.dll", L"d3d12.dll", L"version.dll", L"winmm.dll", L"dbghelp.dll", L"wininet.dll", L"winhttp.dll" }) {
         HMODULE m = GetModuleHandleW(name);
         if (m && m != selfMod && HasNgxD3D12Exports(m)) return m;
+    }
+    if (HMODULE nvngx = GetModuleHandleW(L"nvngx.dll")) {
+        if (nvngx != selfMod && IsOptiScalerHostModule(nvngx)) return nvngx;
     }
 
     HMODULE fallback = nullptr;
@@ -1334,11 +1345,14 @@ static HMODULE FindOptiScalerHostModule() {
                 HMODULE m = reinterpret_cast<HMODULE>(me.modBaseAddr);
                 if (!m || m == selfMod) continue;
                 if (_wcsicmp(me.szModule, L"dlssnr_core.dll") == 0 ||
-                    _wcsicmp(me.szModule, L"_nvngx.dll") == 0 ||
-                    _wcsicmp(me.szModule, L"nvngx.dll") == 0) {
+                    _wcsicmp(me.szModule, L"_nvngx.dll") == 0) {
                     continue;
                 }
-                if (!HasNgxD3D12Exports(m)) continue;
+                if (_wcsicmp(me.szModule, L"nvngx.dll") == 0) {
+                    if (!IsOptiScalerHostModule(m)) continue;
+                } else if (!HasNgxD3D12Exports(m)) {
+                    continue;
+                }
                 if (_wcsicmp(me.szModule, L"dxgi.dll") == 0 || _wcsicmp(me.szModule, L"OptiScaler.dll") == 0) {
                     fallback = m;
                     break;

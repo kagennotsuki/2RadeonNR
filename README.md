@@ -4,13 +4,13 @@
 > 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
 > 许可：**PolyForm Noncommercial License 1.0.0**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
-**核心能力：由主卡负责游戏渲染与超分 / 光线重建，AMD 副卡基于主卡传入的完整运动矢量（MV）与深度（Depth）引导数据，独立完成两大核心工作——① Neural Radiance（NR）神经网络画质推理，与 ② 后置 XeFG 多倍帧生成（`2x–6x`），并通过 DComp 透明覆盖层直接呈现在副卡显示器上。**
+**核心能力：由主卡负责游戏渲染与超分 / 光线重建，独立副卡基于主卡传入的完整运动矢量（MV）与深度（Depth）引导数据，独立完成两大核心工作——① Neural Radiance（NR）神经网络画质推理，与 ② 后置 XeFG 多倍帧生成（`2x–6x`），并通过 DComp 透明覆盖层直接呈现在副卡显示器上。**
 
 其余能力（DX12 / RE 引擎 / Vulkan 三路线跨卡采集、锁相步调与双线程解耦、宿主原帧锁帧、角落性能浮层、UI 自动直通、统一热键及离线图形安装器）均围绕上述两大副卡核心展开，用于保障稳定接管、画面节奏与开箱即用。
 
-**支持主 N 副 A 和双 A。** 主卡可用 NVIDIA 或 AMD，副卡使用 AMD，负责 NR 推理和后置 XeFG。
+**支持双 A、主 N 副 A，以及实验性主 A 副 N / 双 N（需自备对应 `nvngx_dlssnr.dll`）。** 主卡可用 NVIDIA 或 AMD，副卡默认使用 AMD，也可在安装器勾选启用实验性 NVIDIA 副卡后端。
 
-[下载完整版或按需分包](https://github.com/kagennotsuki/2RadeonNR/releases/latest)
+[前往下载最新 Release](https://github.com/kagennotsuki/2RadeonNR/releases)
 
 ---
 
@@ -19,24 +19,24 @@
 1. **核心一：AMD 副卡独立执行带运动矢量与深度引导的 NR 推理（`dlssnr_core.dll`）**
    - 从游戏超分入口零阻塞采集当前渲染帧颜色、**运动矢量（MV）**、**深度（Depth）**、抖动（Jitter）、曝光及 HDR（`HDR10 PQ` / `scRGB FP16`）数据，通过 6 槽环形队列跨卡传给 AMD 副卡独立推理，主卡不承担 NR 算力开销。
    - 使用 `DLSSNR-AMD 0.1.0-hotfix` 处理管线（现行处理 / `wilsjo2` / `RenoDX`），并移植 0.1.1 的部分交错和运动矢量改动。P1–P6 防闪烁校正涵盖子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复。支持 RDNA4 及 RDNA3 `20261204-ultra-new`（`Layers = 4` 等全优化档位）。
-2. **核心二：AMD 副卡后置 XeFG 多倍帧生成（`2x–6x`）**
-   - 紧接副卡 NR 推理之后，复用同一份已对齐的彩色帧 + **MV + Depth** 引导数据在副卡上直接执行 **XeFG 2x–6x** 多倍补帧，主卡只需输出原帧即可享受多倍顺滑帧率。
-   - 基于 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（GPL-3.0）底层直调（运行时动态加载本地 `libxess_fg.dll`，锁定 `Model 18` 与 AMD Residency 补丁，兼容 SDR / HDR10 PQ），启用 RDNA4/RDNA3 INT8 `WaveMatrix`（WMMA）、`NetworkPort` 自研光流/U-Net 内核、`ShareFlows`、半分辨率 MV/Depth 与 `XeFGSplatPadded`。
-   - **配套输出管线**：拆分为 `GenThread`（专职计算）+ `PresentThread`（专职呈交）真双线程 Ping-Pong 池与 6 槽引脚池，结合 `PhaseClock` + `MomentDelayPacer` 锁相步调器、`FLIP_DISCARD`、`DXGI_PRESENT_DO_NOT_WAIT` 防倒灌与 `Auto backpressure` 自适应防丢帧背压。
+2. **核心二：AMD 副卡后置官方 XeFG 多倍帧生成（`2x–6x`）与官方发牌器**
+   - 紧接副卡 NR 推理之后，复用同一份已对齐的彩色帧 + **MV + Depth** 引导数据在副卡上直接运行完整官方 **`xefgSwapChain`** 模块实现 **2x–6x** 多倍补帧，并唤醒 Intel 官方独立发牌器（独立均匀发牌调度，参考 [`Coldwood1026/OptiScalerDp4aUnlock`](https://github.com/Coldwood1026/OptiScalerDp4aUnlock)，GPL-3.0），主卡只需输出原帧即可在副卡获得均匀平滑的多倍帧率。
+   - 保留来自 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（GPL-3.0）的 AMD INT8 `WaveMatrix`（WMMA）与 `NetworkPort` 光流/融合加速（在 NVIDIA 副卡上自动跳过），并通过独立临时目录隔离加载 `libxess_fg.dll` 与 `libxell.dll`，避免与宿主挂钩冲突。
+   - **极简薄层管线与宿主原帧锁帧**：采用单层薄呈交线程 + 仅检测喂帧连续性的自动锁帧，全部原帧锁帧（手动 / 自动贴合副卡）直接委托给各路线 OptiScaler 宿主执行（无内置休眠锁帧，延迟更低）。
 
 ---
 
-## 本版更新（2026-12-12 · 并合入 2026-12-13 P1 + Fix3 源码）
+## 本版更新（2026-12-15 · `1.0.0-alpha.1`）
 
-- **主 N 副 A 选卡**。普通 DX12 和 RE 引擎通过 DXCore 补查 DXGI 漏掉的 AMD 硬件，创建设备后核对 LUID。双 A 沿用 DXGI 选卡。Vulkan 需要游戏能枚举到两张显卡。
-- **NR 菜单原帧锁帧**。普通 DX12 使用 RedOtter，Vulkan 使用 OptiScaler 原生 Vulkan Present，RE 引擎使用 OpenNR。按 `Del` 即可切换手动、自动或关闭。关闭后恢复宿主原设置。
-- **日志精简**。停用 BTRACE1 逐帧追踪，保留选卡、XeFG 汇总和锁帧诊断。
-- **完整包与按需分包**。三条路线已通过隔离安装。主 N 副 A 在普通 DX12 游戏中已通过实测。Vulkan 和 RE 引擎已通过独立交换链限帧测试，开启 XeFG 后的游戏内自动锁帧仍待验收。
-- **P1 实验性 NVIDIA 副卡后端与 Fix3 呈现/节拍修复（2026-12-13 合入）**。合入 `ngx_nvidia_backend` / `nr_backend_config` 多后端选卡与 9 档切换（开发预览，双 N 初步跑通、主 A 副 N 仍待实机验收，仅副卡呈现），以及 Fix3 的副卡呈现队列扩容围栏/排空、AMD 主卡初始化重试与启动失败原因提示，并与 12.12 宿主限帧接口完成合并。
+- **全路线官方 XeFG `2x–6x` 重构**：拆除旧版自研锁相步调器与双托盘，改用完整官方 `xefgSwapChain` + 唤醒官方均匀发牌器（致谢 `Coldwood1026/OptiScalerDp4aUnlock`，GPL-3.0），支持 `1x–6x` 无重建热切、HUDLESS UI 自动分离与连续性自动锁帧；AMD 副卡保留 `WaveMatrix` / `NetworkPort` 加速，NVIDIA 副卡自动跳过。
+- **实验性 NVIDIA 副卡后端与主 A 副 N 全兼容**：支持九档预设热切、NR GPU 耗时监控，新增内核 WDDM 选卡（兼容 `Spoofing.Dxgi=auto/true`）、隔离真 `nvapi64.dll`（兼容 `UseFakenvapi=true`）与官方 XeFG Model 18 / 4K HDR10 修复；安装器新增「同时安装 N 卡副卡后端（实验）」可选开关（离线包零专有权重）。
+- **OpenRR（DLSS-RR 光线重建）直接状态还原统一路径**：借鉴 `DLSSNR-AMD` 与 `OtterRR`，在原生 `D3D12Core.dll` 上追踪并还原计算状态，将 OpenRR 原地打包汇入 8 槽常规路线，彻底消除 4 槽暂存丢帧、覆盖层高频闪断与 XeFG 掉帧，并修复 DX12 `Delete` 菜单后缓冲校验秒关（`0x80070057`）。
+- **独立覆盖层失焦保留与多代理修复**：修复三路线独立覆盖层失焦强制隐藏并加入 Z 序退让；安装器修复代理切回、`wininet.dll`/`winhttp.dll` 全代理支持与 RE 引擎多代理宿主识别。
+- **全新四分包 + 小白一键整合解压脚本**：核心程序包拆为 **~8.8 MB**（`0号包`），后续小更新仅需重下 0 号包；随附 `双击我-一键整合解压.cmd` 自动防错合并与底包版本校验。
 
-DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为**实验功能，游戏内未测试**。它们已通过独立探针，v25 安装器未提供这两类安装选项。
+DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为**实验功能，游戏内未测试**，安装器暂未提供这两类安装选项。
 
-[完整更新说明](https://github.com/kagennotsuki/2RadeonNR/releases/latest)
+[完整更新说明](https://github.com/kagennotsuki/2RadeonNR/releases)
 
 ---
 
@@ -46,8 +46,10 @@ DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为
   - 本项目副卡端神经网络推理核心基于 `mochizuki0323/DLSSNR-AMD` **0.1.0-hotfix**（提交 `c538883e79d0b13601f7ddd0d5e6e231bb619aa9`），通过 [`src/stage1_dlssnr_core/build_dlssnr_core_010.py`](src/stage1_dlssnr_core/build_dlssnr_core_010.py) 剥离单卡 Hook，生成专供跨卡调度的无头 `dlssnr_core.dll`。
 - **最初架构思路启发**：[**maohgad-web / Neural-coprocessor**](https://github.com/maohgad-web/Neural-coprocessor)（MIT License；另社区分支如 [NO1950/Neural-coprocessor](https://github.com/NO1950/Neural-coprocessor)）
   - “渲染主卡负责常规光栅/超分、第二张 GPU 作为协处理器执行终端神经后处理与呈现”的双卡协作思想最初受其启发，并重构为面向 AMD 副卡、D3D12↔Vulkan 共享句柄零拷贝与 DComp 直出的原生实现。
-- **副卡后置 XeFG 帧生成核心参考**：[**FakeMichau / dlssg-to-xefg**](https://github.com/FakeMichau/dlssg-to-xefg)（GNU General Public License v3.0，完整许可见 [`Licenses/dlssg-to-xefg-GPL3-LICENSE.txt`](Licenses/dlssg-to-xefg-GPL3-LICENSE.txt)）
-  - 本项目 `src/xefg/` 移植自其 `XeFG` 底层直调、`WaveMatrix` AMD INT8 WMMA 加速、`NetworkPort` 光流与融合 U-Net 内核、`ShareFlows`、`HalfInputs` 与 GPU Timestamp 计时模块，并结合双线程 Ping-Pong 池与锁相步调器运行于 B 形态副卡管线。运行时动态加载 `libxess_fg.dll`，v25 的 RedOtter 和 OpenNR 组件均随附 Intel XeSS FG 1.3.1.78。该运行库的许可见安装包内的 `Licenses/RedOtter/XeSS_LICENSE.txt`。
+- **副卡后置 XeFG 帧生成加速核心参考**：[**FakeMichau / dlssg-to-xefg**](https://github.com/FakeMichau/dlssg-to-xefg)（GNU General Public License v3.0，完整许可见 [`Licenses/dlssg-to-xefg-GPL3-LICENSE.txt`](Licenses/dlssg-to-xefg-GPL3-LICENSE.txt)）
+  - 本项目 `src/xefg/` 移植自其 `WaveMatrix` AMD INT8 WMMA 加速、`NetworkPort` 光流与融合 U-Net 内核与相关加载/探测机制。运行时动态加载 `libxess_fg.dll` 与 `libxell.dll`，安装包内的 RedOtter 和 OpenNR 组件均随附 Intel XeSS FG 1.3.1.78（许可见安装包内的 `Licenses/RedOtter/XeSS_LICENSE.txt`）。
+- **官方 XeFG 独立发牌器唤醒参考**：[**Coldwood1026 / OptiScalerDp4aUnlock**](https://github.com/Coldwood1026/OptiScalerDp4aUnlock)（GNU General Public License v3.0，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）
+  - 本项目 `src/xefg/XeFGPacing.h` 参考其实现，用于在完整官方 `xefgSwapChain` 模块中唤醒 Intel 官方均匀发牌调度器，消除补帧成团抖动。
 - **RedOtter（原 TheAutomatic）**：[**TheAutomatic / OpenRR-ASI**](https://github.com/TheAutomatic/OpenRR-ASI) · [**TheAutomatic / DLSSNR-AMD**](https://github.com/TheAutomatic/DLSSNR-AMD) · [**TheAutomatic / dlss-5-amd-project**](https://github.com/TheAutomatic/dlss-5-amd-project)（PolyForm Noncommercial 1.0.0；安装器集成 `OptiScaler 10.0.0-dev`、DX12 `openrr-amd`、Vulkan FFX 库与 `modeltools`）。
 - **OpenNR（RE 引擎包）与 REFramework**：[**zmodelerlover / OpenNR-Installer**](https://github.com/zmodelerlover/OpenNR-Installer) · [**MatheusFerreiraS / OpenNR-OptiScaler**](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler)（GPL-3.0）· [**OpenNeuralRendering / OpenRR**](https://github.com/OpenNeuralRendering/OpenRR)（MIT）· [**praydog / REFramework**](https://github.com/praydog/REFramework)（MIT）。
 
@@ -97,20 +99,20 @@ DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为
 
 > **重要提醒**：本仓库及 Release 压缩包**不包含任何 NVIDIA 专有 DLL（`nvngx_dlssnr.dll` / `nvngx_dlssd.dll`）与 `.bin` 模型权重**，请自行准备合法来源的本地文件。
 
-### 方式 A：图形安装器（推荐）
+### 方式 A：图形安装器 + 一键整合解压脚本（推荐）
 
-**推荐直接下载[完整包](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-v2026.12.12-pre.1-v25-All-Routes.zip)（578.1 MiB）**，解压后运行 `2RadeonNR-Installer.exe`，三条路线均可安装。
+从 [1.0.0-alpha.1 Release 页面](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.0.0-alpha.1) 下载对应文件放到**同一个文件夹**，**无需手动解压**，直接双击 **`双击我-一键整合解压.cmd`** 即可自动校验合并并启动 `2RadeonNR-Installer.exe`：
 
-也可以按游戏类型下载分包。将所选 ZIP 解压到**同一文件夹**，合并 `payload` 目录后运行安装器。
-
-| 游戏路线 | 所需分包 |
+| 游戏路线 | 所需文件 |
 | --- | --- |
-| 普通 DX12 或 Vulkan（RedOtter） | 第 1 包 + 第 2 包 |
-| RE 引擎（OpenNR） | 第 1 包 + 第 3 包 |
+| 普通 DX12 或 Vulkan（RedOtter） | `双击我-一键整合解压.cmd` + 第 0 包 + 第 1 包 + 第 2 包 |
+| RE 引擎（OpenNR） | `双击我-一键整合解压.cmd` + 第 0 包 + 第 1 包 + 第 3 包 |
 
-1. [安装器和通用插件](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-1-Core-and-Installer-v2026.12.12-v25.zip)（198.0 MiB），含跨卡 NR 核心、插件、权重导入工具和 OptiPatcher。
-2. [DX12 与 Vulkan 依赖](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-2-DX12-Vulkan-RedOtter-v2026.12.12-v25.zip)（211.6 MiB），含 RedOtter 和 Vulkan 专用宿主。
-3. [RE 引擎依赖](https://github.com/kagennotsuki/2RadeonNR/releases/download/v2026.12.12/2RadeonNR-3-RE-Engine-OpenNR-v2026.12.12-v25.zip)（168.5 MiB），含 OpenNR 和 REFramework。
+1. **[程序核心包 · 0号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-0-App-Core-1.0.0-alpha.1.zip)**（~8.78 MB，必下）：含安装器与最新插件，**以后日常小更新通常只需重新下载这一个包**。
+2. **[公共基础底包 · 1号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-1-Base-Shared-base20261215.zip)**（~189.7 MB，必下）：含公共着色器、模型工具与核心运行时（底包更新时才需重下）。
+3. **[DX12 与 Vulkan 底包 · 2号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-2-Base-DX12-Vulkan-base20261215.zip)**（~211.6 MB，按需）：含 RedOtter 和 Vulkan 专用宿主。
+4. **[RE 引擎底包 · 3号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-3-Base-RE-Engine-base20261215.zip)**（~168.5 MB，按需）：含 OpenNR 和 REFramework。
+5. **[`双击我-一键整合解压.cmd`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/双击我-一键整合解压.cmd)**：与上述压缩包放同目录，双击即可防错合并（自动挑最新版、校验底包版本、跳过未变底包）。
 
 #### 安装步骤
 
@@ -218,11 +220,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `5,685,248` | `22787A5AF6CBE998211A37CA63B7C746A31F8A6F4496D4C7D038F57F25D999D7` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `5,685,248` | `22787A5AF6CBE998211A37CA63B7C746A31F8A6F4496D4C7D038F57F25D999D7` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `5,711,872` | `C68C57D325570BE3C2510DD959791DB1D3F9255BA218757BFA204B597A74BC91` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `5,711,872` | `C68C57D325570BE3C2510DD959791DB1D3F9255BA218757BFA204B597A74BC91` |
 | `prebuilt/dlssnr_core.dll` | `6,514,070` | `54C292309156AC537EB61119FEBABAFC7E0E69657F5D49C95A44773381FB7C92` |
-| `prebuilt/vulkan/2radeonnr_vk.asi` | `290,304` | `C186835BAE8DA8DAA18292D267DBD4C28597627F3E2767E884797ED6D3C9E38F` |
-| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `5,615,616` | `CB55D98FEE38F7A4A51430E0502D9859BCF5D012F3A4BABECB7BC0CC68657C88` |
+| `prebuilt/vulkan/2radeonnr_vk.asi` | `382,976` | `EC03F99BA866638AE080502115274E8AE2F9BD602E970085FDD6CB8ECD796095` |
+| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `5,640,192` | `ED292913A585E11BB67884C74253DC544399D8C3BC97F0115B401487501D13E0` |
 
 ---
 

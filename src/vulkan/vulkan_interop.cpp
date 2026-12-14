@@ -5,7 +5,7 @@
 #include <dxgi1_6.h>
 #include <dxcore.h>
 #include <wrl/client.h>
-#include "../nr_backend_config.h"
+#include "../nr_gpu_selection.h"
 
 #include <cstdio>
 #include <cstring>
@@ -108,45 +108,20 @@ HRESULT CreateInteropDevices(VkInstance instance, VkPhysicalDevice physical,
     if (enumerate(instance, &count, devices.data()) != VK_SUCCESS) return E_FAIL;
     devices.resize(count);
 
-    ComPtr<IDXCoreAdapterFactory> core;
-    HRESULT hr = DXCoreCreateAdapterFactory(IID_PPV_ARGS(&core));
-    if (FAILED(hr)) return hr;
-    const auto hardware = [&core](const LUID& luid, DXCoreHardwareID& id) {
-        ComPtr<IDXCoreAdapter> adapter;
-        bool physicalAdapter = false;
-        return SUCCEEDED(core->GetAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) &&
-            SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::IsHardware, &physicalAdapter)) &&
-            physicalAdapter && SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::HardwareID, &id));
-    };
-
-    DXCoreHardwareID renderHardware{};
-    if (!hardware(renderId, renderHardware)) return DXGI_ERROR_NOT_FOUND;
-
-    LUID workerId{};
-    DXCoreHardwareID workerHardware{};
-    int preferred = 0;
-    bool renderVisible = false;
-    for (const auto gpu : devices) {
+    std::vector<LUID> visible;
+    for(auto gpu:devices){
         LUID luid{};
-        if (!identity(gpu, luid)) continue;
-        if (same(luid, renderId)) {
-            renderVisible = true;
-            continue;
-        }
-        DXCoreHardwareID id{};
-        if (!hardware(luid, id) || !NrBackend::matches(NrBackend::current(),id.vendorID,renderId,luid)) continue;
-        const int rank = NrBackend::nvidia() ? 1 : id.deviceID == 0x7550 ? 3 : (id.deviceID & 0xff00) == 0x7500 ? 2 : 1;
-        if (rank <= preferred) continue;
-        preferred = rank;
-        workerId = luid;
-        workerHardware = id;
+        if(identity(gpu,luid)) visible.push_back(luid);
     }
-
-    if (!renderVisible || !preferred) {
-        if (log) log("[2RadeonNR Vulkan] no verified distinct target worker in the game's Vulkan device list");
+    if(std::none_of(visible.begin(),visible.end(),[&](LUID id){ return same(id,renderId); })) return DXGI_ERROR_NOT_FOUND;
+    auto options=NrGpu::enumerate(renderId,&visible);
+    if(options.error){
+        if(log) log(options.error);
         return DXGI_ERROR_NOT_FOUND;
     }
-
+    const auto renderHardware=options.render.id;
+    DXCoreHardwareID workerHardware{};
+    LUID workerId{};
     HMODULE sysD3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const auto sysCreateDevice = sysD3d12
         ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(sysD3d12, "D3D12CreateDevice"))
@@ -163,8 +138,15 @@ HRESULT CreateInteropDevices(VkInstance instance, VkPhysicalDevice physical,
         return same(device->GetAdapterLuid(), luid) ? S_OK : DXGI_ERROR_INVALID_CALL;
     };
     ComPtr<ID3D12Device> renderDevice, workerDevice;
-    hr = create(renderId, renderDevice);
-    if (SUCCEEDED(hr)) hr = create(workerId, workerDevice);
+    HRESULT hr = create(renderId,renderDevice);
+    if(FAILED(hr)) return hr;
+    for(const auto& c:options.cards){
+        workerId=c.luid;
+        workerHardware=c.id;
+        hr=create(workerId,workerDevice);
+        if(SUCCEEDED(hr)) break;
+        workerDevice.Reset();
+    }
     if (FAILED(hr)) return hr;
 
     if (log) {

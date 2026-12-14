@@ -25,7 +25,10 @@ using Microsoft::WRL::ComPtr;
 // Thread-safe rolling-window FPS counter (updates every ~250ms, decays to 0 after 1.5s idle)
 class FpsCounter {
 public:
-    void Tick() {
+    void Tick() { TickN(1); }
+
+    void TickN(int n) {
+        if (n < 1) n = 1;
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         const int64_t fq = Freq();
@@ -33,7 +36,8 @@ public:
         if (lastQpc_ != 0 && now.QuadPart > lastQpc_) {
             const double dtMs = (double)(now.QuadPart - lastQpc_) * 1000.0 / (double)fq;
             if (dtMs > 0.05 && dtMs < 2000.0) {
-                emaMs_ = (emaMs_ <= 0.0) ? dtMs : (emaMs_ * 0.85 + dtMs * 0.15);
+                const double perFrameMs = dtMs / (double)n;
+                emaMs_ = (emaMs_ <= 0.0) ? perFrameMs : (emaMs_ * 0.85 + perFrameMs * 0.15);
             }
         }
         lastQpc_ = now.QuadPart;
@@ -41,7 +45,7 @@ public:
             winStartQpc_ = now.QuadPart;
             winFrames_ = 0;
         }
-        ++winFrames_;
+        winFrames_ += n;
         const double winSec = (double)(now.QuadPart - winStartQpc_) / (double)fq;
         if (winSec >= 0.25) {
             const double instFps = (double)winFrames_ / winSec;

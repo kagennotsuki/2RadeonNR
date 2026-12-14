@@ -141,6 +141,48 @@ namespace RadeonInstaller
                     Assert(!File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "dlssnr-amd.asi")), "单一 NR 加载路径");
                     foreach (Change change in full.Changes)
                         Assert(Paths.Same(Paths.Hash(Path.Combine(game.Root, change.Target)), change.Hash), "已部署哈希 " + change.Target);
+                    if (installer.HasAutoBackend)
+                    {
+                        string backend = Path.Combine(game.Root, "2radeonnr.backend.ini");
+                        Assert(File.ReadAllText(backend).Contains("Backend=Auto"), "新安装自动后端");
+                        Assert(File.Exists(Path.Combine(game.Root, "2radeonnr-nvidia", "nvngx_dlssnr.dll")) &&
+                               File.Exists(Path.Combine(game.Root, "2radeonnr-nvidia", "nvngx.dll_dlssnr.dll")), "双后端文件");
+                        File.WriteAllText(backend, "[NR]\r\nBackend=AMD\r\n");
+                        installer.Install(game, optFull, installer.Plan(game, optFull, new Settings()), report);
+                        Assert(File.ReadAllText(backend).Contains("Backend=AMD"), "升级保留手动后端");
+                    }
+                    else if (installer.HasNvidiaBackendPayload)
+                    {
+                        Assert(!File.Exists(Path.Combine(game.Root, "2radeonnr.backend.ini")), "默认不装 N 卡后端配置");
+                        Assert(!File.Exists(Path.Combine(game.Root, "2radeonnr-nvidia", "nvngx.dll_dlssnr.dll")), "默认不装 N 卡转发器");
+                        bool nvRejected = false;
+                        try
+                        {
+                            installer.Plan(game, new InstallOptions {
+                                OpenRr = !vulkan, CrossGpuNr = true, NvidiaBackend = true,
+                                WeightSource = Path.GetDirectoryName(weightSeed), DlssdSource = dlssdGood
+                            }, new Settings());
+                        }
+                        catch (IOException) { nvRejected = true; }
+                        Assert(nvRejected, "勾选 N 卡后端未提供 nvngx_dlssnr.dll 时拒绝安装");
+
+                        var optDual = new InstallOptions {
+                            OpenRr = !vulkan, CrossGpuNr = true, NvidiaBackend = true,
+                            WeightSource = Path.GetDirectoryName(weightSeed),
+                            NvidiaDllSource = dlssnr3109,
+                            DlssdSource = dlssdGood
+                        };
+                        installer.Install(game, optDual, installer.Plan(game, optDual, new Settings()), report);
+                        string backend = Path.Combine(game.Root, "2radeonnr.backend.ini");
+                        Assert(File.ReadAllText(backend).Contains("Backend=Auto"), "可选双后端默认 Auto");
+                        Assert(File.Exists(Path.Combine(game.Root, "2radeonnr-nvidia", "nvngx_dlssnr.dll")) &&
+                               File.Exists(Path.Combine(game.Root, "2radeonnr-nvidia", "nvngx.dll_dlssnr.dll")), "可选双后端文件完整");
+                        File.WriteAllText(backend, "[NR]\r\nBackend=AMD\r\n");
+                        installer.Install(game, optDual, installer.Plan(game, optDual, new Settings()), report);
+                        Assert(File.ReadAllText(backend).Contains("Backend=AMD"), "可选双后端升级保留手动后端");
+                        installer.Install(game, optFull, installer.Plan(game, optFull, new Settings()), report);
+                        Assert(!File.Exists(backend) && !File.Exists(Path.Combine(game.Root, "2radeonnr-nvidia", "nvngx_dlssnr.dll")), "取消勾选 N 卡后端时自动清理");
+                    }
                     var config = new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni)));
                     Assert(config.Get("Plugins", "LoadAsiPlugins") == "true", "加载 ASI");
                     if (vulkan)
@@ -344,6 +386,69 @@ namespace RadeonInstaller
                 {
                     Assert(win3.CustomCountForTest == 0, "移除导入后重启不再复现");
                 }
+
+                // 回归验证：已安装游戏切换代理不被旧记录弹回，不重置组件勾选，且切接口保留自定义代理、支持 winhttp.dll
+                string proxyGameDir = Path.Combine(output, "proxy-switch-game");
+                Directory.CreateDirectory(proxyGameDir);
+                string proxyExe = Path.Combine(proxyGameDir, "ProxySwitch.exe");
+                File.WriteAllText(proxyExe, "");
+                Game proxyGame = Game.FromExe(proxyExe);
+                installer.Install(proxyGame, optOptiOnly, installer.Plan(proxyGame, optOptiOnly, new Settings()), report);
+                Assert(File.Exists(Path.Combine(proxyGame.Root, "dxgi.dll")), "初始按默认 dxgi.dll 安装");
+                string uiProxyData = Path.Combine(output, "ui-proxy-test");
+                Directory.CreateDirectory(uiProxyData);
+                using (var winProxy = new SetupWindow(installer, packageRoot, uiProxyData, true))
+                {
+                    CreateControls(winProxy);
+                    winProxy.AddCustomGameForTest(Game.FromExe(proxyExe));
+                    Assert(winProxy.SelectedProxyTextForTest == "dxgi.dll", "已安装游戏初始显示已装代理 dxgi.dll");
+                    winProxy.OptNrCheckedForTest = true;
+                    winProxy.SelectProxyForTest("version.dll");
+                    Assert(winProxy.SelectedProxyTextForTest == "version.dll" && winProxy.CurrentGameForTest.Proxy == "version.dll",
+                        "已安装游戏切换代理为 version.dll 不被旧记录弹回");
+                    Assert(winProxy.OptNrCheckedForTest, "切换代理不重置界面已勾选组件");
+                    Assert(winProxy.StatusTextForTest.Contains("version.dll"), "切换代理同步刷新顶部状态栏");
+
+                    Game switchedDx = winProxy.CurrentGameForTest;
+                    installer.Install(switchedDx, optOptiOnly, installer.Plan(switchedDx, optOptiOnly, new Settings()), report);
+                    Assert(File.Exists(Path.Combine(proxyGame.Root, "version.dll")) && !File.Exists(Path.Combine(proxyGame.Root, "dxgi.dll")),
+                        "重装后部署新代理 version.dll 并自动移除旧代理 dxgi.dll");
+
+                    winProxy.SelectRouteForTest(2); // 切到 Vulkan：已有非默认代理 version.dll 应被保留
+                    Assert(winProxy.SelectedProxyTextForTest == "version.dll" && winProxy.CurrentGameForTest.Api == "Vulkan" &&
+                           winProxy.CurrentGameForTest.Proxy == "version.dll", "切换接口保留用户已自选的非默认代理");
+
+                    winProxy.SelectProxyForTest("winhttp.dll");
+                    Game switchedVk = winProxy.CurrentGameForTest;
+                    installer.Install(switchedVk, optOptiOnly, installer.Plan(switchedVk, optOptiOnly, new Settings()), report);
+                    Assert(File.Exists(Path.Combine(proxyGame.Root, "winhttp.dll")) && !File.Exists(Path.Combine(proxyGame.Root, "version.dll")),
+                        "Vulkan 使用 winhttp.dll 代理安装并自动清理旧代理 version.dll");
+
+                    Game reloadedProxy = Game.FromExe(proxyExe);
+                    installer.ApplySavedProfile(reloadedProxy);
+                    Assert(reloadedProxy.Api == "Vulkan" && reloadedProxy.Proxy == "winhttp.dll", "重读档案保留 Vulkan + winhttp.dll");
+
+                    // 默认代理随接口自动联动（d3d12.dll <-> dxgi.dll）
+                    winProxy.SelectProxyForTest("d3d12.dll");
+                    winProxy.SelectRouteForTest(0);
+                    Assert(winProxy.SelectedProxyTextForTest == "dxgi.dll", "默认代理 d3d12.dll 切回 DX12 时自动联动为 dxgi.dll");
+                    winProxy.SelectRouteForTest(2);
+                    Assert(winProxy.SelectedProxyTextForTest == "d3d12.dll", "默认代理 dxgi.dll 切到 Vulkan 时自动联动为 d3d12.dll");
+                }
+                Assert(installer.Uninstall(Game.FromExe(proxyExe), report) == 0 && !File.Exists(Path.Combine(proxyGame.Root, "winhttp.dll")),
+                    "卸载清理 winhttp.dll 代理");
+
+                // 回归验证：接管旧代理（record.Proxy 为空）时 ApplySavedProfile 能从已接管文件推断代理名
+                Payload hostPayload = package.Files.Single(f => f.Group == "host");
+                File.Copy(Path.Combine(packageRoot, hostPayload.Source), Path.Combine(proxyGame.Root, "version.dll"));
+                Preview adoptedProxyPlan = installer.AdoptPreview(Game.FromExe(proxyExe));
+                Assert(adoptedProxyPlan.Legacy.ContainsKey("version.dll"), "接管识别旧版 version.dll 代理");
+                installer.Adopt(Game.FromExe(proxyExe), adoptedProxyPlan);
+                Game inferredProxy = Game.FromExe(proxyExe);
+                installer.ApplySavedProfile(inferredProxy);
+                Assert(inferredProxy.Proxy == "version.dll", "ApplySavedProfile 从接管记录自动推断 version.dll");
+                Assert(installer.Uninstall(inferredProxy, report) == 0 && !File.Exists(Path.Combine(proxyGame.Root, "version.dll")),
+                    "卸载清理接管的 version.dll 代理");
 
                 CaptureLayout(installer, packageRoot, output, unknown, 960, 660, 1F, "layout-normal");
                 CaptureLayout(installer, packageRoot, output, vk, 738, 488, 1F, "layout-compact");

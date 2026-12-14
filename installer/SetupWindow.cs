@@ -59,10 +59,10 @@ namespace RadeonInstaller
             "组件来源、作者与仓库：\r\n" +
             "• 2RadeonNR 与本安装器：kagennotsuki（https://github.com/kagennotsuki/2RadeonNR · PolyForm Noncommercial 1.0.0）\r\n" +
             "• 跨卡 NR 核心上游：mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix（https://gitlab.com/mochizuki0323/DLSSNR-AMD）\r\n" +
-            "• XeFG 帧生成参考与加速核心：FakeMichau / dlssg-to-xefg（https://github.com/FakeMichau/dlssg-to-xefg · GPL-3.0）\r\n" +
+            "• XeFG 帧生成加速与发牌器参考：FakeMichau / dlssg-to-xefg · Coldwood1026 / OptiScalerDp4aUnlock（GPL-3.0）\r\n" +
+            "• N 卡副卡转发器参考：janblade / OptiScaler-F5-DLSSNR-Multipass（离线包不含任何 NVIDIA 专有权重）\r\n" +
             "• 普通 DX12（OptiScaler + OpenRR）与权重转换工具：RedOtter（原 TheAutomatic，https://github.com/TheAutomatic/dlss-5-amd-project）\r\n" +
-            "• RE 引擎（OptiScaler 0.7.1-opennr + OpenRR 0.1.8）：OpenNR（zmodelerlover / MatheusFerreiraS）\r\n" +
-            "• REFramework：praydog ｜ 目录区分与许可见包内 来源目录说明.md 与 Licenses\\"
+            "• RE 引擎（OptiScaler 0.7.1-opennr + OpenRR 0.1.8）：OpenNR（zmodelerlover / MatheusFerreiraS） · REFramework：praydog"
         );
         readonly ComboBox gameRoute = Combo("游戏接口");
         readonly ComboBox proxySelect = Combo("代理 DLL");
@@ -72,12 +72,15 @@ namespace RadeonInstaller
         readonly CheckBox optOpti = new CheckBox { Text = "OptiScaler（必选基础）", Checked = true, Enabled = false, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
         readonly CheckBox optPatcher = new CheckBox { Text = "安装 OptiPatcher", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
         readonly CheckBox optOpenRr = new CheckBox { Text = "安装 OpenRR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
-        readonly CheckBox optNr = new CheckBox { Text = "安装 跨卡 NR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
+        readonly CheckBox optNr = new CheckBox { Text = "安装 跨卡 NR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
+        readonly CheckBox optNvBackend = new CheckBox { Text = "同时安装 N 卡副卡后端（实验）", Checked = false, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
         readonly TextBox dlssdPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "OpenRR DLSSD 文件" };
         readonly Button browseDlssd = new Button { Text = "选 DLSSD…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(6, 1, 0, 1) };
         readonly TextBox weightPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "权重来源" };
         readonly Button browseDll = new Button { Text = "选 DLL…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(6, 1, 0, 1) };
         readonly Button browseWeights = new Button { Text = "选目录…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(4, 1, 0, 1) };
+        readonly TextBox nvDllPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "N 卡副卡 DLL" };
+        readonly Button browseNvDll = new Button { Text = "选 N卡 DLL…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(6, 1, 0, 1) };
         readonly CheckBox enableNr = new CheckBox { Text = "进游戏时开启 NR", AutoSize = true, Anchor = AnchorStyles.Left };
         readonly Button scan = ButtonText("重新扫描");
         readonly Button browse = ButtonText("手动选游戏");
@@ -97,6 +100,7 @@ namespace RadeonInstaller
         bool busy;
         bool refreshing;
         bool smallBlockedByWeight;
+        string currentModeText = "";
 
         sealed class Option
         {
@@ -203,7 +207,9 @@ namespace RadeonInstaller
             choices.Dock = DockStyle.Fill;
             choices.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            var routePanel = Flow(optOpti, optPatcher, optOpenRr, optNr);
+            var routePanel = installer.HasNvidiaBackendPayload
+                ? Flow(optOpti, optPatcher, optOpenRr, optNr, optNvBackend)
+                : Flow(optOpti, optPatcher, optOpenRr, optNr);
             routePanel.Margin = new Padding(0);
             var dlssdPanel = Table(2);
             dlssdPanel.AutoSize = true;
@@ -236,6 +242,15 @@ namespace RadeonInstaller
             profilePanel.Controls.Add(LabelText("代理"), 1, 0);
             profilePanel.Controls.Add(proxySelect, 2, 0);
 
+            var nvDllPanel = Table(2);
+            nvDllPanel.AutoSize = true;
+            nvDllPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            nvDllPanel.Dock = DockStyle.Fill;
+            nvDllPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            nvDllPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            nvDllPanel.Controls.Add(nvDllPath, 0, 0);
+            nvDllPanel.Controls.Add(browseNvDll, 1, 0);
+
             choices.Controls.Add(LabelText("游戏接口"), 0, 0);
             choices.Controls.Add(profilePanel, 1, 0);
             choices.Controls.Add(LabelText("安装方式"), 0, 1);
@@ -246,11 +261,18 @@ namespace RadeonInstaller
             choices.Controls.Add(dlssdPanel, 1, 3);
             choices.Controls.Add(LabelText("跨卡 NR 权重"), 0, 4);
             choices.Controls.Add(weightPanel, 1, 4);
-            choices.Controls.Add(LabelText("默认模型"), 0, 5);
-            choices.Controls.Add(model, 1, 5);
-            choices.Controls.Add(LabelText("默认档位"), 0, 6);
-            choices.Controls.Add(level, 1, 6);
-            choices.Controls.Add(enableNr, 1, 7);
+            int nextRow = 5;
+            if (installer.HasNvidiaBackendPayload)
+            {
+                choices.Controls.Add(LabelText("N 卡副卡 DLL"), 0, nextRow);
+                choices.Controls.Add(nvDllPanel, 1, nextRow);
+                nextRow++;
+            }
+            choices.Controls.Add(LabelText("默认模型"), 0, nextRow);
+            choices.Controls.Add(model, 1, nextRow++);
+            choices.Controls.Add(LabelText("默认档位"), 0, nextRow);
+            choices.Controls.Add(level, 1, nextRow++);
+            choices.Controls.Add(enableNr, 1, nextRow);
             AddRow(details, choices);
             AddRow(details, weights);
             AddRow(details, credits);
@@ -274,7 +296,8 @@ namespace RadeonInstaller
             });
             gameRoute.SelectedIndex = 0;
             proxySelect.Items.AddRange(new object[] {
-                "dxgi.dll", "d3d12.dll", "version.dll", "winmm.dll", "dbghelp.dll", "OptiScaler.dll", "nvngx.dll"
+                "dxgi.dll", "d3d12.dll", "version.dll", "winmm.dll", "dbghelp.dll",
+                "wininet.dll", "winhttp.dll", "OptiScaler.dll", "nvngx.dll"
             });
             proxySelect.SelectedIndex = 0;
             optiSource.Items.AddRange(new object[] {
@@ -291,12 +314,15 @@ namespace RadeonInstaller
             optPatcher.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
             optOpenRr.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
             optNr.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
+            optNvBackend.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
             optiSource.SelectedIndexChanged += (sender, args) => { if (!refreshing) UpdateState(); };
             dlssdPath.TextChanged += (sender, args) => UpdateState();
             browseDlssd.Click += (sender, args) => BrowseDlssd();
             weightPath.TextChanged += (sender, args) => UpdateState();
             browseDll.Click += (sender, args) => BrowseWeightDll();
             browseWeights.Click += (sender, args) => BrowseWeights();
+            nvDllPath.TextChanged += (sender, args) => UpdateState();
+            browseNvDll.Click += (sender, args) => BrowseNvDll();
             model.SelectedIndexChanged += (sender, args) => { if (!refreshing) { PopulateLevels(3); UpdateState(); } };
             level.SelectedIndexChanged += (sender, args) => UpdateState();
             scan.Click += async (sender, args) => await Scan();
@@ -416,7 +442,9 @@ namespace RadeonInstaller
                 OptiPatcher = optPatcher.Checked,
                 OpenRr = !isVulkan && optOpenRr.Checked,
                 CrossGpuNr = nr,
+                NvidiaBackend = nr && installer.HasNvidiaBackendPayload && optNvBackend.Checked,
                 WeightSource = weightPath.Text,
+                NvidiaDllSource = nvDllPath.Text,
                 DlssdSource = dlssdPath.Text
             };
         }
@@ -439,9 +467,11 @@ namespace RadeonInstaller
             optOpenRr.Enabled = !busy && hasGame;
             optOpenRr.Text = isVulkan ? "安装 OpenRR（Vulkan 暂不适用）" : "安装 OpenRR";
             optNr.Enabled = !busy && hasGame;
+            optNvBackend.Enabled = !busy && installNr && installer.HasNvidiaBackendPayload;
             optiSource.Enabled = !busy && hasGame;
             dlssdPath.Enabled = browseDlssd.Enabled = !busy && installOpenRr;
             weightPath.Enabled = browseDll.Enabled = browseWeights.Enabled = model.Enabled = enableNr.Enabled = !busy && installNr;
+            nvDllPath.Enabled = browseNvDll.Enabled = !busy && installNr && installer.HasNvidiaBackendPayload && optNvBackend.Checked;
             level.Enabled = model.Enabled && model.SelectedIndex < 2;
             adopt.Enabled = !busy && hasGame;
             remove.Enabled = !busy && hasGame && managed.Contains(game.Executable, StringComparer.OrdinalIgnoreCase);
@@ -449,6 +479,7 @@ namespace RadeonInstaller
 
             bool dlssdReady = true;
             bool weightsReady = false;
+            bool nvReady = true;
             bool nextSmallBlocked = false;
             var notes = new List<string>();
             if (hasGame)
@@ -521,9 +552,25 @@ namespace RadeonInstaller
                                     : "跨卡 NR 已就绪：游戏目录已具备所选档位全部权重。");
                     }
                     catch (IOException ex) { notes.Add(ex.Message); }
+
+                    if (installer.HasNvidiaBackendPayload && optNvBackend.Checked)
+                    {
+                        NvidiaDllReport nrNv = NvidiaDllReport.Inspect(game, nvDllPath.Text, weightPath.Text);
+                        nvReady = nrNv.Ready;
+                        if (!nrNv.Ready) notes.Add(nrNv.Error);
+                        else
+                        {
+                            string verPart = string.IsNullOrEmpty(nrNv.Version) ? "" : " (" + nrNv.Version + ")";
+                            notes.Add(nrNv.FromGameDir
+                                ? "N 卡副卡后端（实验）：游戏目录已具备 2radeonnr-nvidia\\nvngx_dlssnr.dll" + verPart + "，将写入 Backend=Auto（升级保留已有配置）。"
+                                : nrNv.ReusedWeightDll
+                                    ? "N 卡副卡后端（实验）：已自动复用上方 nvngx_dlssnr.dll" + verPart + "（RTX 20/30/40 系如需跨代兼容版，可点「选 N卡 DLL…」单独指定）。"
+                                    : "N 卡副卡后端（实验）：已选择 nvngx_dlssnr.dll" + verPart + "，安装时将与转发器一并部署至 2radeonnr-nvidia\\。");
+                        }
+                    }
                 }
             }
-            bool allReady = dlssdReady && weightsReady && !invalidVkOpenNr;
+            bool allReady = dlssdReady && weightsReady && nvReady && !invalidVkOpenNr;
             weights.ForeColor = !hasGame || (!installOpenRr && !installNr)
                 ? SystemColors.ControlText
                 : (allReady ? Color.DarkGreen : Color.Firebrick);
@@ -536,17 +583,40 @@ namespace RadeonInstaller
             install.Enabled = !busy && hasGame;
         }
 
+        void UpdateStatusText(Game game)
+        {
+            if (game == null)
+            {
+                status.Text = "请选择游戏，或点击「手动选游戏」导入任意游戏主程序（.exe）。";
+                return;
+            }
+            bool isVulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+            string proxyName = string.IsNullOrWhiteSpace(game.Proxy) ? (isVulkan ? "d3d12.dll" : "dxgi.dll") : game.Proxy;
+            string routeText = isVulkan ? "Vulkan" : (game.IsReframework ? "RE 引擎 (REFramework)" : "DX12");
+            string originNote = game.IsPreset ? "已预设游戏档案 · 接口与代理可按需自调" : "手动导入游戏（未启用适配限制）· 可自由选择接口与全部组件";
+            status.Text = "游戏档案：" + routeText + " · 代理 " + proxyName + "（" + originNote + "）\r\n硬件状态：" +
+                (CountAllowsNr ? (hardware != null && hardware.Detected ? "双卡/AMD 就绪" : "硬件待确认")
+                                : "未检测到双卡/AMD（仍允许自选安装）") +
+                (hardware == null ? "" : " · " + hardware.Description) +
+                (currentModeText.Length == 0 ? "" : "\r\n" + currentModeText);
+        }
+
         void SelectGame()
         {
             Game game = Selected;
             location.Text = game == null ? "" : game.Executable;
-            if (game == null) status.Text = "请选择游戏，或点击「手动选游戏」导入任意游戏主程序（.exe）。";
+            if (game == null)
+            {
+                currentModeText = "";
+                UpdateStatusText(null);
+            }
             else
             {
                 string mode = "";
                 string modeId = null;
                 string optiId = null;
                 bool? patcherInstalled = null;
+                bool? nvInstalled = null;
                 try
                 {
                     installer.ApplySavedProfile(game);
@@ -554,9 +624,11 @@ namespace RadeonInstaller
                     modeId = installer.InstalledModeId(game);
                     optiId = installer.InstalledOptiSource(game);
                     patcherInstalled = installer.InstalledOptiPatcher(game);
+                    nvInstalled = installer.InstalledNvidiaBackend(game);
                     SetSettings(Settings.Read(game));
                 }
                 catch (Exception ex) { mode = ex.Message; SetSettings(new Settings()); }
+                currentModeText = mode;
                 bool isVulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
                 refreshing = true;
                 gameRoute.SelectedIndex = isVulkan ? 2 : (game.IsReframework ? 1 : 0);
@@ -565,6 +637,7 @@ namespace RadeonInstaller
                 if (pIdx < 0) { proxySelect.Items.Add(proxyName); pIdx = proxySelect.Items.Count - 1; }
                 proxySelect.SelectedIndex = pIdx;
                 optPatcher.Checked = modeId != null ? (patcherInstalled ?? false) : true;
+                optNvBackend.Checked = installer.HasNvidiaBackendPayload && (nvInstalled ?? false);
                 if (modeId == "full") { optOpenRr.Checked = !isVulkan; optNr.Checked = true; }
                 else if (modeId == "nr") { optOpenRr.Checked = false; optNr.Checked = true; }
                 else if (modeId == "openrr") { optOpenRr.Checked = !isVulkan; optNr.Checked = false; }
@@ -581,13 +654,7 @@ namespace RadeonInstaller
                     games.SelectedIndex = gIdx;
                 }
                 refreshing = false;
-                string routeText = isVulkan ? "Vulkan" : (game.IsReframework ? "RE 引擎 (REFramework)" : "DX12");
-                string originNote = game.IsPreset ? "已预设游戏档案 · 接口与代理可按需自调" : "手动导入游戏（未启用适配限制）· 可自由选择接口与全部组件";
-                status.Text = "游戏档案：" + routeText + " · 代理 " + proxyName + "（" + originNote + "）\r\n硬件状态：" +
-                    (CountAllowsNr ? (hardware != null && hardware.Detected ? "双卡/AMD 就绪" : "硬件待确认")
-                                    : "未检测到双卡/AMD（仍允许自选安装）") +
-                    (hardware == null ? "" : " · " + hardware.Description) +
-                    (mode.Length == 0 ? "" : "\r\n" + mode);
+                UpdateStatusText(game);
             }
             UpdateState();
         }
@@ -596,14 +663,22 @@ namespace RadeonInstaller
         {
             Game game = Selected;
             if (game == null) return;
+            bool wasVulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
             int idx = gameRoute.SelectedIndex;
-            game.Api = idx == 2 ? "Vulkan" : "DX12";
+            bool nowVulkan = idx == 2;
+            game.Api = nowVulkan ? "Vulkan" : "DX12";
             game.IsReframework = idx == 1;
-            string nextProxy = idx == 2 ? "d3d12.dll" : "dxgi.dll";
-            game.Proxy = nextProxy;
+            string oldDefault = wasVulkan ? "d3d12.dll" : "dxgi.dll";
+            string newDefault = nowVulkan ? "d3d12.dll" : "dxgi.dll";
+            if (string.IsNullOrWhiteSpace(game.Proxy) ||
+                string.Equals(game.Proxy, oldDefault, StringComparison.OrdinalIgnoreCase))
+            {
+                game.Proxy = newDefault;
+            }
             refreshing = true;
-            int pIdx = proxySelect.FindStringExact(nextProxy);
-            if (pIdx >= 0) proxySelect.SelectedIndex = pIdx;
+            int pIdx = proxySelect.FindStringExact(game.Proxy);
+            if (pIdx < 0) { proxySelect.Items.Add(game.Proxy); pIdx = proxySelect.Items.Count - 1; }
+            proxySelect.SelectedIndex = pIdx;
             int gIdx = games.SelectedIndex;
             if (gIdx >= 0)
             {
@@ -612,6 +687,7 @@ namespace RadeonInstaller
             }
             refreshing = false;
             UpdateCustomEntry(game);
+            UpdateStatusText(game);
             UpdateState();
         }
 
@@ -621,7 +697,8 @@ namespace RadeonInstaller
             if (game == null || proxySelect.SelectedItem == null) return;
             game.Proxy = proxySelect.SelectedItem.ToString();
             UpdateCustomEntry(game);
-            SelectGame();
+            UpdateStatusText(game);
+            UpdateState();
         }
 
         async Task Busy(Func<Task> action)
@@ -753,9 +830,34 @@ namespace RadeonInstaller
 
         internal void AddCustomGameForTest(Game game) { AddCustomGame(game); }
         internal void RemoveSelectedForTest() { RemoveSelected(true); }
+        internal void SelectProxyForTest(string proxyName)
+        {
+            int idx = proxySelect.FindStringExact(proxyName);
+            if (idx < 0) throw new InvalidOperationException("下拉列表缺少代理：" + proxyName);
+            proxySelect.SelectedIndex = idx;
+        }
+        internal void SelectRouteForTest(int routeIndex) { gameRoute.SelectedIndex = routeIndex; }
+        internal string SelectedProxyTextForTest { get { return proxySelect.SelectedItem == null ? null : proxySelect.SelectedItem.ToString(); } }
+        internal bool OptNrCheckedForTest { get { return optNr.Checked; } set { optNr.Checked = value; } }
+        internal string StatusTextForTest { get { return status.Text; } }
         internal int CustomCountForTest { get { return custom.Count; } }
         internal int GameCountForTest { get { return games.Items.Count; } }
         internal Game CurrentGameForTest { get { return Selected; } }
+
+        void BrowseNvDll()
+        {
+            using (var picker = new OpenFileDialog
+            {
+                Title = "选择 N 卡副卡用 nvngx_dlssnr.dll（RTX 50 系用原版，20/30/40 系用 ShortFuse OpenNR 跨代版）",
+                Filter = "nvngx_dlssnr.dll|nvngx_dlssnr.dll|DLL 文件 (*.dll)|*.dll",
+                CheckFileExists = true
+            })
+            {
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                nvDllPath.Text = picker.FileName;
+                Log("已选择 N 卡副卡 DLL：" + picker.FileName);
+            }
+        }
 
         void BrowseDlssd()
         {
@@ -836,10 +938,13 @@ namespace RadeonInstaller
                 string modeText = "OptiScaler (" + optiLabel + ")" +
                     (options.OptiPatcher ? " + OptiPatcher" : "") +
                     (options.OpenRr ? " + OpenRR" : "") +
-                    (options.CrossGpuNr ? " + 跨卡 NR" : "");
+                    (options.CrossGpuNr ? " + 跨卡 NR" : "") +
+                    (options.CrossGpuNr && options.NvidiaBackend ? " + N 卡副卡后端（实验）" : "");
                 string lines = modeText + "\r\n" + plan.Summary + "\r\n" + game.Root + "\r\n";
                 if (options.CrossGpuNr)
                 {
+                    if (installer.HasAutoBackend || options.NvidiaBackend)
+                        lines += "\r\n双后端 · 新安装默认 Backend=Auto，升级保留已有后端与显卡绑定。下方模型仅用于 AMD 副卡。\r\n";
                     lines += "\r\nNR " + (config.Enabled ? "开启" : "关闭") + " · " +
                         ModelLabels[Array.IndexOf(Settings.Models, config.Model)] + " · " + ((Option)level.SelectedItem).Text + "\r\n";
                 }

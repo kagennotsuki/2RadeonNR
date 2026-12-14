@@ -32,7 +32,7 @@
 - **实验性 NVIDIA 副卡后端与主 A 副 N 全兼容**：支持九档预设热切、NR GPU 耗时监控，新增内核 WDDM 选卡（兼容 `Spoofing.Dxgi=auto/true`）、隔离真 `nvapi64.dll`（兼容 `UseFakenvapi=true`）与官方 XeFG Model 18 / 4K HDR10 修复；安装器新增「同时安装 N 卡副卡后端（实验）」可选开关（离线包零专有权重）。
 - **OpenRR（DLSS-RR 光线重建）直接状态还原统一路径**：借鉴 `DLSSNR-AMD` 与 `OtterRR`，在原生 `D3D12Core.dll` 上追踪并还原计算状态，将 OpenRR 原地打包汇入 8 槽常规路线，彻底消除 4 槽暂存丢帧、覆盖层高频闪断与 XeFG 掉帧，并修复 DX12 `Delete` 菜单后缓冲校验秒关（`0x80070057`）。
 - **独立覆盖层失焦保留与多代理修复**：修复三路线独立覆盖层失焦强制隐藏并加入 Z 序退让；安装器修复代理切回、`wininet.dll`/`winhttp.dll` 全代理支持与 RE 引擎多代理宿主识别。
-- **全新四分包 + 小白一键整合解压脚本**：核心程序包拆为 **~8.8 MB**（`0号包`），后续小更新仅需重下 0 号包；随附 `双击我-一键整合解压.cmd` 自动防错合并与底包版本校验。
+- **全新四分包 + 小白一键整合解压脚本**：核心程序包拆为 **~8.8 MB**（`0号包`），后续小更新仅需重下 0 号包；随附 `2RadeonNR-OneClick-Extract.cmd` 自动防错合并与底包版本校验。
 
 DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为**实验功能，游戏内未测试**，安装器暂未提供这两类安装选项。
 
@@ -101,18 +101,18 @@ DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为
 
 ### 方式 A：图形安装器 + 一键整合解压脚本（推荐）
 
-从 [1.0.0-alpha.1 Release 页面](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.0.0-alpha.1) 下载对应文件放到**同一个文件夹**，**无需手动解压**，直接双击 **`双击我-一键整合解压.cmd`** 即可自动校验合并并启动 `2RadeonNR-Installer.exe`：
+从 [1.0.0-alpha.1 Release 页面](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.0.0-alpha.1) 下载对应文件放到**同一个文件夹**，**无需手动解压**，直接双击 **`2RadeonNR-OneClick-Extract.cmd`** 即可自动校验合并并启动 `2RadeonNR-Installer.exe`：
 
 | 游戏路线 | 所需文件 |
 | --- | --- |
-| 普通 DX12 或 Vulkan（RedOtter） | `双击我-一键整合解压.cmd` + 第 0 包 + 第 1 包 + 第 2 包 |
-| RE 引擎（OpenNR） | `双击我-一键整合解压.cmd` + 第 0 包 + 第 1 包 + 第 3 包 |
+| 普通 DX12 或 Vulkan（RedOtter） | `2RadeonNR-OneClick-Extract.cmd` + 第 0 包 + 第 1 包 + 第 2 包 |
+| RE 引擎（OpenNR） | `2RadeonNR-OneClick-Extract.cmd` + 第 0 包 + 第 1 包 + 第 3 包 |
 
 1. **[程序核心包 · 0号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-0-App-Core-1.0.0-alpha.1.zip)**（~8.78 MB，必下）：含安装器与最新插件，**以后日常小更新通常只需重新下载这一个包**。
 2. **[公共基础底包 · 1号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-1-Base-Shared-base20261215.zip)**（~189.7 MB，必下）：含公共着色器、模型工具与核心运行时（底包更新时才需重下）。
 3. **[DX12 与 Vulkan 底包 · 2号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-2-Base-DX12-Vulkan-base20261215.zip)**（~211.6 MB，按需）：含 RedOtter 和 Vulkan 专用宿主。
 4. **[RE 引擎底包 · 3号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-3-Base-RE-Engine-base20261215.zip)**（~168.5 MB，按需）：含 OpenNR 和 REFramework。
-5. **[`双击我-一键整合解压.cmd`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/双击我-一键整合解压.cmd)**：与上述压缩包放同目录，双击即可防错合并（自动挑最新版、校验底包版本、跳过未变底包）。
+5. **[`2RadeonNR-OneClick-Extract.cmd`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.0.0-alpha.1/2RadeonNR-OneClick-Extract.cmd)**（一键整合解压脚本）：与上述压缩包放同目录，双击即可防错合并（自动挑最新版、校验底包版本、跳过未变底包）。
 
 #### 安装步骤
 

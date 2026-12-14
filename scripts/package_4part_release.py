@@ -127,16 +127,16 @@ def build_docs(repo: Path, version_tag: str, base_ver: str, release_note: str, p
     help_raw = (repo / "installer" / "使用帮助.txt").read_text(encoding="utf-8-sig")
     help_4part = help_raw.replace(
         "1. 把下载的压缩包（共三块，按需解压合并到同一个普通文件夹：Part 1 跨卡 NR 与安装器、Part 2 DX12/Vulkan RedOtter、Part 3 RE 引擎 OpenNR）解压后双击 2RadeonNR-Installer.exe。",
-        "1. 把下载好的压缩包（0号程序核心包 + 1号公共底包 + 按游戏类型选 2号 DX12/Vulkan 底包或 3号 RE 引擎底包）和「双击我-一键整合解压.cmd」放到同一个文件夹里，双击脚本即可自动校验并合并解压，随后运行 2RadeonNR-Installer.exe。",
+        "1. 把下载好的压缩包（0号程序核心包 + 1号公共底包 + 按游戏类型选 2号 DX12/Vulkan 底包或 3号 RE 引擎底包）和「2RadeonNR-OneClick-Extract.cmd」放到同一个文件夹里，双击脚本即可自动校验并合并解压，随后运行 2RadeonNR-Installer.exe。",
     )
     readme_4part = f"""# 2RadeonNR {version_tag} 四分包离线安装包
 
 ## 极简使用方法（推荐小白使用）
-1. 把下载的压缩包（**不用手动解压**）全部放进**同一个文件夹**，并把 `双击我-一键整合解压.cmd` 也放进该文件夹：
+1. 把下载的压缩包（**不用手动解压**）全部放进**同一个文件夹**，并把 `2RadeonNR-OneClick-Extract.cmd` 也放进该文件夹：
    - **必放**：`0号-程序核心包`（约 8 MB）+ `1号-公共基础底包`（要求底包版本 `>= {base_ver}`）
    - **普通 DX12 / Vulkan 游戏**（如 2077、终末地、控制等）：再放 `2号-DX12与Vulkan底包`
    - **RE 引擎游戏**（如生化危机等）：再放 `3号-RE引擎底包`
-2. 双击 `双击我-一键整合解压.cmd`，脚本会自动检查缺包/旧包并合并解压到 `2RadeonNR-安装包/`，完成后自动启动 `2RadeonNR-Installer.exe`。
+2. 双击 `2RadeonNR-OneClick-Extract.cmd`，脚本会自动检查缺包/旧包并合并解压到 `2RadeonNR-安装包/`，完成后自动启动 `2RadeonNR-Installer.exe`。
 3. 以后如果只发布了新版 **0 号程序核心包（~8 MB）**，只需把新包放进同一个文件夹再次双击脚本，3 秒即可增量更新，无需重新下载几百 MB 的大底包。
 
 ## 本版（{version_tag}）更新要点
@@ -190,7 +190,7 @@ def copy_merge_script(repo: Path, out_dir: Path) -> Path:
     src = repo / "scripts" / "merge_extract_template.cmd"
     if not src.is_file():
         raise FileNotFoundError(f"Missing merge script template: {src}")
-    dst = out_dir / "双击我-一键整合解压.cmd"
+    dst = out_dir / "2RadeonNR-OneClick-Extract.cmd"
     shutil.copy2(src, dst)
     return dst
 

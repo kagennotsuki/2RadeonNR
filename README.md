@@ -34,7 +34,7 @@
 
 - **四种显卡搭配全支持（双 A 卡 / 双 N 卡 / 主 A 副 N / 主 N 副 A）**：支持在副卡上运行**带有运动矢量（MV）与深度（Depth）数据的 DLSS 5（NR）推理**，以及**带有运动矢量与深度数据的 XeFG 多倍帧生成（最高支持 6 倍）**。
 - **全路线官方 XeFG 最高 `6x` 重构**：拆除旧版自研锁相步调器与双托盘，改用完整官方 `xefgSwapChain` + 唤醒官方均匀发牌器（致谢 `Coldwood1026/OptiScalerDp4aUnlock`，GPL-3.0），支持 `1x–6x` 无重建热切、HUDLESS UI 自动分离与连续性自动锁帧；AMD 副卡保留 `WaveMatrix` / `NetworkPort` 加速，NVIDIA 副卡自动跳过。
-- **实验性 NVIDIA 副卡后端与主 A 副 N 全兼容**：支持九档预设热切、NR GPU 耗时监控，新增内核 WDDM 选卡（兼容 `Spoofing.Dxgi=auto/true`）、隔离真 `nvapi64.dll`（兼容 `UseFakenvapi=true`）与官方 XeFG Model 18 / 4K HDR10 修复；安装器新增「同时安装 N 卡副卡后端（实验）」可选开关（离线包零专有权重）。
+- **实验性 NVIDIA 副卡后端与主 A 副 N 全兼容**：支持九档预设热切、NR GPU 耗时监控，新增内核 WDDM 选卡（兼容 `Spoofing.Dxgi=auto/true`）、隔离真 `nvapi64.dll`（兼容 `UseFakenvapi=true`）与官方 XeFG Model 18 / 4K HDR10 修复；开源转发器 `nvngx.dll_dlssnr.dll` 参考 [`janblade/OptiScaler-F5-DLSSNR-Multipass`](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass)（GPL-3.0），安装器新增「同时安装 N 卡副卡后端（实验）」可选开关（离线包零专有权重）。
 - **OpenRR（DLSS-RR 光线重建）直接状态还原统一路径**：借鉴 `DLSSNR-AMD` 与 `OtterRR`，在原生 `D3D12Core.dll` 上追踪并还原计算状态，将 OpenRR 原地打包汇入 8 槽常规路线，彻底消除 4 槽暂存丢帧、覆盖层高频闪断与 XeFG 掉帧，并修复 DX12 `Delete` 菜单后缓冲校验秒关（`0x80070057`）。
 - **独立覆盖层失焦保留与多代理修复**：修复三路线独立覆盖层失焦强制隐藏并加入 Z 序退让；安装器修复代理切回、`wininet.dll`/`winhttp.dll` 全代理支持与 RE 引擎多代理宿主识别。
 - **全新四分包 + 小白一键整合解压脚本**：核心程序包拆为 **~8.8 MB**（`0号包`），后续小更新仅需重下 0 号包；随附 `2RadeonNR-OneClick-Extract.cmd` 自动防错合并与底包版本校验。
@@ -55,6 +55,8 @@ DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为
   - 本项目 `src/xefg/` 移植自其 `WaveMatrix` AMD INT8 WMMA 加速、`NetworkPort` 光流与融合 U-Net 内核与相关加载/探测机制。运行时动态加载 `libxess_fg.dll` 与 `libxell.dll`，安装包内的 RedOtter 和 OpenNR 组件均随附 Intel XeSS FG 1.3.1.78（许可见安装包内的 `Licenses/RedOtter/XeSS_LICENSE.txt`）。
 - **官方 XeFG 独立发牌器唤醒参考**：[**Coldwood1026 / OptiScalerDp4aUnlock**](https://github.com/Coldwood1026/OptiScalerDp4aUnlock)（GNU General Public License v3.0，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）
   - 本项目 `src/xefg/XeFGPacing.h` 参考其实现，用于在完整官方 `xefgSwapChain` 模块中唤醒 Intel 官方均匀发牌调度器，消除补帧成团抖动。
+- **NVIDIA 副卡后端转发器参考**：[**janblade / OptiScaler-F5-DLSSNR-Multipass**](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass)（GNU General Public License v3.0，基于提交 [`bc31f277`](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/tree/bc31f277de4921cf35a2c31759742e249d65b384/OptiScaler/dlssnr/forwarder) 的 `OptiScaler/dlssnr/forwarder`；详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）
+  - 本项目实验性 NVIDIA 副卡后端所使用的开源转发器 `nvngx.dll_dlssnr.dll` 参考/构建自其 `dlssnr_forwarder` 实现，配合 `src/ngx_nvidia_backend.cpp` 在 NVIDIA 副卡上完成 NGX / DLSS 5（`nvngx_dlssnr.dll`）隔离初始化与逐帧参数转发；RTX 20 / 30 / 40 系跨代兼容版 `nvngx_dlssnr.dll` 的本地重建方法则源自 [**clshortfuse / openNR**](https://github.com/clshortfuse/openNR)（安装器与离线包本身不包含任何 NVIDIA 专有 DLL）。
 - **RedOtter（原 TheAutomatic）**：[**TheAutomatic / OpenRR-ASI**](https://github.com/TheAutomatic/OpenRR-ASI) · [**TheAutomatic / DLSSNR-AMD**](https://github.com/TheAutomatic/DLSSNR-AMD) · [**TheAutomatic / dlss-5-amd-project**](https://github.com/TheAutomatic/dlss-5-amd-project)（PolyForm Noncommercial 1.0.0；安装器集成 `OptiScaler 10.0.0-dev`、DX12 `openrr-amd`、Vulkan FFX 库与 `modeltools`）。
 - **OpenNR（RE 引擎包）与 REFramework**：[**zmodelerlover / OpenNR-Installer**](https://github.com/zmodelerlover/OpenNR-Installer) · [**MatheusFerreiraS / OpenNR-OptiScaler**](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler)（GPL-3.0）· [**OpenNeuralRendering / OpenRR**](https://github.com/OpenNeuralRendering/OpenRR)（MIT）· [**praydog / REFramework**](https://github.com/praydog/REFramework)（MIT）。
 
@@ -253,4 +255,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 - 本仓库原创源码、适配层与配置默认采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 发布：**允许个人学习、研究、修改与非商业使用；禁止任何形式的商业倒卖、付费整合包或收费代装。**
 - **上游双向协作特别授权**：为便于技术交流与上游回馈，作者 `kagennotsuki` 在 [`LICENSE`](LICENSE) 中明确向 **[mochizuki0323 / DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)** 与 **[TheAutomatic / dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-project)** 的维护者与官方仓库额外授予 **MIT License** 权限，可直接复用、适配或向上游合入本仓库中的原创代码与补丁。
-- 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`、`dlssg-to-xefg` GPL-3.0 移植模块）及外部运行依赖（`OptiScaler`、`RedOtter / OpenRR-ASI`、`OpenNR`、`REFramework`、`DLSSNR-AMD`、`Neural-coprocessor`）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`、`dlssg-to-xefg` GPL-3.0 移植模块）及外部运行依赖（`OptiScaler`、`RedOtter / OpenRR-ASI`、`OpenNR`、`REFramework`、`DLSSNR-AMD`、`Neural-coprocessor`、`janblade / OptiScaler-F5-DLSSNR-Multipass` 转发器）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

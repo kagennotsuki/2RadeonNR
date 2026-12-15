@@ -112,6 +112,12 @@ The fork records its additional contributions and upstream attribution in its [N
 - **Local license copy**: `Licenses/dlssg-to-xefg-GPL3-LICENSE.txt` (GPL-3.0 text)
 - **Usage in 2RadeonNR**: Adapted `OptiScaler/proxies/XeFGPacing.h` into `src/xefg/XeFGPacing.h` to wake up and repair Intel `libxess_fg.dll` (1.3.1.78)'s own internal software frame scheduler (`0x21EE30` / `0x224B30`) for smooth 2x-6x frame pacing on AMD and NVIDIA GPUs.
 
+### janblade/OptiScaler-F5-DLSSNR-Multipass (`dlssnr_forwarder`)
+- **Upstream**: <https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass> (`OptiScaler/dlssnr/forwarder` at commit `bc31f277de4921cf35a2c31759742e249d65b384`)
+- **License**: GNU General Public License v3.0 (GPL-3.0)
+- **Local license copy**: `Licenses/dlssg-to-xefg-GPL3-LICENSE.txt` (GPL-3.0 text)
+- **Usage in 2RadeonNR**: The open-source forwarder `nvngx.dll_dlssnr.dll` used by the optional NVIDIA secondary-GPU backend (`src/ngx_nvidia_backend.cpp` and installer option "同时安装 N 卡副卡后端（实验）") is derived from `janblade`'s `dlssnr_forwarder` implementation. Proprietary NVIDIA `nvngx_dlssnr.dll` binaries are never bundled in source control or release packages.
+
 ### Intel XeSS-FG & XeLL SDK Headers
 - **Files**: `src/xefg/inc/xess_fg/xefg_swapchain.h`, `xefg_swapchain_d3d12.h`, `src/xefg/inc/xell/xell.h`, `xell_d3d12.h`
 - **License**: Intel XeSS SDK License (header notices preserved verbatim)

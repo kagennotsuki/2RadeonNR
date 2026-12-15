@@ -1,7 +1,7 @@
 # 2RadeonNR（原 CoGPU-For-FSRtoAMD）
 
 > **本软件完全免费，如付费购买请立即退款！**
-> 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
+> 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 协作者：[`NO1950`](https://github.com/NO1950)（[`NO1950/Neural-coprocessor`](https://github.com/NO1950/Neural-coprocessor)） · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
 > 许可：**PolyForm Noncommercial License 1.0.0**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
 **核心能力：由主卡负责游戏渲染与超分 / 光线重建，副卡独立运行带有完整运动矢量（MV）与深度（Depth）数据的 DLSS 5（Neural Radiance）画质推理，以及带有完整运动矢量（MV）与深度（Depth）数据的 XeFG 多倍帧生成（最高支持到 6 倍 / `2x–6x`），并通过 DComp 透明覆盖层直接呈现在副卡显示器上。**

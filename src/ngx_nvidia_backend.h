@@ -12,7 +12,13 @@ struct Controls {
     int style=0,mask=1;
     bool operator==(const Controls&) const = default;
 };
-struct Feature {void* handle{}; U w{},h{}; Controls controls{}; ModelPreset preset{};};
+struct Feature {
+    void* handle{};
+    U w{},h{}; // creation capacity, immutable until retirement
+    Controls controls{};
+    ModelPreset preset{};
+    U workW{},workH{}; // zero pair: fixed-size standalone callers
+};
 // Core references are retained for the process. Never shut down the game's session.
 int discoverFloatSlot(HMODULE,void*);
 void* initializeProbeRenderDevice(ID3D12Device*,std::filesystem::path cache);

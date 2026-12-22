@@ -114,7 +114,7 @@ static void save(const char* path,const U* p,U w,U h){
 }
 static std::vector<U> firstNormal;
 static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool capture,float strength=1,
-                 ModelPreset preset=ModelPreset::Default,std::vector<U>* sample=nullptr){
+                 ModelPreset preset=ModelPreset::Default,std::vector<U>* sample=nullptr,Feature* shared=nullptr){
     printf("case=%ux%u frames=%u combined=%d\n",w,h,frames,int(combined));
     constexpr auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM;
     constexpr auto dst=D3D12_RESOURCE_STATE_COPY_DEST,src=D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -126,12 +126,17 @@ static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool cap
     DXGI_FORMAT formats[]={rgba,DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R32_FLOAT,rgba};
     Resource t[4];
     for(U i=0;i<4;i++) t[i]=g.make(w,h,formats[i],D3D12_HEAP_TYPE_DEFAULT,dst,i==3);
-    Feature f;
-    if(session){
+    Feature local;
+    auto& f=shared?*shared:local;
+    if(session && !shared){
         auto start=GetTickCount64();
         f=session->make(g.cl.Get(),w,h,Controls{strength},preset);
         printf("preset=%d create_cpu_ms=%llu\n",int(preset),GetTickCount64()-start);
         if(!combined) g.submit();
+    }
+    if(shared){
+        require(w<=shared->w && h<=shared->h,"Work size exceeds capacity");
+        shared->workW=w;shared->workH=h;
     }
     U* in=nullptr;
     D3D12_RANGE none{};
@@ -228,7 +233,7 @@ static void test(Gpu& g,Session* session,U w,U h,U frames,bool combined,bool cap
     }
     if(sample) printf("steady_cpu_plus_readback_ms=%.2f\n",double(GetTickCount64()-started)/(frames-1));
     upload->Unmap(0,nullptr);
-    if(session) session->retire(f);
+    if(session && !shared) session->retire(f);
     printf("changed=%u mean_abs_rgb=%.6f\n",changed,totalDiff/frames);
     require(changed>0,"Output not changing");
     if(session && strength) require(totalDiff>0,"All frames identical to input");
@@ -289,7 +294,7 @@ static int run(int argc,wchar_t** argv){
         else if(arg==L"--suite") suite=argv[i];
         else throw std::runtime_error("Unknown argument");
     }
-    require(suite==L"presets" || suite==L"shared" || suite==L"smoke" || suite==L"resize" || suite==L"lifetime","Unknown suite");
+    require(suite==L"dynamic" || suite==L"presets" || suite==L"shared" || suite==L"smoke" || suite==L"resize" || suite==L"lifetime","Unknown suite");
     Card* target=nullptr;
     bool found=render.empty();
     for(auto& c:cards){
@@ -328,7 +333,30 @@ static int run(int argc,wchar_t** argv){
     Session session;
     if(!copy) session.bind(gpu.dev.Get(),runtime,L"cache");
     auto s=copy?nullptr:&session;
-    if(suite==L"presets"){
+    if(suite==L"dynamic"){
+        auto memory=[&](const char* phase){
+            DXCoreAdapterMemoryBudgetNodeSegmentGroup key{0,DXCoreSegmentGroup::Local};
+            DXCoreAdapterMemoryBudget m{};
+            if(SUCCEEDED(target->adapter->QueryState(DXCoreAdapterState::AdapterMemoryBudget,&key,&m)))
+                printf("dynamic %s localMiB=%llu budgetMiB=%llu\n",phase,m.currentUsage>>20,m.budget>>20);
+        };
+        memory("before");
+        Feature shared{};
+        shared.w=3840;shared.h=2160;
+        if(s){
+            shared=s->make(gpu.cl.Get(),3840,2160);
+            gpu.submit();
+        }
+        memory("created");
+        for(int round=0;round<3;++round){
+            for(auto [w,h]:std::array<std::pair<U,U>,4>{{{1920,1080},{1280,720},{2560,1440},{3840,2160}}}){
+                test(gpu,s,w,h,4,false,false,1,ModelPreset::Default,nullptr,&shared);
+                memory("after-readback");
+            }
+        }
+        if(s) s->retire(shared);
+        memory("retired");
+    }else if(suite==L"presets"){
         require(s && hasDualModels(fs::absolute(runtime)/L"nvngx_dlssnr.dll"),"Preset suite requires supported SF dual model DLL");
         constexpr U pixels=1920*1080;
         std::vector<U> images[6];

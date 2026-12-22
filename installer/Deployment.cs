@@ -33,6 +33,33 @@ namespace RadeonInstaller
                 !pkg.Files.Any(f => f.Group == "dx12") ||
                 !pkg.Files.Any(f => f.Group == "reframework") || !pkg.Files.Any(f => f.Group == "vulkan"))
                 throw new IOException("离线包清单不完整。请重新解压完整安装包。");
+            // The complete manifest travels in Part 0, even for a partial installation.
+            // Validate its inventory before planning. Install checks selected files on disk.
+            using (var stream = typeof(Package).Assembly.GetManifestResourceStream("PayloadLock"))
+            {
+                if (stream != null)
+                using (var reader = new StreamReader(stream))
+                {
+                    var locked = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(reader.ReadToEnd());
+                    var groups = (Dictionary<string, object>)locked["dual"];
+                    if (!pkg.Files.Any(f => f.Group == "nvbackend"))
+                    {
+                        groups.Remove("nvbackend");
+                        foreach (var pair in (Dictionary<string, object>)locked["base_overrides"])
+                            groups[pair.Key] = pair.Value;
+                    }
+                    foreach (var group in pkg.Files.GroupBy(f => f.Group))
+                    {
+                        object expected;
+                        var rows = group.Select(f => f.Source + "\t" + f.Target + "\t" + f.Hash.ToUpperInvariant());
+                        var hash = Paths.Hash(Encoding.UTF8.GetBytes(string.Join("\n", rows.OrderBy(x => x, StringComparer.Ordinal))));
+                        if (!groups.TryGetValue(group.Key, out expected) || !Paths.Same(hash, (string)expected))
+                            throw new IOException("安装清单混版或条目不匹配：" + group.Key);
+                        groups.Remove(group.Key);
+                    }
+                    if (groups.Count != 0) throw new IOException("安装清单缺少组件组：" + string.Join(", ", groups.Keys));
+                }
+            }
             return pkg;
         }
     }
@@ -55,12 +82,23 @@ namespace RadeonInstaller
     static class Json
     {
         static JavaScriptSerializer Serializer() { return new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 }; }
-        public static T Read<T>(string path) { return Serializer().Deserialize<T>(File.ReadAllText(path)); }
+        public static T Read<T>(string path) { return Serializer().Deserialize<T>(File.ReadAllText(Paths.Long(path))); }
         public static string Write(object value) { return Serializer().Serialize(value); }
     }
 
     static class Paths
     {
+        public static string Long(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+            string full = Path.GetFullPath(path);
+            if (full.Length < 240) return full;
+            if (full.StartsWith(@"\\", StringComparison.Ordinal))
+                return @"\\?\UNC\" + full.Substring(2);
+            return @"\\?\" + full;
+        }
+
         public static string Under(string root, string relative)
         {
             if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) || relative.Contains(":"))
@@ -82,7 +120,7 @@ namespace RadeonInstaller
         {
             try
             {
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                if ((File.GetAttributes(Long(path)) & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("路径包含链接或挂载点：" + path);
             }
             catch (FileNotFoundException) { }
@@ -91,7 +129,7 @@ namespace RadeonInstaller
 
         public static string Hash(string path)
         {
-            using (var input = File.OpenRead(path))
+            using (var input = File.OpenRead(Long(path)))
             using (var sha = SHA256.Create()) return Hex(sha.ComputeHash(input));
         }
 
@@ -109,13 +147,24 @@ namespace RadeonInstaller
 
         public static void AtomicWrite(string path, Action<string> write)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".2radeonnr-new";
+            string lp = Long(path);
+            string dir = Path.GetDirectoryName(lp);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = Path.Combine(dir, ".2r-" + Guid.NewGuid().ToString("N").Substring(0, 10) + ".tmp");
             try
             {
                 write(tmp);
-                if (File.Exists(path)) File.Replace(tmp, path, null);
-                else File.Move(tmp, path);
+                if (!File.Exists(lp)) File.Move(tmp, lp);
+                else
+                {
+                    // A short-lived reader may hold the record without FILE_SHARE_DELETE.
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        try { File.Replace(tmp, lp, null); break; }
+                        catch (IOException ex) when (attempt < 5 && (ex.HResult & 0xffff) == 32)
+                        { System.Threading.Thread.Sleep(20 << attempt); }
+                    }
+                }
             }
             finally
             {
@@ -137,9 +186,11 @@ namespace RadeonInstaller
 
     sealed class Preview
     {
+        public string DlssdPath, DlssdHash, DlssdVersion;
         public readonly List<Change> Changes = new List<Change>();
         public readonly Dictionary<string, string> Legacy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> Conflicts = new List<string>();
+        public readonly List<string> MissingManaged = new List<string>();
         public readonly List<string> GeneratedWeights = new List<string>();
         public string SourceDll;
         public string DllVersion;
@@ -168,7 +219,8 @@ namespace RadeonInstaller
             @"reframework\plugins\cogpu_nr.dll",
             @"OptiScaler\plugins\cogpu_nr_vk.asi",
             "cogpu_vulkan_worker.dll",
-            @"OptiScaler\amd_fidelityfx_upscaler_vk_cogpu.dll"
+            @"OptiScaler\amd_fidelityfx_upscaler_vk_cogpu.dll",
+            @"OptiScaler\amd_fidelityfx_upscaler_vk_2radeonnr.dll"
         };
         static readonly string[] OldCogpuTexts = {
             "cogpu_nr_adapter.log", "2radeonnr_adapter.log",
@@ -180,6 +232,12 @@ namespace RadeonInstaller
 
         readonly string appRoot;
         readonly string state;
+        public bool HasOpenRr020
+        {
+            get { return package.Files.Any(f => f.Group == "reopenrr" && Paths.Same(f.Target, "OpenNrRrRuntime.dll") &&
+                Paths.Same(f.Hash, "D834EAFBDE8F04C9515EA6F4FC08C0C89B03E5194B87D71FC4D379FA5A7DD38D")); }
+        }
+
         readonly Package package;
         readonly Dictionary<string, string[]> oldFiles;
         readonly HashSet<string> known;
@@ -198,6 +256,7 @@ namespace RadeonInstaller
                 @"plugins\dlssnr-amd.asi", "dlssnr-amd.asi", "xess_proxy.gpu.txt", "xess_proxy.saved.ini",
                 "xess_proxy.log.txt", "xess_proxy.backend.txt", "nvngx_dlssd.dll", @"openrr-amd\nvngx_dlssd.dll",
                 "2radeonnr.backend.ini", @"2radeonnr-nvidia\nvngx_dlssnr.dll", @"2radeonnr-nvidia\nvngx.dll_dlssnr.dll" });
+            known.UnionWith(new[] { "openrr-amd.ini", @"OtterRR\nvngx_dlssd.dll" });
             known.UnionWith(OldCogpuBins);
             known.UnionWith(OldCogpuTexts);
             known.UnionWith(Settings.AllWeightFiles().Select(w => @"dlssnr-amd\" + w));
@@ -339,20 +398,21 @@ namespace RadeonInstaller
 
         static string Existing(string absolute)
         {
-            if (Directory.Exists(absolute)) throw new IOException("目标是文件夹：" + absolute);
-            return File.Exists(absolute) ? Paths.Hash(absolute) : null;
+            string lp = Paths.Long(absolute);
+            if (Directory.Exists(lp)) throw new IOException("目标是文件夹：" + absolute);
+            return File.Exists(lp) ? Paths.Hash(lp) : null;
         }
 
         static bool OptiConfig(string path)
         {
-            var ini = new Ini(File.ReadAllText(path));
+            var ini = new Ini(File.ReadAllText(Paths.Long(path)));
             return ini.Get("Upscalers", "Dx12Upscaler") != null &&
                    ini.Get("Plugins", "LoadAsiPlugins") != null;
         }
 
         static bool NrConfig(string path)
         {
-            string model = new Ini(File.ReadAllText(path)).Get("Network", "Model") ?? "";
+            string model = new Ini(File.ReadAllText(Paths.Long(path))).Get("Network", "Model") ?? "";
             return model.StartsWith("CC_SMALL_FP8", StringComparison.OrdinalIgnoreCase) ||
                    model.StartsWith("CC_SILVER_AARDWOLD", StringComparison.OrdinalIgnoreCase);
         }
@@ -365,26 +425,25 @@ namespace RadeonInstaller
         static bool Mutable(string relative)
         {
             return Paths.Same(relative, OptiIni) || Paths.Same(relative, Settings.IniName) ||
-                Paths.Same(relative, Settings.StartName) || Paths.Same(relative, "openrr-amd.ini") ||
+                Paths.Same(relative, Settings.StartName) ||
                 Paths.Same(relative, "xess_proxy.saved.ini") || Paths.Same(relative, "xess_proxy.gpu.txt") || Paths.Same(relative, "2radeonnr.backend.ini") ||
                 Paths.Same(relative, "xess_proxy.log.txt") || Paths.Same(relative, "xess_proxy.backend.txt") ||
                 (relative.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase) &&
-                 (relative.EndsWith("pipeline.cache", StringComparison.OrdinalIgnoreCase) ||
-                  (relative.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) &&
-                   Path.GetFileName(relative).StartsWith("CC_", StringComparison.OrdinalIgnoreCase)))) ||
+                 relative.EndsWith("pipeline.cache", StringComparison.OrdinalIgnoreCase)) ||
                 OldCogpuTexts.Any(t => Paths.Same(relative, t));
         }
 
         static bool IsExternalOpenNrProxy(string path)
         {
-            if (!File.Exists(path)) return false;
-            var info = FileVersionInfo.GetVersionInfo(path);
+            string lp = Paths.Long(path);
+            if (!File.Exists(lp)) return false;
+            var info = FileVersionInfo.GetVersionInfo(lp);
             return (info.ProductVersion ?? "").IndexOf("opennr", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         static bool VerifiedOptiProxy(string path)
         {
-            var info = FileVersionInfo.GetVersionInfo(path);
+            var info = FileVersionInfo.GetVersionInfo(Paths.Long(path));
             return !IsExternalOpenNrProxy(path) &&
                 (Paths.Same(info.OriginalFilename, "OptiScaler.dll") ||
                 (info.ProductName ?? "").StartsWith("OptiScaler", StringComparison.OrdinalIgnoreCase));
@@ -412,8 +471,11 @@ namespace RadeonInstaller
             foreach (string name in known.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
             {
                 if (Mutable(name) || record.Files.ContainsKey(name)) continue;
+                // Old loose assets alone do not establish ownership of an entire legacy tree.
+                if (name.StartsWith(@"openrr-amd\", StringComparison.OrdinalIgnoreCase) &&
+                    !record.Files.ContainsKey(@"OptiScaler\plugins\openrr-amd.asi")) continue;
                 string target = Paths.Under(game.Root, name);
-                if (!File.Exists(target)) continue;
+                if (!File.Exists(Paths.Long(target))) continue;
                 if (!oldFiles.ContainsKey(name) && !Proxies.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
                 string hash = Paths.Hash(target);
                 bool proxy = Proxies.Contains(name, StringComparer.OrdinalIgnoreCase);
@@ -429,15 +491,15 @@ namespace RadeonInstaller
             LegacyText(game, record, plan, Settings.IniName, nr, NrConfig);
             LegacyText(game, record, plan, @"dlssnr-amd\lang\English.txt", nr, path =>
             {
-                using (var reader = File.OpenText(path))
+                using (var reader = File.OpenText(Paths.Long(path)))
                     return (reader.ReadLine() ?? "").StartsWith("# DLSSNR-AMD: the menus' texts in English", StringComparison.Ordinal);
             });
             LegacyText(game, record, plan, Settings.StartName, nr, path =>
             {
-                string content = File.ReadAllText(path).Trim();
+                string content = File.ReadAllText(Paths.Long(path)).Trim();
                 return content == "0" || content == "1";
             });
-            foreach (string file in new[] { "xess_proxy.gpu.txt", "xess_proxy.saved.ini", "xess_proxy.log.txt", "xess_proxy.backend.txt", "openrr-amd.ini" }.Concat(OldCogpuTexts))
+            foreach (string file in new[] { "xess_proxy.gpu.txt", "xess_proxy.log.txt", "xess_proxy.backend.txt" }.Concat(OldCogpuTexts))
                 LegacyText(game, record, plan, file, nr, path => true);
         }
 
@@ -445,7 +507,7 @@ namespace RadeonInstaller
         {
             if (!component || record.Files.ContainsKey(name)) return;
             string path = Paths.Under(game.Root, name);
-            if (File.Exists(path) && validate(path)) plan.Legacy[name] = Paths.Hash(path);
+            if (File.Exists(Paths.Long(path)) && validate(path)) plan.Legacy[name] = Paths.Hash(path);
         }
 
         public Preview AdoptPreview(Game game)
@@ -499,20 +561,22 @@ namespace RadeonInstaller
             var weightImports = new List<Tuple<string, string>>();
             if (installOpenRr)
             {
-                DlssdReport dlssd = DlssdReport.Inspect(game, options.DlssdSource);
+                DlssdReport dlssd = DlssdReport.Inspect(game, options.DlssdSource, useOpenNrRr && HasOpenRr020);
                 if (!dlssd.Ready)
                     throw new IOException(dlssd.Error);
-                string dlssdTarget = useOpenNrRr ? "nvngx_dlssd.dll" : @"openrr-amd\nvngx_dlssd.dll";
-                bool skipOriginalRoot = useOpenNrRr && dlssd.FromGameDir &&
-                    Paths.Same(dlssd.SourcePath, Paths.Under(game.Root, "nvngx_dlssd.dll")) &&
-                    !record.Files.ContainsKey("nvngx_dlssd.dll");
-                if (!skipOriginalRoot)
+                plan.DlssdPath = dlssd.SourcePath;
+                plan.DlssdVersion = dlssd.Version;
+                plan.DlssdHash = Paths.Hash(dlssd.SourcePath);
+                string dlssdTarget = useOpenNrRr ? "nvngx_dlssd.dll" : @"OtterRR\nvngx_dlssd.dll";
+                bool reuseUnmanagedModel = !record.Files.ContainsKey(dlssdTarget) &&
+                    Paths.Same(plan.DlssdHash, Existing(Paths.Under(game.Root, dlssdTarget)));
+                if (!reuseUnmanagedModel)
                 {
                     if (!targets.Add(dlssdTarget)) throw new IOException("离线包有重复目标：" + dlssdTarget);
                     AddChange(game, record, plan, new Change {
                         Target = dlssdTarget,
                         ExternalSource = dlssd.SourcePath,
-                        Hash = Paths.Hash(dlssd.SourcePath)
+                        Hash = plan.DlssdHash
                     }, useOpenNrRr);
                 }
             }
@@ -531,7 +595,7 @@ namespace RadeonInstaller
                 foreach (string wRel in Settings.AllWeightFiles())
                 {
                     string relTarget = @"dlssnr-amd\" + wRel;
-                    if (!wr.DirectImports.ContainsKey(wRel) && File.Exists(Paths.Under(game.Root, relTarget)))
+                    if (!wr.DirectImports.ContainsKey(wRel) && File.Exists(Paths.Long(Paths.Under(game.Root, relTarget))))
                         targets.Add(relTarget);
                 }
                 plan.GeneratedWeights.AddRange(wr.GeneratedItems);
@@ -555,7 +619,7 @@ namespace RadeonInstaller
                 }
             }
 
-            bool preserveDinput = needReframeworkFw && File.Exists(Paths.Under(game.Root, "dinput8.dll")) &&
+            bool preserveDinput = needReframeworkFw && File.Exists(Paths.Long(Paths.Under(game.Root, "dinput8.dll"))) &&
                 !record.Files.ContainsKey("dinput8.dll") && !plan.Legacy.ContainsKey("dinput8.dll");
 
             foreach (Payload file in package.Files)
@@ -586,7 +650,7 @@ namespace RadeonInstaller
                 else
                 {
                     include = file.Group == "host" || file.Group == "base" || (file.Group == "vkbase" && vulkan) ||
-                        (useRedOtterDxOpenRr && file.Group == "dxopenrr" && !Paths.Same(file.Target, "openrr-amd.ini")) ||
+                        (useRedOtterDxOpenRr && file.Group == "dxopenrr" && !Paths.Same(file.Target, "OtterRR.ini")) ||
                         (needReframeworkFw && file.Group == "reframework_fw" && (!Paths.Same(file.Target, "dinput8.dll") || !preserveDinput)) ||
                         (installNr && (file.Group == "nr" ||
                                        (reEngine && file.Group == "reframework") ||
@@ -626,17 +690,37 @@ namespace RadeonInstaller
             }
             if (useRedOtterDxOpenRr)
             {
-                Payload rrIniTemplate = package.Files.Single(f => f.Group == "dxopenrr" && Paths.Same(f.Target, "openrr-amd.ini"));
-                var rrIni = ReadIni(game, "openrr-amd.ini", rrIniTemplate, record, plan);
-                if (string.IsNullOrEmpty(rrIni.Get("OpenRR", "Language")))
-                    rrIni.Set("OpenRR", "Language", "zh-CN");
-                rrIni.Set("OpenRR", "CoexistSplit", "auto");
-                AddText(game, record, plan, targets, "openrr-amd.ini", rrIni.ToString());
+                const string oldIni = "openrr-amd.ini", newIni = "OtterRR.ini";
+                Payload template = package.Files.Single(f => f.Group == "dxopenrr" && Paths.Same(f.Target, newIni));
+                var rrIni = ReadIni(game, newIni, template, record, plan);
+                string oldPath = Paths.Under(game.Root, oldIni);
+                if (!record.Files.ContainsKey(newIni) && File.Exists(oldPath) && record.Files.ContainsKey(oldIni))
+                {
+                    if (!Paths.Same(record.Files[oldIni], Paths.Hash(oldPath))) plan.Conflicts.Add(oldIni);
+                    else
+                    {
+                        var previous = new Ini(File.ReadAllText(oldPath));
+                        // Mode=new has no one-to-one equivalent. Keep the new template's preset.
+                        foreach (string key in new[] { "Enabled", "Language", "Backend", "CoexistSplit" })
+                        {
+                            string value = previous.Get("OpenRR", key);
+                            if (!string.IsNullOrWhiteSpace(value) &&
+                                (key != "CoexistSplit" || Paths.Same(value, "auto") || Paths.Same(value, "off")))
+                                rrIni.Set("OtterRR", key, value);
+                        }
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(rrIni.Get("OtterRR", "Language")))
+                    rrIni.Set("OtterRR", "Language", "zh-CN");
+                if (string.IsNullOrWhiteSpace(rrIni.Get("OtterRR", "CoexistSplit")))
+                    rrIni.Set("OtterRR", "CoexistSplit", "auto");
+                AddText(game, record, plan, targets, newIni, rrIni.ToString());
             }
             Payload optiTemplate = package.Files.Single(f => f.Group == (useOpenNr ? "reoptiini" : "optiini"));
             var opti = ReadIni(game, OptiIni, optiTemplate, record, plan);
             if (useOpenNr)
             {
+                opti.Set("DlssNr", "Enabled", "false");
                 if (useOpenNrRr)
                 {
                     opti.Set("Upscalers", "Dx12Upscaler", "opennr-rr");
@@ -663,16 +747,15 @@ namespace RadeonInstaller
             }
             else if (vulkan)
             {
+                string vkUp = opti.Get("Upscalers", "VulkanUpscaler");
+                if (Paths.Same(vkUp, "2RadeonNR Vulkan") || Paths.Same(vkUp, "CoGPU Vulkan"))
+                    opti.Set("Upscalers", "VulkanUpscaler", "auto");
                 if (installNr)
                 {
                     opti.Set("Plugins", "LoadAsiPlugins", "true");
-                    opti.Set("Upscalers", "VulkanUpscaler", "2RadeonNR Vulkan");
                 }
                 else
                 {
-                    string vkUp = opti.Get("Upscalers", "VulkanUpscaler");
-                    if (Paths.Same(vkUp, "2RadeonNR Vulkan") || Paths.Same(vkUp, "CoGPU Vulkan"))
-                        opti.Set("Upscalers", "VulkanUpscaler", "auto");
                     if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
                 }
             }
@@ -697,6 +780,7 @@ namespace RadeonInstaller
             if (installNr)
             {
                 var nr = ReadIni(game, Settings.IniName, package.Files.Single(f => f.Group == "nrini"), record, plan);
+                if (nr.Get("2RadeonNR.WorkerDirect", "Enabled") == null) nr.Set("2RadeonNR.WorkerDirect", "Enabled", "1");
                 nr.Set("Network", "Model", settings.Model);
                 if (settings.Optimized) nr.Set(settings.Model, "Layers", settings.Level.ToString());
                 AddText(game, record, plan, targets, Settings.IniName, nr.ToString());
@@ -704,6 +788,8 @@ namespace RadeonInstaller
             }
             foreach (string file in record.Files.Keys.Concat(plan.Legacy.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
             {
+                // Saved menu preferences are user data, not a disposable plugin artifact.
+                if (Paths.Same(file, "xess_proxy.saved.ini")) continue;
                 bool cleanable = record.Files.ContainsKey(file) || nrFiles.Contains(file) ||
                     Paths.Same(file, OptiPatcherTarget) ||
                     file.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase) ||
@@ -718,7 +804,17 @@ namespace RadeonInstaller
                     if (current != null && CanChange(record, plan, file, current))
                         plan.Changes.Add(new Change { Target = file, Existing = current, Remove = true });
                     else if (current != null) plan.Conflicts.Add(file);
+                    else if (record.Files.ContainsKey(file)) plan.MissingManaged.Add(file);
                 }
+            }
+            if (useRedOtterDxOpenRr && !record.Files.ContainsKey("OtterRR.ini") &&
+                File.Exists(Paths.Under(game.Root, "OtterRR.ini"))) plan.Conflicts.Add("OtterRR.ini");
+            foreach (string plugin in new[] { @"OptiScaler\plugins\openrr-amd.asi", @"OptiScaler\plugins\OtterRR.asi",
+                @"plugins\openrr-amd.asi", @"plugins\OtterRR.asi", "openrr-amd.asi", "OtterRR.asi" })
+            {
+                if (File.Exists(Paths.Under(game.Root, plugin)) &&
+                    !record.Files.ContainsKey(plugin) && !plan.Legacy.ContainsKey(plugin))
+                    plan.Conflicts.Add(plugin);
             }
             foreach (string single in new[] { SingleCard, @"plugins\dlssnr-amd.asi", "dlssnr-amd.asi", SingleCardRuntime }.Concat(OldCogpuBins))
             {
@@ -765,6 +861,12 @@ namespace RadeonInstaller
         public void Install(Game game, InstallOptions options, Preview plan, Action<string> report)
         {
             EnsureClosed(game);
+            if (plan.DlssdPath != null)
+            {
+                if (!Paths.Same(Paths.Hash(plan.DlssdPath), plan.DlssdHash))
+                    throw new IOException("光线重建模型已变化，请重新预览。");
+                report("OpenRR " + plan.DlssdVersion + " " + plan.DlssdPath + " SHA256 " + plan.DlssdHash);
+            }
             if (plan.Conflicts.Count != 0) throw new IOException("有归属未确认的文件：" + string.Join("、", plan.Conflicts));
             foreach (Change change in plan.Changes)
             {
@@ -776,6 +878,69 @@ namespace RadeonInstaller
                 if (change.ExternalSource != null && (!File.Exists(change.ExternalSource) || !Paths.Same(Paths.Hash(change.ExternalSource), change.Hash)))
                     throw new IOException("所选权重文件校验失败：" + change.ExternalSource);
             }
+            bool migration = plan.Changes.Any(c => c.Remove &&
+                (Paths.Same(c.Target, @"OptiScaler\plugins\openrr-amd.asi") ||
+                 Paths.Same(c.Target, "openrr-amd.ini") ||
+                 c.Target.StartsWith(@"openrr-amd\", StringComparison.OrdinalIgnoreCase)));
+            if (!migration) { Apply(game, options, plan, report); return; }
+
+            // Keep the pre-upgrade state outside the game, including old files without a new equivalent.
+            string snapshot = Paths.Under(state, "otter-migration-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(snapshot);
+            var restore = new Stack<Action>();
+            var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, string> capture = (path, relative) =>
+            {
+                string copy = Paths.Under(snapshot, relative);
+                string before = Existing(path);
+                if (before != null)
+                {
+                    Paths.AtomicWrite(copy, temp => File.Copy(Paths.Long(path), temp, true));
+                    if (!Paths.Same(Paths.Hash(copy), before)) throw new IOException("备份校验失败：" + path);
+                }
+                restore.Push(() =>
+                {
+                    if (relative.StartsWith(@"game\", StringComparison.OrdinalIgnoreCase) &&
+                        !written.Contains(relative.Substring(5))) return;
+                    if (Paths.Same(Existing(path), before)) return;
+                    if (before == null) File.Delete(Paths.Long(path));
+                    else Paths.AtomicWrite(path, temp => File.Copy(Paths.Long(copy), temp, true));
+                });
+            };
+            capture(RecordPath(game), "record.json");
+            var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var change in plan.Changes)
+            {
+                if (!change.Remove && Paths.Same(change.Hash, change.Existing)) continue;
+                string path = Paths.Under(game.Root, change.Target);
+                capture(path, @"game\" + change.Target);
+                touched.Add(change.Target);
+                if (Paths.Same(change.Target, "nvngx_dlssd.dll") || File.Exists(BackupFile(game, change.Target)))
+                    capture(BackupFile(game, change.Target), @"backups\" + change.Target);
+            }
+            foreach (string name in plan.GeneratedWeights)
+            {
+                string target = @"dlssnr-amd\" + name;
+                if (touched.Add(target)) capture(Paths.Under(game.Root, target), @"game\" + target);
+            }
+            report("旧版迁移备份：" + snapshot);
+            foreach (string weight in plan.GeneratedWeights) written.Add(@"dlssnr-amd\" + weight);
+            try { Apply(game, options, plan, report, written); }
+            catch (Exception failure)
+            {
+                var errors = new List<Exception> { failure };
+                foreach (var undo in restore)
+                {
+                    try { undo(); }
+                    catch (Exception e) { errors.Add(e); }
+                }
+                if (errors.Count > 1) throw new IOException("回滚未完整完成，保留备份：" + snapshot, new AggregateException(errors));
+                throw new IOException("迁移失败，已恢复旧文件和记录：" + failure.Message, failure);
+            }
+        }
+
+        void Apply(Game game, InstallOptions options, Preview plan, Action<string> report, HashSet<string> written = null)
+        {
             var generatedHashes = plan.GeneratedWeights.Count > 0
                 ? BuildAndInstallWeights(game, plan, report)
                 : null;
@@ -788,11 +953,12 @@ namespace RadeonInstaller
             record.Mode = "partial";
             Save(game, record);
             int completed = 0;
-            foreach (Change change in plan.Changes.OrderByDescending(c => c.Remove))
+            foreach (Change change in plan.Changes.OrderBy(c => c.ExternalSource != null ? 0 : c.Remove ? 1 : 2))
             {
                 // Recheck after preflight because the directory may be open in another tool.
                 string target = Paths.Under(game.Root, change.Target);
                 if (!Paths.Same(Existing(target), change.Existing)) throw new IOException("文件已变化：" + change.Target);
+                if (written != null) written.Add(change.Target);
                 record.PendingPath = change.Target;
                 record.PendingHash = change.Hash;
                 record.PreviousHash = change.Existing;
@@ -800,12 +966,14 @@ namespace RadeonInstaller
                 if (change.Remove)
                 {
                     string bakPath = BackupFile(game, change.Target);
-                    if (File.Exists(bakPath))
+                    string bakLp = Paths.Long(bakPath);
+                    string targetLp = Paths.Long(target);
+                    if (File.Exists(bakLp))
                     {
-                        Paths.AtomicWrite(target, temp => File.Copy(bakPath, temp, true));
-                        File.Delete(bakPath);
+                        Paths.AtomicWrite(target, temp => File.Copy(bakLp, temp, true));
+                        File.Delete(bakLp);
                     }
-                    else if (File.Exists(target)) File.Delete(target);
+                    else if (File.Exists(targetLp)) File.Delete(targetLp);
                     record.Files.Remove(change.Target);
                 }
                 else
@@ -815,14 +983,14 @@ namespace RadeonInstaller
                         if (change.Existing != null && Paths.Same(change.Target, "nvngx_dlssd.dll") && !record.Files.ContainsKey(change.Target))
                         {
                             string bakPath = BackupFile(game, change.Target);
-                            if (!File.Exists(bakPath))
-                                Paths.AtomicWrite(bakPath, temp => File.Copy(target, temp, true));
+                            if (!File.Exists(Paths.Long(bakPath)))
+                                Paths.AtomicWrite(bakPath, temp => File.Copy(Paths.Long(target), temp, true));
                         }
                         Paths.AtomicWrite(target, temp =>
                         {
-                            if (change.ExternalSource != null) File.Copy(change.ExternalSource, temp, true);
+                            if (change.ExternalSource != null) File.Copy(Paths.Long(change.ExternalSource), temp, true);
                             else if (change.Source == null) File.WriteAllBytes(temp, change.Content);
-                            else File.Copy(Paths.Under(appRoot, change.Source), temp, true);
+                            else File.Copy(Paths.Long(Paths.Under(appRoot, change.Source)), temp, true);
                             if (!Paths.Same(Paths.Hash(temp), change.Hash))
                                 throw new IOException("暂存校验失败：" + change.Target);
                         });
@@ -837,6 +1005,10 @@ namespace RadeonInstaller
                     report("已处理 " + completed + " / " + plan.Changes.Count + " 项。");
             }
             if (!options.CrossGpuNr) CleanupGameWeightArtifacts(game, false);
+            foreach (string missing in plan.MissingManaged)
+                if (!File.Exists(Paths.Long(Paths.Under(game.Root, missing))) &&
+                    !File.Exists(Paths.Long(BackupFile(game, missing)))) record.Files.Remove(missing);
+            record.Files.Remove("xess_proxy.saved.ini");
             record.Mode = options.ModeId;
             record.OptiSource = game.Api == "Vulkan" && options.CrossGpuNr ? "redotter" : (options.IsOpenNr ? "opennr" : "redotter");
             record.OptiPatcher = options.OptiPatcher;
@@ -854,7 +1026,7 @@ namespace RadeonInstaller
             Payload tool = package.Files.FirstOrDefault(f => f.Group == "modeltools" && Paths.Same(f.Target, target));
             if (tool == null) throw new IOException("离线包缺少模型转换工具：" + target);
             string path = Paths.Under(appRoot, tool.Source);
-            if (!File.Exists(path) || !Paths.Same(Paths.Hash(path), tool.Hash))
+            if (!File.Exists(Paths.Long(path)) || !Paths.Same(Paths.Hash(path), tool.Hash))
                 throw new IOException("模型转换工具损坏：" + tool.Source);
             return tool;
         }
@@ -862,7 +1034,7 @@ namespace RadeonInstaller
         string ReadExpectedSha256(string toolTarget)
         {
             Payload shaFile = RequireModelTool(toolTarget);
-            string[] tokens = File.ReadAllText(Paths.Under(appRoot, shaFile.Source)).Trim().Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] tokens = File.ReadAllText(Paths.Long(Paths.Under(appRoot, shaFile.Source))).Trim().Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             if (tokens.Length == 0 || tokens[0].Length != 64)
                 throw new IOException("无效校验文件：" + toolTarget);
             return tokens[0];
@@ -1024,7 +1196,7 @@ namespace RadeonInstaller
                     if (!Paths.Same(src, dest))
                     {
                         if (!Paths.Same(Existing(dest), srcHash))
-                            Paths.AtomicWrite(dest, tmp => File.Copy(src, tmp, true));
+                            Paths.AtomicWrite(dest, tmp => File.Copy(Paths.Long(src), tmp, true));
                         report("已生成并部署权重：" + relTarget);
                     }
                     deployed[relTarget] = srcHash;
@@ -1059,7 +1231,7 @@ namespace RadeonInstaller
 
         public static void ApplyDeltaPatch(string baseBin, string deltaPath, string output)
         {
-            byte[] pack = File.ReadAllBytes(baseBin);
+            byte[] pack = File.ReadAllBytes(Paths.Long(baseBin));
             if (pack.Length < 16 || Encoding.ASCII.GetString(pack, 0, 8) != "NRMODEL1")
                 throw new IOException("不是有效的 NRMODEL1 基础权重文件：" + baseBin);
             uint countPack = BitConverter.ToUInt32(pack, 8);
@@ -1076,7 +1248,7 @@ namespace RadeonInstaller
             }
             int indexEnd = at;
 
-            byte[] d = File.ReadAllBytes(deltaPath);
+            byte[] d = File.ReadAllBytes(Paths.Long(deltaPath));
             if (d.Length < 12 || Encoding.ASCII.GetString(d, 0, 8) != "NRXDIFF1")
                 throw new IOException("不是有效的 NRXDIFF1 差分文件：" + deltaPath);
             uint count = BitConverter.ToUInt32(d, 8);
@@ -1187,12 +1359,14 @@ namespace RadeonInstaller
                     if (hash != null && !Paths.Same(hash, record.Files[file]) && !Mutable(file))
                         throw new IOException("内容已变化，归属需重新确认。");
                     string bakPath = BackupFile(game, file);
-                    if (File.Exists(bakPath))
+                    string bakLp = Paths.Long(bakPath);
+                    string pathLp = Paths.Long(path);
+                    if (File.Exists(bakLp))
                     {
-                        Paths.AtomicWrite(path, temp => File.Copy(bakPath, temp, true));
-                        File.Delete(bakPath);
+                        Paths.AtomicWrite(path, temp => File.Copy(bakLp, temp, true));
+                        File.Delete(bakLp);
                     }
-                    else if (hash != null) File.Delete(path);
+                    else if (hash != null) File.Delete(pathLp);
                     record.Files.Remove(file);
                     Save(game, record);
                 }
@@ -1223,40 +1397,27 @@ namespace RadeonInstaller
         static void CleanupGameWeightArtifacts(Game game, bool fullUninstall)
         {
             string nrDir = Paths.Under(game.Root, "dlssnr-amd");
-            if (Directory.Exists(nrDir))
+            string nrDirLp = Paths.Long(nrDir);
+            if (Directory.Exists(nrDirLp))
             {
-                foreach (string bin in Directory.EnumerateFiles(nrDir, "CC_*.bin", SearchOption.TopDirectoryOnly))
-                {
-                    try { File.Delete(bin); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                }
-                foreach (string dirName in new[] { "aco-cache", @"aco\cache" })
-                {
-                    string cacheSub = Paths.Under(nrDir, dirName);
-                    if (Directory.Exists(cacheSub))
-                    {
-                        try { Directory.Delete(cacheSub, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                    }
-                }
-                foreach (string pipeDir in Directory.EnumerateDirectories(nrDir, "pipeline-binaries", SearchOption.AllDirectories))
-                {
-                    try { Directory.Delete(pipeDir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                }
+                // Managed files were removed individually. Never purge unknown weights or cache trees.
                 PruneEmptyDirectories(nrDir);
             }
             if (fullUninstall)
             {
-                foreach (string rootDir in new[] { "OptiScaler", "openrr-amd", "opennr-rr", "experimental_lighting", "reframework" })
+                foreach (string rootDir in new[] { "OptiScaler", "openrr-amd", "OtterRR", "opennr-rr", "experimental_lighting", "reframework" })
                     PruneEmptyDirectories(Paths.Under(game.Root, rootDir));
             }
         }
 
         static void PruneEmptyDirectories(string dir)
         {
-            if (!Directory.Exists(dir)) return;
-            foreach (string child in Directory.GetDirectories(dir)) PruneEmptyDirectories(child);
+            string lp = Paths.Long(dir);
+            if (!Directory.Exists(lp) || (File.GetAttributes(lp) & FileAttributes.ReparsePoint) != 0) return;
+            foreach (string child in Directory.GetDirectories(lp)) PruneEmptyDirectories(child);
             try
             {
-                if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir, false);
+                if (!Directory.EnumerateFileSystemEntries(lp).Any()) Directory.Delete(lp, false);
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }

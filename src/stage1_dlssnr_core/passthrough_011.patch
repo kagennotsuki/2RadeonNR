@@ -1,0 +1,358 @@
+file stage1/nr_clean_ngx_stubs.cpp fece2203b6ce4612da2619d2aa858d2c244813570bbc4b6014dc76f26b9d81f6
+@@ -1,5 +1,5 @@
+ // Clean stubs for dlssnr_core.dll (2077FSR Stage 1):
+-// Disables NR Control DXGI Present hook, input/cursor MinHook thread, D3D12 passthrough, and OptiScaler binary patching.
++// Disables NR Control DXGI Present hook, input/cursor MinHook thread, and OptiScaler binary patching.
+ #include "nr_pe_menu.hpp"
+ #include "nr_pe_control.hpp"
+ #include "nr_pe_optifix.hpp"
+@@ -33,6 +33,7 @@
+ }  // namespace nr::pe::menu
+ 
+ namespace nr::pe::control {
++void layer_reuse_failed(int, const char*) {}
+ nr::control::Shared* page() {
+     static nr::control::Shared s = [] {
+         nr::control::Shared v{};
+@@ -55,29 +56,6 @@
+ }  // namespace nr::pe::control
+ 
+ namespace nr::pe::d3d12_passthrough {
+-const char* canary_name(Canary) { return "disabled"; }
+-void start() {}
+-bool enabled() { return false; }
+-bool fell_back_recently() { return false; }
+-void on_device(ID3D12Device*) {}
+-Canary canary() { return Canary::kNotRun; }
+-nr::arch::GpuArch arch() { return nr::arch::GpuArch::unknown; }
+-uint32_t gfx11_mach() { return 0; }
+-void set_gfx11_mach(uint32_t) {}
+-uint32_t set_enabled(bool) { return ERROR_NOT_SUPPORTED; }
+-std::wstring aco_folder() { return {}; }
+-Status status() { return {}; }
+-void note_backend(const char*, bool, bool) {}
+-void note_backend_produced(bool) {}
+-bool backend_produced() { return false; }
+-void note_network(const char*) {}
+ void draw_network() {}
+ void draw_panel() {}
+-PassthroughNetStatus backend_net_status() { return {}; }
+-void release_renodx_feature(uint64_t) {}
+-bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame&) { return false; }
+-bool wilsjo2_ready(ID3D12Device*, ID3D12GraphicsCommandList*, uint32_t, uint32_t, std::string*, bool*) {
+-    return false;
+-}
+-void abandon_at_exit() {}
+ }  // namespace nr::pe::d3d12_passthrough
+file stage1/nr_dlssnr_model.cpp d256cfe91d72d12332f9f504760149d048a1b19aee523b356503510307a68871
+@@ -44,6 +44,9 @@
+ #include "nr_pe_stats.hpp"
+ #include "nr_pe_vkdevice.hpp"
+ #include "nr_d3d12_passthrough.hpp"
++#include "nr_d3d12_direct_state.hpp"
++#include "nr_d3d12_net_plan.hpp"
++#include "nr_d3d12_passthrough_net.hpp"
+ #include "nr_d3d12_passthrough_backend.hpp"
+ 
+ #include <algorithm>
+@@ -1426,6 +1429,50 @@
+ 
+ #include "nr_processing_core.inl"
+ 
++// Only the DX12 worker that owns the NGX session can opt in. Other callers keep the bridge.
++static ID3D12Device* worker_direct_device = nullptr;
++static ID3D12CommandQueue* worker_direct_queue = nullptr;
++static ID3D12GraphicsCommandList* worker_direct_list = nullptr;
++extern "C" __declspec(dllexport) void TwoRadeonNrSubmitted011(ID3D12CommandQueue* q, ID3D12GraphicsCommandList* list) {
++    if (!q || !list || list != worker_direct_list || q != worker_direct_queue) return;
++    ID3D12CommandList* lists[] = {list};
++    nr::pe::d3d12_direct::note_execution(q, 1, lists);
++}
++extern "C" __declspec(dllexport) int TwoRadeonNrBindWorker011(ID3D12Device* dev, ID3D12CommandQueue* q,
++                                                             ID3D12GraphicsCommandList* list) {
++    std::lock_guard<std::recursive_mutex> lock(g_lock);
++    if (!dev || !q || !list || q->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
++        list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return 0;
++    if (worker_direct_device)
++        return worker_direct_device == dev && worker_direct_queue == q && worker_direct_list == list;
++    auto owned = [dev](ID3D12DeviceChild* child) {
++        ID3D12Device* owner = nullptr;
++        if (FAILED(child->GetDevice(IID_PPV_ARGS(&owner))) || !owner) return false;
++        const bool ok = owner == dev;
++        owner->Release();
++        return ok;
++    };
++    if (!owned(q) || !owned(list)) return 0;
++    nr::pe::d3d12_passthrough::start();
++    if (!nr::pe::d3d12_passthrough::enabled()) return 0;
++    worker_direct_device = dev;
++    worker_direct_list = list;
++    worker_direct_queue = q;
++    const auto id = dev->GetAdapterLuid();
++    log("[2RadeonNR] direct worker LUID %08x:%08x", unsigned(id.HighPart), unsigned(id.LowPart));
++    nr::pe::d3d12_passthrough::set_net_planner(
++        [](uint32_t w, uint32_t h, int model, bool small_fp8_optimized, nr::D3d12NetPlan* out, std::string* why) {
++            // RDNA3: its lowering, its stand-ins and records
++            return nr::plan_d3d12_network(nr::pe::module_folder(), w, h, small_fp8_optimized, out, why, model,
++                                          nr::pe::d3d12_passthrough::arch());
++        },
++        &nr::d3d12_net_controls, &nr::dlssnr::frame_network);
++    set_d3d12_backend(&nr::pe::d3d12_passthrough::evaluate_backend);
++    return 1;
++}
++
++// Protected by g_lock. The Vulkan session may describe a previous mode.
++static bool worker_direct_active = false;
+ static thread_local bool two_radeon_nr_produced_d3d12 = false;
+ extern "C" __declspec(dllexport) unsigned TwoRadeonNrProducedOutputV1() noexcept {
+     return two_radeon_nr_produced_d3d12 ? 1u : 0u;
+@@ -1438,7 +1485,16 @@
+     *out = {};
+     out->size = sizeof(*out);
+     if (!g_d3d12_session) return 1;
+-    const auto s = g_d3d12_session->state();
++    auto s = g_d3d12_session->state();
++    if (worker_direct_active) {
++        const auto direct = nr::pe::d3d12_passthrough::backend_net_status();
++        s.running_net = direct.running_net;
++        if (direct.want_net >= 0) s.want_net = direct.want_net;
++        s.building = direct.building;
++        s.aco_rdna3 = nr::pe::d3d12_passthrough::rdna3();
++        s.aco = 1;
++        s.status.clear();
++    }
+     if (s.aco_rdna3) out->flags |= kTwoRadeonNrRdn3;
+     if (s.aco != 0 && !s.aco_rdna3) out->flags |= kTwoRadeonNrRdn4;
+     if (s.building) out->flags |= kTwoRadeonNrBuilding;
+@@ -1462,6 +1518,7 @@
+     std::lock_guard<std::recursive_mutex> guard(g_lock);
+     g_last_error.clear();
+     two_radeon_nr_produced_d3d12 = false;
++    worker_direct_active = false;
+ 
+     if (!f || !cmd || !color || !output) {
+         g_last_error = "invalid model feature or resources";
+@@ -1512,8 +1569,52 @@
+     // the RenoDX processing's frames and the network calls of the wilsjo2 processing's own D3D12 flow
+     // (set_d3d12_native_call): a wilsjo2 flow on the bridge records its passes around this evaluate there, so its
+     // network stays there too.
++    auto fill_worker_frame = [&](nr::pe::Session::RenoDXFrame& rf) {
++        rf.settings = two_radeon_nr_processing_settings().renodx.values;
++        two_radeon_nr_processing_fast(rf.settings, two_radeon_nr_processing->fast);
++        rf.settings.style = f->controls.style;
++        rf.settings.intensity = f->controls.intensity;
++        rf.settings.local_structure = f->controls.local_structure;
++        rf.settings.local_tone = f->controls.local_tone;
++        rf.settings.skin_structure = f->controls.skin_structure;
++        rf.settings.auto_mask = f->controls.automatic_mask;
++        rf.settings.noise_every_frame = two_radeon_nr_new_noise != 0;
++        rf.settings.pre_history = two_radeon_nr_pre_history != 0;
++        rf.settings.post_history = two_radeon_nr_post_history < 0.0f ? 1.0f : two_radeon_nr_post_history;
++        rf.preprocess = f->controls.preprocess;
++        rf.after_upscale = (two_radeon_nr_processing->flags & NrProcessing::kFormB) != 0;
++        rf.fast_motion_available = motion != nullptr;
++        if (two_radeon_nr_hdr) {
++            if (rf.after_upscale) {
++                uint32_t enc = two_radeon_nr_present_encoding(
++                    rf.settings, two_radeon_nr_hdr->colorSpace,
++                    (two_radeon_nr_hdr->flags & NrProcessing::kHdrColorSpaceKnown) != 0,
++                    DXGI_FORMAT(two_radeon_nr_hdr->dxgiFormat));
++                if (!enc) enc = two_radeon_nr_hdr->presentEncoding;
++                rf.present = enc ? enc : 1u;
++                rf.present_white_nits = two_radeon_nr_present_white_of(rf.settings, two_radeon_nr_hdr->windowsWhiteNits);
++                rf.hdr_flag = (rf.present == 3u);
++                rf.create_flags_known = false;
++            } else {
++                rf.present = 0u;
++                rf.hdr_flag = (two_radeon_nr_hdr->flags & NrProcessing::kHdrIsHdr) != 0;
++                rf.exposure = static_cast<ID3D12Resource*>(two_radeon_nr_hdr->exposureResource);
++                rf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(two_radeon_nr_hdr->exposureState);
++                rf.pre_exposure = two_radeon_nr_hdr->preExposure > 0.0f ? two_radeon_nr_hdr->preExposure : 1.0f;
++                rf.exposure_scale = two_radeon_nr_hdr->exposureScale;
++                rf.auto_exposure = (two_radeon_nr_hdr->flags & NrProcessing::kHdrAutoExposure) != 0;
++                rf.create_flags_known = (two_radeon_nr_hdr->flags & NrProcessing::kHdrCreateFlagsKnown) != 0;
++            }
++        } else {
++            // 2RadeonNR supplies an SDR editing proxy even when its storage is FP16.
++            rf.present = 1;
++            if (!rf.after_upscale) rf.settings.present_guides = 0;
++        }
++    };
+     D3d12Backend backend = g_d3d12_backend.load();
+-    if (backend && !nr::pe::renodx_route::installed() && !t_native_call) backend = nullptr;
++    if (device != worker_direct_device || cmd != worker_direct_list || !two_radeon_nr_processing ||
++        two_radeon_nr_processing->mode != NrProcessing::RenoDx)
++        backend = nullptr;
+     if (backend) {
+         // An NR-chain layer's own network (and layer) first, as the bridge's branch below sets them: frame_network()
+         // picks the network from them - set only there, the passthrough ran every layer on whatever the last bridge
+@@ -1585,7 +1686,7 @@
+         }
+         const bool prep_outside = w2 && w2->prep_outside;
+         const nr::Preprocess pp = prep_outside ? nr::Preprocess{} : preprocess_now();
+-        frame.renodx_route = nr::pe::renodx_route::installed() ? 1 : 0;
++        frame.renodx_route = 1;
+         frame.preprocess = pp.active() ? 1 : 0;
+         frame.prep_exposure = pp.exposure;
+         frame.prep_bias_ev = pp.bias_ev;
+@@ -1600,8 +1701,8 @@
+         f->controls.preprocess = pp;
+         f->prep_by_layer = prep_outside && preprocess_now().active() && !w2->prep_missing;
+         nr::pe::Session::RenoDXFrame renodx_rf;   // (outlives the backend call: renodx_settings points into it)
+-        if (nr::pe::renodx_route::installed()) {  // the RenoDX stage's own frame, for the D3D12 passthrough's stage
+-            renodx_rf = renodx_frame_of(pp);
++        if (frame.renodx_route) {
++            fill_worker_frame(renodx_rf);
+             frame.renodx_settings = &renodx_rf.settings;
+             frame.renodx_present = int(renodx_rf.present);
+             frame.renodx_white_nits = renodx_rf.present_white_nits;
+@@ -1619,8 +1720,21 @@
+         } else {
+             frame.renodx_settings = nullptr;
+         }
+-        if (backend(frame)) {
++        // All preprocessing is complete on the private evaluation list. Only timestamp
++        // resolution and Close follow. No game/overlay state may be cleared here.
++        cmd->ClearState(nullptr);
++        nr::pe::d3d12_direct::own_list_opened(cmd, nullptr);
++        const bool handled = backend(frame);
++        cmd->ClearState(nullptr);
++        worker_direct_active = handled || waiting;
++        if (handled) {
+             two_radeon_nr_produced_d3d12 = nr::pe::d3d12_passthrough::backend_produced();
++            static bool logged_direct = false;
++            if (!logged_direct && two_radeon_nr_produced_d3d12) {
++                logged_direct = true;
++                log("[2RadeonNR] evaluate_backend produced RenoDX %ux%u, encoding=%d white=%.1f", width, height,
++                    frame.renodx_present, double(frame.renodx_white_nits));
++            }
+             count_passthrough(nr::pe::d3d12_passthrough::backend_produced() ? 0 : 1);
+             {
+                 const auto ns = nr::pe::d3d12_passthrough::backend_net_status();
+@@ -1906,46 +2020,7 @@
+                 resources.wilsjo2 = nullptr;
+             } else {
+                 nr::pe::Session::RenoDXFrame rf;
+-                rf.settings = two_radeon_nr_processing_settings().renodx.values;
+-                two_radeon_nr_processing_fast(rf.settings, two_radeon_nr_processing->fast);
+-                rf.settings.style = f->controls.style;
+-                rf.settings.intensity = f->controls.intensity;
+-                rf.settings.local_structure = f->controls.local_structure;
+-                rf.settings.local_tone = f->controls.local_tone;
+-                rf.settings.skin_structure = f->controls.skin_structure;
+-                rf.settings.auto_mask = f->controls.automatic_mask;
+-                rf.settings.noise_every_frame = two_radeon_nr_new_noise != 0;
+-                rf.settings.pre_history = two_radeon_nr_pre_history != 0;
+-                rf.settings.post_history = two_radeon_nr_post_history < 0.0f ? 1.0f : two_radeon_nr_post_history;
+-                rf.preprocess = f->controls.preprocess;
+-                rf.after_upscale = (two_radeon_nr_processing->flags & NrProcessing::kFormB) != 0;
+-                rf.fast_motion_available = resources.motion != nullptr;
+-                if (two_radeon_nr_hdr) {
+-                    if (rf.after_upscale) {
+-                        uint32_t enc = two_radeon_nr_present_encoding(
+-                            rf.settings, two_radeon_nr_hdr->colorSpace,
+-                            (two_radeon_nr_hdr->flags & NrProcessing::kHdrColorSpaceKnown) != 0,
+-                            DXGI_FORMAT(two_radeon_nr_hdr->dxgiFormat));
+-                        if (!enc) enc = two_radeon_nr_hdr->presentEncoding;
+-                        rf.present = enc ? enc : 1u;
+-                        rf.present_white_nits = two_radeon_nr_present_white_of(rf.settings, two_radeon_nr_hdr->windowsWhiteNits);
+-                        rf.hdr_flag = (rf.present == 3u);
+-                        rf.create_flags_known = false;
+-                    } else {
+-                        rf.present = 0u;
+-                        rf.hdr_flag = (two_radeon_nr_hdr->flags & NrProcessing::kHdrIsHdr) != 0;
+-                        rf.exposure = static_cast<ID3D12Resource*>(two_radeon_nr_hdr->exposureResource);
+-                        rf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(two_radeon_nr_hdr->exposureState);
+-                        rf.pre_exposure = two_radeon_nr_hdr->preExposure > 0.0f ? two_radeon_nr_hdr->preExposure : 1.0f;
+-                        rf.exposure_scale = two_radeon_nr_hdr->exposureScale;
+-                        rf.auto_exposure = (two_radeon_nr_hdr->flags & NrProcessing::kHdrAutoExposure) != 0;
+-                        rf.create_flags_known = (two_radeon_nr_hdr->flags & NrProcessing::kHdrCreateFlagsKnown) != 0;
+-                    }
+-                } else {
+-                    // 2RadeonNR supplies an SDR editing proxy even when its storage is FP16.
+-                    rf.present = 1;
+-                    if (!rf.after_upscale) rf.settings.present_guides = 0;
+-                }
++                fill_worker_frame(rf);
+                 ran = session.run_renodx(device, cmd, output, kOutputState, resources,
+                                          f->controls, color, kColorState, rf);
+                 if (!ran) seed();
+@@ -2126,6 +2201,7 @@
+ }
+ 
+ void abandon_at_exit() {
++    if (worker_direct_device) nr::pe::d3d12_passthrough::abandon_at_exit();
+     for (std::unique_ptr<nr::pe::Session>* s : {&g_d3d12_session, &g_vk_session, &g_split_d3d12, &g_split_vk})
+         if (*s) {
+             (*s)->log_totals();
+@@ -2639,3 +2715,4 @@
+ }
+ 
+ }  // namespace nr::dlssnr
++
+file pe/nr_d3d12_passthrough.cpp d50720b0cf4310d80c364f3e274ad59f6b6d9f15a560368e636c53c3a1c19d25
+@@ -30,7 +30,7 @@
+ 
+ using nr::pe::log;
+ 
+-constexpr const char* kSection = "D3D12Passthrough";
++constexpr const char* kSection = "2RadeonNR.WorkerDirect";
+ 
+ std::mutex g_lock;            // the strings below
+ std::string g_ini;            // dlssnr-amd.ini (UTF-8)
+@@ -308,11 +308,6 @@
+     delete static_cast<CanaryJob*>(p);
+     std::string line;
+     const Canary result = run_canary(job.device, job.queue, job.arch, &line);
+-    if (result == Canary::kHit) {
+-        std::string hook_why;
+-        if (!nr::pe::d3d12_direct::install_hooks(job.device, nullptr, &hook_why) && !hook_why.empty())
+-            log("[d3d12] %s", hook_why.c_str());
+-    }
+     job.queue->Release();
+     finish_canary(result, line);
+     job.device->Release();
+@@ -413,9 +408,11 @@
+ 
+ void start() {
+     g_ini = nr::u8::ini_file(nr::pe::module_folder());
+-    g_enabled = read_enabled(g_ini, kDefaultEnabled);
+-    log("[d3d12] D3D12 passthrough %s (dlssnr-amd.ini [%s] Enabled = %d)", g_enabled ? "on" : "off", kSection,
+-        g_enabled ? 1 : 0);
++    g_enabled = read_enabled(g_ini, true);
++    char opt[4]{};
++    if (GetEnvironmentVariableA("NR_D3D12_PASSTHROUGH", opt, sizeof(opt)) == 1 && (opt[0]=='0' || opt[0]=='1'))
++        g_enabled = opt[0]=='1';
++    log("[d3d12] D3D12 passthrough %s (worker setting, NR_D3D12_PASSTHROUGH override allowed)", g_enabled ? "on" : "off");
+ }
+ 
+ // An adapter AMD's driver could not be asked about yet (no architecture, no driver answer, none set by hand): asked
+file pe/nr_d3d12_direct_state.cpp 825c231207f85390a4e758d1e29c99b7b4fef7e4a4dd88148429b80abad807cb
+@@ -967,7 +967,9 @@
+     if (waiting_reset) *waiting_reset = false;
+     dev = nr::pe::split::unwrap_d3d12_object(dev);
+     ID3D12GraphicsCommandList* const real_cl = nr::pe::split::unwrap_d3d12_object(cl);
+-    if (!install_hooks(dev, real_cl, why)) return false;
++    // The dedicated worker provides explicit recording and queue notifications.
++    // Keep the list vtable, active-cut and state checks below; never hook game methods.
++    if (!dev || !real_cl) return false;
+     if (!cl) {
+         if (why) *why = "null command list";
+         return false;
+@@ -1117,6 +1119,11 @@
+     if (!unwrapped.empty()) target_lists = unwrapped.data();
+     std::lock_guard<std::mutex> lock(globals().track_mutex);
+     stamp_bookings_locked(queue, count, target_lists);
++    // Private evaluation batches are executed exactly once before allocator reuse.
++    for (UINT i = 0; i < count; ++i) {
++        auto it = globals().recordings.find(target_lists[i]);
++        if (it != globals().recordings.end() && it->second) it->second->seal();
++    }
+ }
+ 
+ void begin_split_execution() { ++t_in_split_execute; }
+@@ -1166,3 +1173,4 @@
+ extern "C" __declspec(dllexport) int NR_IsInDirectRecord() {
+     return nr::pe::d3d12_direct::in_record() ? 1 : 0;
+ }
++

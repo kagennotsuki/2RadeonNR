@@ -19,6 +19,10 @@ This repository incorporates or builds upon several open-source components and c
   - Default configuration `configs/dlssnr-amd.ini` originates from `DLSSNR-AMD`.
   - Model weights, ACO files and shaders are available from the matching upstream release. `src/stage1_dlssnr_core/prepare_assets_010.ps1` stages the 0.1.0-hotfix assets and verifies the generated weights against upstream hashes.
 
+### TheAutomatic / DLSSNR-AMD (experimental v0.1.1m4)
+
+The optional `--m4` headless build applies `src/stage1_dlssnr_core/m4_011.patch` to revision 94190508. It includes per-arena descriptor tables (b214bfc3), their initial UAV state (aa90568c), and RDNA4 texture descriptors (18e078a7). 2RadeonNR adds runtime selection of the original stage 2 recorder. [Source](https://github.com/TheAutomatic/DLSSNR-AMD/tree/18e078a7/windows/src/pe) | [License](https://github.com/TheAutomatic/DLSSNR-AMD/blob/18e078a7/LICENSE) | [Notice](https://github.com/TheAutomatic/DLSSNR-AMD/blob/18e078a7/NOTICE)
+
 ### TheAutomatic / DLSSNR-AMD (selected v0.1.0m9 changes)
 
 The headless build applies the fork's RenoDX and runtime color-format changes, screenshot format handling, D3D12 command-list vtable identity check, and shared depth texture checks to the original Hotfix sources. The Vulkan native menu adapts the fork's self-wait guard to 2RadeonNR's effective Present wait list, which may contain a capture relay.

@@ -18,6 +18,7 @@
 //   * depth is optional and passed when available for motion-vector lookup
 //
 #include <windows.h>
+#include "nr_r3_trace.h"
 #include <d3d12.h>
 #include "nr_core_extensions.h"
 #include <atomic>
@@ -105,12 +106,18 @@ typedef int (*PFN_Eval)(ID3D12GraphicsCommandList*, const void*, const void*, vo
 typedef int (*PFN_Release)(void*);
 typedef int (*PFN_Shutdown1)(ID3D12Device*);
 using PFN_CoreStatus = int (*)(TwoRadeonNrStatus*);
+using PFN_CoreBuildProgress = int (*)(TwoRadeonNrBuildProgress*);
 using PFN_CoreProduced = unsigned (*)();
 static std::atomic<PFN_CoreStatus> g_coreStatus{nullptr};
+static std::atomic<PFN_CoreBuildProgress> g_coreBuildProgress{nullptr};
 using PFN_CoreProcessing = void (*)(const NrProcessing::Frame*);
 static std::atomic<PFN_CoreProcessing> g_coreProcessing{nullptr};
 using PFN_CoreHdr = void (*)(const NrProcessing::HdrPayload*);
 static std::atomic<PFN_CoreHdr> g_coreHdr{nullptr};
+using PFN_CoreLayerExtra = void (*)(const NrProcessing::LayerExtra*);
+static std::atomic<PFN_CoreLayerExtra> g_coreLayerExtra{nullptr};
+using PFN_CoreLastLayerNet = int (*)(char*, std::uint32_t);
+static std::atomic<PFN_CoreLastLayerNet> g_coreLastLayerNet{nullptr};
 static std::atomic<bool> g_coreHasProduced{false};
 
 static const int NGX_OK = 0x1;
@@ -128,13 +135,22 @@ static struct {
     bool preHistory = true, newNoise = true;
     float postHistory = 1.0f;
 
-    static constexpr unsigned kMaxSlots = 8u;
+    static constexpr unsigned kMaxSlots = 32u;
     ID3D12Device* dev = nullptr;
     NgxParam* params = nullptr;
     void* handles[kMaxSlots] = {};
     bool slotResetPending[kMaxSlots] = {};
     unsigned handleCount = 0u;
-    ID3D12Resource* out = nullptr;     // answer texture (UAV)
+    ID3D12Resource* out = nullptr;     // answer texture A (UAV)
+    ID3D12Resource* outAlt = nullptr;  // answer texture B (UAV, lazy-allocated for multi-layer NR chaining)
+    ID3D12Resource* lastOut = nullptr; // most recent output texture written by Evaluate
+    bool hasLayerCtrlOverride = false;
+    TwoRadeonNrLayerControls layerCtrlOverride{};
+    ID3D12Resource* layerOutOverride = nullptr;
+    bool hasLayerExtraOverride = false;
+    NrProcessing::LayerExtra layerExtraOverride{};
+    int nvPresetOverride = -1;
+    int lastNvPreset = 0;
     unsigned w = 0, h = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     bool tried = false, ok = false;
@@ -148,6 +164,38 @@ static struct {
 } g_nb;
 
 // ------------------------------------------------------------------ helpers
+// Set once on the owning DX12 worker, before allocating any feature resources.
+static bool workerDirect = false;
+extern "C" bool NgxBackendWorkerDirect() { return workerDirect; }
+using WorkerSubmit = void (*)(ID3D12CommandQueue*, ID3D12GraphicsCommandList*);
+using WorkerListOpened = void (*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*);
+static WorkerSubmit workerSubmit = nullptr;
+static WorkerListOpened workerListOpened = nullptr;
+extern "C" void NgxBackendListOpened(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc) {
+    if (workerDirect && workerListOpened) workerListOpened(cl, alloc);
+}
+extern "C" void NgxBackendSubmitted(ID3D12CommandQueue* q, ID3D12GraphicsCommandList* cl) {
+    if (workerDirect) workerSubmit(q, cl);
+}
+extern "C" void NgxBackendBindWorker(ID3D12CommandQueue* q, ID3D12GraphicsCommandList* cl) {
+#if !defined(TWO_RADEON_NR_VULKAN_WORKER)
+    if (NrBackend::nvidia() || !g_nb.ok || !g_nb.mod) return;
+    if(NrR3::enabled()){
+        using Reg=void(*)(decltype(&NrR3::core));
+        auto reg=reinterpret_cast<Reg>(GetProcAddress(g_nb.mod,"TwoRadeonNrSetTraceR3"));
+        if(reg) reg(&NrR3::core);
+        NrR3::log("core.bound module=%p callback=%d",g_nb.mod,int(reg!=nullptr));
+    }
+    using BindWorker = int (*)(ID3D12Device*, ID3D12CommandQueue*, ID3D12GraphicsCommandList*);
+    auto bind = reinterpret_cast<BindWorker>(GetProcAddress(g_nb.mod, "TwoRadeonNrBindWorker011"));
+    workerSubmit = reinterpret_cast<WorkerSubmit>(GetProcAddress(g_nb.mod, "TwoRadeonNrSubmitted011"));
+    workerListOpened = reinterpret_cast<WorkerListOpened>(GetProcAddress(g_nb.mod, "TwoRadeonNrListOpened011"));
+    workerDirect = bind && workerSubmit && bind(g_nb.dev, q, cl) == 1;
+    NgxLog("AMD worker direct requested=%d listOpened=%d (actual output in dlssnr-amd.log)",
+           int(workerDirect), int(workerListOpened != nullptr));
+#endif
+}
+
 static ID3D12Resource* NgxMakeAnswerTex(ID3D12Device* dev, unsigned w, unsigned h, DXGI_FORMAT fmt) {
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -163,7 +211,7 @@ static ID3D12Resource* NgxMakeAnswerTex(ID3D12Device* dev, unsigned w, unsigned 
     // shared: the core imports it into its own Vulkan device ("sampled in place")
     ID3D12Resource* r = nullptr;
     HRESULT hr = dev->CreateCommittedResource(&hp, NrBackend::nvidia()?D3D12_HEAP_FLAG_NONE:D3D12_HEAP_FLAG_SHARED, &td,
-                                              NrBackend::nvidia()?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r));
+                                              (NrBackend::nvidia() || workerDirect) ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r));
     if (FAILED(hr)) {
         NgxLog("!! answer texture failed 0x%08X (fmt=%d shared+UAV)", (unsigned)hr, (int)fmt);
         return nullptr;
@@ -182,7 +230,17 @@ static float NbClampControl(float v, float lo, float hi, float def) {
     return def;
 }
 
-static void NbApplyStyleControls(NgxParam* p, unsigned slotIndex = 0u) {
+static void NbApplyStyleControls(NgxParam* p, unsigned slotIndex = 0u,
+                                 const TwoRadeonNrLayerControls* overrideCtrl = nullptr) {
+    if (overrideCtrl) {
+        NbSetF(p, "DLSSNR.Intensity", g_nb.neutralOverride ? 1.0f : NbClampControl(overrideCtrl->intensity, 0.0f, 2.0f, 1.0f));
+        NbSetU(p, "DLSSNR.Style", g_nb.neutralOverride ? 0u : ((overrideCtrl->style <= 2u) ? overrideCtrl->style : 0u));
+        NbSetF(p, "DLSSNR.LocalToneStrength", NbClampControl(overrideCtrl->localTone, 0.0f, 2.0f, 1.0f));
+        NbSetF(p, "DLSSNR.LocalStructureStrength", NbClampControl(overrideCtrl->localStruct, 0.0f, 2.0f, 1.0f));
+        NbSetF(p, "DLSSNR.SkinStructureStrength", NbClampControl(overrideCtrl->skinStruct, -1.0f, 1.0f, -1.0f));
+        NbSetU(p, "DLSSNR.UseAutoMask", overrideCtrl->useAutoMask ? 1u : 0u);
+        return;
+    }
     NbSetF(p, "DLSSNR.Intensity", g_nb.neutralOverride ? 1.0f : g_nb.intensity);
     NbSetU(p, "DLSSNR.Style", g_nb.neutralOverride ? 0u : g_nb.style);
     // Multi-pass stacking (Interleaved slot >= 1): follow DLSSNR-AMD/OptiScaler PassTuning where
@@ -197,37 +255,117 @@ extern "C" void NgxBackendSetNeutralOverride(bool neutral) {
     g_nb.neutralOverride = neutral;
 }
 
-// Native feature ownership stays on the worker. ResetNgxBatch waits for the
-// preceding Eval submission. Size changes also drain downstream readers.
+// R2. Single worker owns the slots and the retirement queue. The worker
+// fence covers Eval, readback and compose in submission order; R1 separately
+// drains presentation and cross-adapter copies before replacing their inputs.
+static constexpr unsigned kMaxNvSlots = 32u;
 static NvidiaNR::Session nvSession;
-static NvidiaNR::Feature nvSlots[8];
+static NvidiaNR::Feature nvSlots[kMaxNvSlots];
 static NvidiaNR::Controls nvApplied;
-
 static bool nvProduced=false;
-// Worker calls this only after fencing the previous evaluation and its consumers.
-extern "C" void NgxRetireNvModel(){
-    for(unsigned i=0;i<8;++i){
-        nvSession.retire(nvSlots[i]);
+static std::atomic<int> g_nvWarmupStage{0};
+static std::atomic<ULONGLONG> g_nvWarmupStartTick{0};
+static std::atomic<int> g_nvWarmupPreset{0};
+
+static const char* NvPresetLabel(int preset) {
+    switch (preset) {
+    case 1: return "NVIDIA DLSS NR (Model A)";
+    case 2: return "NVIDIA DLSS NR (Model B)";
+    default: return "NVIDIA DLSS NR";
+    }
+}
+static unsigned nvNativeW=0,nvNativeH=0;
+static constexpr unsigned nvLimitW=3840,nvLimitH=2160;
+static ID3D12Fence* nvFence=nullptr; // owned by the worker
+static UINT64 nvLastUse=0;
+struct NvRetired {
+    NvidiaNR::Feature slots[kMaxNvSlots]{};
+    ID3D12Resource* output=nullptr;
+    ID3D12Resource* outputAlt=nullptr;
+    ID3D12Fence* fence=nullptr;
+    UINT64 value=0;
+};
+static NvRetired nvPending[8]{};
+
+extern "C" void NgxNvNativeSize(unsigned w,unsigned h) {
+    nvNativeW=w>nvLimitW?nvLimitW:w;
+    nvNativeH=h>nvLimitH?nvLimitH:h;
+}
+extern "C" void NgxNvWillSubmit(ID3D12Fence* fence,UINT64 next) {
+    // Publish before ExecuteCommandLists: a failed Signal cannot turn a
+    // submitted batch into a completed one. The worker stops on that failure.
+    nvFence=fence;
+    nvLastUse=next;
+}
+static bool NvComplete(ID3D12Fence* fence,UINT64 value) {
+    if(!value) return true;
+    if(!fence) return false;
+    const auto done=fence->GetCompletedValue();
+    return done!=UINT64_MAX && done>=value;
+}
+static void NvRelease(NvRetired& item) {
+    for(auto& f:item.slots) if(f.handle) nvSession.retire(f);
+    if(item.output) item.output->Release();
+    if(item.outputAlt) item.outputAlt->Release();
+    if(item.fence) item.fence->Release();
+    item={};
+}
+static void NvCollect() {
+    for(auto& e:nvPending) if(e.fence && NvComplete(e.fence,e.value)) NvRelease(e);
+}
+// Transfer ownership only after reserving storage. Queue pressure must
+// never cause an immediate release or partially retire a multipass group.
+static bool NvRetire(std::uint32_t mask,bool output) {
+    if(!mask && !output) return true;
+    NvRetired immediate{};
+    auto* dst=&immediate;
+    if(!NvComplete(nvFence,nvLastUse)) {
+        if(!nvFence) return false;
+        dst=nullptr;
+        for(auto& e:nvPending) if(!e.fence){dst=&e;break;}
+        if(!dst){NgxLog("NV R2 retirement queue full; keeping live resources");return false;}
+        nvFence->AddRef();
+        dst->fence=nvFence;
+        dst->value=nvLastUse;
+    }
+    for(unsigned i=0;i<kMaxNvSlots;++i) if(mask&(1u<<i)){
+        dst->slots[i]=nvSlots[i];
+        nvSlots[i]={};
         g_nb.slotResetPending[i]=true;
     }
+    if(output){dst->output=g_nb.out;g_nb.out=nullptr;dst->outputAlt=g_nb.outAlt;g_nb.outAlt=nullptr;g_nb.lastOut=nullptr;}
+    NrR3::log("nv.retire mask=%x output=%d last=%llu deferred=%d",mask,int(output),nvLastUse,int(dst!=&immediate));
+    if(dst==&immediate) NvRelease(immediate);
+    return true;
+}
+extern "C" bool NgxRetireNvModel(){
+    NvCollect();
     nvProduced=false;
+    return NvRetire(0xFFFFFFFFu,false);
 }
 static bool NvEnsure(unsigned w,unsigned h,DXGI_FORMAT fmt,unsigned count) {
     nvProduced=false;
-    if (!g_nb.ok || !count || count>8) return false;
+    NvCollect();
+    if(!g_nb.ok || !count || count>kMaxNvSlots || !w || !h || w>nvLimitW || h>nvLimitH) return false;
     const bool replace=!g_nb.out || w!=g_nb.w || h!=g_nb.h || fmt!=g_nb.fmt;
-    for(unsigned i=0;i<8;i++){
-        if(replace || i>=count) {
-            nvSession.retire(nvSlots[i]);
-            g_nb.slotResetPending[i]=true;
-        }
+    std::uint32_t mask=0;
+    for(unsigned i=0;i<kMaxNvSlots;++i){
+        const auto& f=nvSlots[i];
+        if(f.handle && (i>=count || w>f.w || h>f.h)) mask|=1u<<i;
+    }
+    // Allocate first. If VRAM is exhausted, leave all old owners intact.
+    auto* next=replace ? NgxMakeAnswerTex(g_nb.dev,w,h,fmt) : nullptr;
+    if(replace && !next) return false;
+    if(!NvRetire(mask,replace && g_nb.out)){
+        if(next) next->Release();
+        return false;
     }
     if(replace){
-        if(g_nb.out) g_nb.out->Release();
-        g_nb.out=NgxMakeAnswerTex(g_nb.dev,w,h,fmt);
-        if(!g_nb.out) return false;
-        g_nb.w=w; g_nb.h=h; g_nb.fmt=fmt;
-        NgxLog("NVIDIA answer %ux%u format=%u",w,h,unsigned(fmt));
+        NrR3::log("nv.resize old=%ux%u new=%ux%u recreateMask=%x",g_nb.w,g_nb.h,w,h,mask);
+        g_nb.out=next;
+        g_nb.w=w;g_nb.h=h;g_nb.fmt=fmt;
+        for(auto& flag:g_nb.slotResetPending) flag=true;
+        NgxLog("NV R2 work=%ux%u nativeCap=%ux%u format=%u retire=%x",w,h,nvNativeW,nvNativeH,unsigned(fmt),mask);
     }
     g_nb.handleCount=count;
     return true;
@@ -238,30 +376,66 @@ extern "C" void NgxNativeControls(float intensity,unsigned style,float tone,floa
 }
 static bool NvEval(NvidiaNR::Cmd cmd,NvidiaNR::Res color,NvidiaNR::Res motion,NvidiaNR::Res depth,
                    unsigned w,unsigned h,bool reset,bool inverted,float sx,float sy,unsigned slot){
+    const bool useLayerCtrl = g_nb.hasLayerCtrlOverride;
+    const TwoRadeonNrLayerControls layerCtrl = g_nb.layerCtrlOverride;
+    ID3D12Resource* targetOut = g_nb.layerOutOverride ? g_nb.layerOutOverride : g_nb.out;
+    const int wantNvPresetOverride = g_nb.nvPresetOverride;
+    g_nb.hasLayerCtrlOverride = false;
+    g_nb.layerOutOverride = nullptr;
+    g_nb.hasLayerExtraOverride = false;
+    g_nb.nvPresetOverride = -1;
     nvProduced=false;
-    if(!g_nb.ok || !color || !g_nb.out || w!=g_nb.w || h!=g_nb.h || slot>=g_nb.handleCount) return false;
+    if(!g_nb.ok || !color || !targetOut || w!=g_nb.w || h!=g_nb.h || slot>=g_nb.handleCount) return false;
     if(reset) for(auto& flag:g_nb.slotResetPending) flag=true;
     auto c=nvApplied;
+    if (useLayerCtrl) {
+        c.intensity = NbClampControl(layerCtrl.intensity, 0.0f, 2.0f, 1.0f);
+        c.style = (layerCtrl.style <= 2u) ? int(layerCtrl.style) : 0;
+        c.tone = NbClampControl(layerCtrl.localTone, 0.0f, 2.0f, 1.0f);
+        c.structure = NbClampControl(layerCtrl.localStruct, 0.0f, 2.0f, 1.0f);
+        c.skin = NbClampControl(layerCtrl.skinStruct, -1.0f, 1.0f, -1.0f);
+        c.mask = layerCtrl.useAutoMask ? 1 : 0;
+    }
     if(g_nb.neutralOverride){c.intensity=1; c.style=0;}
-    if(slot) c.tone=0;
+    if(slot && !useLayerCtrl) c.tone=0;
+    const int wantPreset = (wantNvPresetOverride > 0) ? wantNvPresetOverride : NrNvModel::worker.active;
     auto& f=nvSlots[slot];
     try{
+        if (f.handle && int(f.preset) != wantPreset) {
+            if (!NvRetire(1u << slot, false)) return false;
+        }
         if(!f.handle){
             const auto start=GetTickCount64();
-            f=nvSession.make(cmd,w,h,c,NvidiaNR::ModelPreset(NrNvModel::worker.active));
+            if(g_nvWarmupStartTick.load(std::memory_order_relaxed)==0)
+                g_nvWarmupStartTick.store(start,std::memory_order_relaxed);
+            g_nvWarmupPreset.store(wantPreset,std::memory_order_relaxed);
+            g_nvWarmupStage.store(2,std::memory_order_release);
+            const unsigned capW=w>nvNativeW?w:nvNativeW;
+            const unsigned capH=h>nvNativeH?h:nvNativeH;
+            f=nvSession.make(cmd,capW,capH,c,NvidiaNR::ModelPreset(wantPreset));
             NgxLog("NV model preset=%d slot=%u create_cpu_ms=%llu",int(f.preset),slot,GetTickCount64()-start);
             g_nb.slotResetPending[slot]=true;
             NgxLog("NVIDIA create %ux%u slot=%u intensity=%.3f style=%d",w,h,slot,c.intensity,c.style);
+            g_nvWarmupStage.store(3,std::memory_order_release);
         }
+        g_nb.lastNvPreset = int(f.preset);
         // The existing forwarder writes all six values to the private block on every Evaluate.
         f.controls=c;
+        f.workW=w; f.workH=h;
+        if(g_nb.slotResetPending[slot]){
+            NgxLog("NV R2 evaluate slot=%u capacity=%ux%u work=%ux%u reset=1",slot,f.w,f.h,w,h);
+            NrR3::log("nv.evaluate slot=%u handle=%p capacity=%ux%u work=%ux%u reset=1",slot,f.handle,f.w,f.h,w,h);
+        }
         NrGpuTiming::eval.begin(cmd);
-        nvSession.record(cmd,f,color,motion,depth,g_nb.out,g_nb.slotResetPending[slot],inverted,sx,sy);
+        nvSession.record(cmd,f,color,motion,depth,targetOut,g_nb.slotResetPending[slot],inverted,sx,sy);
         NrGpuTiming::eval.end(cmd);
         g_nb.slotResetPending[slot]=false;
+        g_nb.lastOut = targetOut;
         nvProduced=true;
+        g_nvWarmupStage.store(0,std::memory_order_release);
         return true;
     }catch(const std::exception& e){
+        g_nvWarmupStage.store(0,std::memory_order_release);
         NgxLog("NVIDIA evaluation failed: %s",e.what());
         return false;
     }
@@ -274,13 +448,19 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev, bool amdRender) {
     g_nb.dev = dev;
     if(NrBackend::nvidia()){
         try{
+            g_nvWarmupStartTick.store(GetTickCount64(),std::memory_order_relaxed);
+            g_nvWarmupPreset.store(NrNvModel::worker.active,std::memory_order_relaxed);
+            g_nvWarmupStage.store(1,std::memory_order_release);
             auto runtime=NrBackend::root()/L"2radeonnr-nvidia";
             const bool dual=NvidiaNR::hasDualModels(runtime/L"nvngx_dlssnr.dll");
             nvSession.amdRender=amdRender; nvSession.trace=[](const char* msg){NgxLog("%s",msg);}; NgxLog("NVIDIA amdRender=%d preloaded=%d",int(amdRender),int(GetModuleHandleW(L"_nvngx.dll")!=nullptr)); nvSession.bind(dev,runtime,runtime/L"cache");
             NrNvModel::supported.store(dual?1:0);
             NgxLog("NVIDIA native bound float slot=%d dualPreset=%d",nvSession.floatSlot,int(dual));
             g_nb.ok=true;
-        }catch(const std::exception& e){NgxLog("NVIDIA bind failed: %s",e.what());}
+        }catch(const std::exception& e){
+            g_nvWarmupStage.store(0,std::memory_order_release);
+            NgxLog("NVIDIA bind failed: %s",e.what());
+        }
         return g_nb.ok;
     }
 
@@ -309,6 +489,21 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev, bool amdRender) {
         NgxLog("!! load failed \"%s\" err=%lu", path.c_str(), GetLastError());
         return false;
     }
+    // Check the payload layout before initializing NGX. Legacy cores silently ignore mismatched frames.
+    using SizeFn = uint32_t (*)();
+    const auto frameSize = reinterpret_cast<SizeFn>(GetProcAddress(g_nb.mod, "TwoRadeonNrProcessingSize011"));
+    const auto hdrSize = reinterpret_cast<SizeFn>(GetProcAddress(g_nb.mod, "TwoRadeonNrHdrSize011"));
+    if (!frameSize || !hdrSize || frameSize() != sizeof(NrProcessing::Frame) ||
+        hdrSize() != sizeof(NrProcessing::HdrPayload) ||
+        !GetProcAddress(g_nb.mod, "TwoRadeonNrSetProcessingV1") || !GetProcAddress(g_nb.mod, "TwoRadeonNrSetHdrV1")) {
+        NgxLog("!! core ABI 011 mismatch: processing %u/%u HDR %u/%u; load matching worker and core",
+               frameSize ? frameSize() : 0u, unsigned(sizeof(NrProcessing::Frame)),
+               hdrSize ? hdrSize() : 0u, unsigned(sizeof(NrProcessing::HdrPayload)));
+        // Like the normal shutdown path, retain the module until process exit.
+        // 0.1.0 may still have initialization work running after LoadLibrary.
+        // tried=true and ok=false prevent retries or calls into this module.
+        return false;
+    }
     g_nb.Init = (PFN_Init)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_Init");
     g_nb.GetCap = (PFN_Alloc)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_GetCapabilityParameters");
     g_nb.DestroyParams = (PFN_Destroy)GetProcAddress(g_nb.mod, "NVSDK_NGX_D3D12_DestroyParameters");
@@ -335,10 +530,16 @@ extern "C" bool NgxBackendLoad(ID3D12Device* dev, bool amdRender) {
     g_coreHasProduced.store(g_nb.Produced != nullptr, std::memory_order_release);
     g_coreStatus.store(reinterpret_cast<PFN_CoreStatus>(
         GetProcAddress(g_nb.mod, "TwoRadeonNrGetStatusV1")), std::memory_order_release);
+    g_coreBuildProgress.store(reinterpret_cast<PFN_CoreBuildProgress>(
+        GetProcAddress(g_nb.mod, "TwoRadeonNrGetBuildProgressV1")), std::memory_order_release);
     g_coreProcessing.store(reinterpret_cast<PFN_CoreProcessing>(
         GetProcAddress(g_nb.mod, "TwoRadeonNrSetProcessingV1")), std::memory_order_release);
     g_coreHdr.store(reinterpret_cast<PFN_CoreHdr>(
         GetProcAddress(g_nb.mod, "TwoRadeonNrSetHdrV1")), std::memory_order_release);
+    g_coreLayerExtra.store(reinterpret_cast<PFN_CoreLayerExtra>(
+        GetProcAddress(g_nb.mod, "TwoRadeonNrSetLayerExtraV1")), std::memory_order_release);
+    g_coreLastLayerNet.store(reinterpret_cast<PFN_CoreLastLayerNet>(
+        GetProcAddress(g_nb.mod, "TwoRadeonNrGetLastLayerNetV1")), std::memory_order_release);
     g_nb.ok = true;
     return true;
 }
@@ -359,12 +560,18 @@ extern "C" bool NgxBackendEnsure(ID3D12GraphicsCommandList* cl, unsigned w, unsi
     }
     if (dimOrFmtChanged) {
         for (unsigned i = 0; i < g_nb.kMaxSlots; ++i) {
-            if (g_nb.handles[i] && g_nb.Release) g_nb.Release(g_nb.handles[i]);
+            if (g_nb.handles[i] && g_nb.Release) {
+                NrR3::log("model.release.begin slot=%u handle=%p",unsigned(i),g_nb.handles[i]);
+                g_nb.Release(g_nb.handles[i]);
+                NrR3::log("model.release.end slot=%u",unsigned(i));
+            }
             g_nb.handles[i] = nullptr;
             g_nb.slotResetPending[i] = true;
         }
         g_nb.handleCount = 0u;
         if (g_nb.out) { g_nb.out->Release(); g_nb.out = nullptr; }
+        if (g_nb.outAlt) { g_nb.outAlt->Release(); g_nb.outAlt = nullptr; }
+        g_nb.lastOut = nullptr;
         g_nb.fmt = DXGI_FORMAT_UNKNOWN;
         NgxLog("format/size changed -> rebuild features (%ux%u fmt=%d slots=%u)", w, h, (int)fmt, slotCount);
     }
@@ -386,7 +593,9 @@ extern "C" bool NgxBackendEnsure(ID3D12GraphicsCommandList* cl, unsigned w, unsi
         if (g_nb.handles[i]) continue;
         NbApplyStyleControls(P, i);
         void* hnd = nullptr;
+        NrR3::log("model.create.begin slot=%u net=%ux%u fmt=%d cl=%p",i,w,h,int(fmt),cl);
         const int rc = g_nb.Create(cl, 18, g_nb.params, &hnd);
+        NrR3::log("model.create.end slot=%u rc=%x handle=%p",i,unsigned(rc),hnd);
         NgxLog("CreateFeature(18) slot=%u -> 0x%X handle=%p (%ux%u fmt=%d)",
                i, (unsigned)rc, hnd, w, h, (int)fmt);
         if (rc != NGX_OK || !hnd) { g_nb.ok = false; return false; }
@@ -407,7 +616,16 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
                                const NrProcessing::Frame* processing,
                                const NrProcessing::HdrPayload* hdr = nullptr) {
     if(NrBackend::nvidia()) return NvEval(cl,color,mv,depth,w,h,reset,depthInverted,mvScaleX,mvScaleY,slotIndex);
-    if (!g_nb.ok || !cl || !color) return false;
+    const bool useLayerCtrl = g_nb.hasLayerCtrlOverride;
+    const TwoRadeonNrLayerControls layerCtrl = g_nb.layerCtrlOverride;
+    ID3D12Resource* targetOut = g_nb.layerOutOverride ? g_nb.layerOutOverride : g_nb.out;
+    const bool useLayerExtra = g_nb.hasLayerExtraOverride;
+    const NrProcessing::LayerExtra layerExtra = g_nb.layerExtraOverride;
+    g_nb.hasLayerCtrlOverride = false;
+    g_nb.layerOutOverride = nullptr;
+    g_nb.hasLayerExtraOverride = false;
+    g_nb.nvPresetOverride = -1;
+    if (!g_nb.ok || !cl || !color || !targetOut) return false;
     if (slotIndex >= g_nb.kMaxSlots || !g_nb.handles[slotIndex]) slotIndex = 0u;
     void* activeHandle = g_nb.handles[slotIndex];
     if (!activeHandle) return false;
@@ -418,7 +636,7 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
 
     NgxParam* P = g_nb.params;
     NbSetR(P, "DLSSNR.Color", color);
-    NbSetR(P, "DLSSNR.Output", g_nb.out);
+    NbSetR(P, "DLSSNR.Output", targetOut);
     NbSetU(P, "DLSSNR.Enabled", 1u);
     NbSetU(P, "DLSSNR.Width", w);
     NbSetU(P, "DLSSNR.Height", h);
@@ -477,15 +695,20 @@ extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* co
             NgxLog("Depth: %s (inverted=%u)", depth ? "fed" : "not fed", depthInverted ? 1u : 0u);
         }
     }
-    NbApplyStyleControls(P, slotIndex);
+    NbApplyStyleControls(P, slotIndex, useLayerCtrl ? &layerCtrl : nullptr);
+    g_nb.lastOut = targetOut;
 
     const auto setProcessing = g_coreProcessing.load(std::memory_order_acquire);
+    NrR3::observe(cl);
     const auto setHdr = g_coreHdr.load(std::memory_order_acquire);
+    const auto setLayerExtra = g_coreLayerExtra.load(std::memory_order_acquire);
     if (setProcessing && processing) setProcessing(processing);
     if (setHdr && hdr) setHdr(hdr);
+    if (setLayerExtra && useLayerExtra) setLayerExtra(&layerExtra);
     NrGpuTiming::eval.begin(cl);
     const int rc = g_nb.Eval(cl, activeHandle, g_nb.params, nullptr);
     NrGpuTiming::eval.end(cl);
+    if (setLayerExtra && useLayerExtra) setLayerExtra(nullptr);
     if (setHdr && hdr) setHdr(nullptr);
     if (setProcessing && processing) setProcessing(nullptr);
     static int bad = 0;
@@ -512,6 +735,40 @@ bool NgxBackendGetCoreStatus(TwoRadeonNrStatus& status) {
     const auto query = g_coreStatus.load(std::memory_order_acquire);
     status.size = sizeof(status);
     return query && query(&status) != 0;
+}
+bool NgxBackendGetBuildProgress(TwoRadeonNrBuildProgress& progress) {
+    progress = {};
+    progress.size = sizeof(progress);
+    if (NrBackend::nvidia()) {
+        const int stage = g_nvWarmupStage.load(std::memory_order_acquire);
+        if (stage > 0) {
+            progress.building = 1u;
+            progress.stage = std::uint32_t(stage);
+            const ULONGLONG st = g_nvWarmupStartTick.load(std::memory_order_relaxed);
+            const float secs = st ? float(GetTickCount64() - st) / 1000.0f : 0.0f;
+            progress.seconds = secs;
+            const char* what = (stage == 1) ? "loading NVIDIA NR"
+                             : (stage == 2) ? "initializing model"
+                                            : "first evaluation";
+            progress.progress = (stage == 1) ? 0.15f : (stage == 2 ? 0.55f : 0.90f);
+            strncpy_s(progress.network, sizeof(progress.network),
+                      NvPresetLabel(g_nvWarmupPreset.load(std::memory_order_relaxed)), _TRUNCATE);
+            snprintf(progress.phase, sizeof(progress.phase), "%s, %.0f s", what, double(secs));
+        }
+        return true;
+    }
+    const auto query = g_coreBuildProgress.load(std::memory_order_acquire);
+    if (query) return query(&progress) != 0;
+    TwoRadeonNrStatus st{};
+    if (!NgxBackendGetCoreStatus(st)) return false;
+    if (st.flags & kTwoRadeonNrBuilding) {
+        progress.building = 1u;
+        progress.progress = 0.02f;
+        strncpy_s(progress.network, sizeof(progress.network),
+                  st.requested[0] ? st.requested : st.running, _TRUNCATE);
+        strncpy_s(progress.phase, sizeof(progress.phase), "building network", _TRUNCATE);
+    }
+    return true;
 }
 void NgxBackendSetTemporalControls(bool preHistory, float postHistory, bool newNoise) {
     g_nb.preHistory = preHistory;
@@ -542,25 +799,74 @@ extern "C" void NgxBackendSetControls(float intensity, unsigned style, float loc
     }
 }
 
-extern "C" void* NgxBackendOutput() { return (void*)g_nb.out; }
+ID3D12Resource* NgxBackendPrimaryOutput() {
+    return g_nb.out;
+}
+ID3D12Resource* NgxBackendEnsureAltOutput() {
+    if (!g_nb.ok || !g_nb.dev || !g_nb.w || !g_nb.h || g_nb.fmt == DXGI_FORMAT_UNKNOWN) return nullptr;
+    if (!g_nb.outAlt) {
+        g_nb.outAlt = NgxMakeAnswerTex(g_nb.dev, g_nb.w, g_nb.h, g_nb.fmt);
+        if (g_nb.outAlt)
+            NgxLog("multi-layer alt answer texture ready %ux%u fmt=%d", g_nb.w, g_nb.h, (int)g_nb.fmt);
+    }
+    return g_nb.outAlt;
+}
+void NgxBackendSetLastOutput(ID3D12Resource* out) {
+    g_nb.lastOut = out;
+}
+bool NgxBackendGetLastLayerNet(char* outBuf, std::uint32_t outCap) {
+    if (!outBuf || outCap == 0u) return false;
+    outBuf[0] = '\0';
+    if (NrBackend::nvidia()) {
+        snprintf(outBuf, outCap, "%s", NvPresetLabel(g_nb.lastNvPreset));
+        return true;
+    }
+    const auto fn = g_coreLastLayerNet.load(std::memory_order_acquire);
+    if (fn && fn(outBuf, outCap) != 0 && outBuf[0]) return true;
+    return false;
+}
+void NgxBackendSetLayerOverride(const TwoRadeonNrLayerControls* ctrl, ID3D12Resource* outputOverride,
+                                const NrProcessing::LayerExtra* extra, int nvPresetOverride) {
+    if (ctrl) {
+        g_nb.hasLayerCtrlOverride = true;
+        g_nb.layerCtrlOverride = *ctrl;
+    } else {
+        g_nb.hasLayerCtrlOverride = false;
+    }
+    g_nb.layerOutOverride = outputOverride;
+    if (extra) {
+        g_nb.hasLayerExtraOverride = true;
+        g_nb.layerExtraOverride = *extra;
+    } else {
+        g_nb.hasLayerExtraOverride = false;
+    }
+    g_nb.nvPresetOverride = nvPresetOverride;
+}
+extern "C" void* NgxBackendOutput() { return (void*)(g_nb.lastOut ? g_nb.lastOut : g_nb.out); }
 extern "C" DXGI_FORMAT NgxBackendFormat() { return g_nb.fmt; }
 extern "C" bool  NgxBackendActive() { return NrBackend::nvidia() ? (g_nb.ok && g_nb.out) : g_nb.ok && g_nb.handleCount > 0u && g_nb.handles[0] != nullptr; }
 
 extern "C" void NgxBackendShutdown() {
     if(NrBackend::nvidia()){
-        for(auto& f:nvSlots) nvSession.retire(f);
-        if(g_nb.out) g_nb.out->Release();
-        g_nb.out=nullptr; g_nb.ok=false; nvProduced=false;
+        NvCollect();
+        if(!NvRetire(0xFFFFFFFFu,g_nb.out!=nullptr)) NgxLog("NV R2 shutdown: retained in-flight resources");
+        g_nb.ok=false; nvProduced=false;
         return;
     }
     for (unsigned i = 0; i < g_nb.kMaxSlots; ++i) {
-        if (g_nb.handles[i] && g_nb.Release) g_nb.Release(g_nb.handles[i]);
+        if (g_nb.handles[i] && g_nb.Release) {
+            NrR3::log("model.release.begin slot=%u handle=%p",unsigned(i),g_nb.handles[i]);
+            g_nb.Release(g_nb.handles[i]);
+            NrR3::log("model.release.end slot=%u",unsigned(i));
+        }
         g_nb.handles[i] = nullptr;
         g_nb.slotResetPending[i] = false;
     }
     g_nb.handleCount = 0u;
     if (g_nb.Shutdown1 && g_nb.dev) g_nb.Shutdown1(g_nb.dev);
+    if (g_nb.outAlt) { g_nb.outAlt->Release(); g_nb.outAlt = nullptr; }
     g_nb.out = nullptr;
+    g_nb.lastOut = nullptr;
     g_nb.ok = false;
     NgxLog("shutdown");
 }

@@ -2,12 +2,15 @@
 #include "../nr_backend_config.h"
 #include "Log.h"
 #include "NetworkPort.h"
+#include "Util.h"
 #include "XeFG.h"
 #include "shaders/XeFGConvLinAlg.h"
 #include "shaders/WaveMatrixSelfTest.h"
+#include "shaders/WaveMatrixSelfTestLinAlg.h"
 #include "shaders/XeFGConvRdna3.h"
 #include "shaders/XeFGConvWmma.h"
 #ifdef WMMA_EMULATION
+#include "shaders/WaveMatrixSelfTestLinAlgK32Emu.h"
 #include "shaders/XeFGConvRdna3Emu.h"
 #endif
 
@@ -18,6 +21,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <format>
+#include <mutex>
+#include <string>
 
 using Microsoft::WRL::ComPtr;
 
@@ -97,6 +103,8 @@ namespace
 
 	using Path = WaveMatrix::Path;
 	using AmdLayout = WaveMatrix::AmdLayout;
+	using LinAlgShape = WaveMatrix::LinAlgShape;
+	using LinAlgTuning = WaveMatrix::LinAlgTuning;
 
 	// XeFG 1.3.4's 3x3 conv shaders with 224 channels (12068 bytes) and 64 channels (20832 bytes), by size and DXIL
 	// container digest
@@ -148,7 +156,12 @@ namespace
 			LinAlg64MaxPixels },
 	};
 
+	struct Blob { const uint8_t* data; size_t size; };
+
 	std::atomic<AmdLayout> amdLayout = AmdLayout::None;
+	std::atomic<LinAlgShape> linAlgShape = LinAlgShape::None;
+	std::atomic<WaveMatrix::LinAlgTuning> linAlgTuning = WaveMatrix::LinAlgTuning::Rtx30;
+	std::atomic<uint32_t> dotWaveSize = 32;
 
 	constexpr size_t SlotCreateComputePipelineState = 11;
 	constexpr size_t SlotCreateRootSignature = 16;
@@ -167,21 +180,39 @@ namespace
 
 	const char* Name(Path path)
 	{
-		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices" : "AMD intrinsics";
+		return path == Path::LinAlg ? "LinAlg" : path == Path::CooperativeMatrix ? "cooperative matrices"
+			: path == Path::DotProduct ? "int8 dot products" : "AMD intrinsics";
 	}
 
-	bool FromXeFG(void* returnAddress)
+	__declspec(noinline) bool FromXeFG(void* returnAddress)
 	{
-		HMODULE caller = nullptr;
-		return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			static_cast<LPCWSTR>(returnAddress), &caller) && caller == xefgModule;
+		bool layered = false;
+		if (!CalledFrom(xefgModule, returnAddress, &layered))
+			return false;
+
+		static std::once_flag logged;
+		if (layered)
+		{
+			std::call_once(logged, [returnAddress]
+				{
+					HMODULE hook = nullptr;
+					GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+						GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(returnAddress), &hook);
+					Log::Info("Wave matrices: XeFG's pipelines reach the dll through {}'s hook",
+						hook ? ModulePath(hook).filename().string() : "another");
+				});
+		}
+
+		return true;
 	}
 
-	// Ours when libxess_fg creates one of the replaced shaders' root signature or pipeline
-	const Replacement* Find(const void* blob, size_t size, void* returnAddress)
+	// Ours when it is one of the replaced shaders' root signature or pipeline. Only libxess_fg's are replaced. The
+	// LinAlg ones are written for 16x16x16 matrices
+	const Replacement* Find(const void* blob, size_t size)
 	{
 		const Path path = usedPath;
-		if (path == Path::None || !blob || size < 20 || memcmp(blob, "DXBC", 4) != 0 || !FromXeFG(returnAddress))
+		if (path == Path::None || !blob || size < 20 || memcmp(blob, "DXBC", 4) != 0 ||
+			(path == Path::LinAlg && linAlgShape != LinAlgShape::M16K16N16))
 			return nullptr;
 
 		for (const auto& r : Replacements)
@@ -196,39 +227,43 @@ namespace
 
 	// The AMD intrinsics shaders embed XeFG's root signature plus the root UAV the intrinsics need, appended so XeFG's
 	// own parameter indices stay the same. The LinAlg ones use XeFG's root signature as it is
+	__declspec(noinline) HRESULT CreateXeFGRootSignature(ID3D12Device* self, UINT nodeMask, const Replacement& r,
+		const void* blob, SIZE_T size, REFIID riid, void** rootSignature)
+	{
+		HRESULT hr = originalCreateRootSignature(self, nodeMask, r.shader, r.size, riid, rootSignature);
+
+		if (SUCCEEDED(hr))
+			return hr;
+
+		Log::Warn("Wave matrices: root signature creation failed ({:X}), using XeFG's", (uint32_t)hr);
+		return originalCreateRootSignature(self, nodeMask, blob, size, riid, rootSignature);
+	}
+
+	// The device hooks only tail call the original for everyone else's calls, so hooks behind them see their caller's
+	// return address and no frame of the dll's. XeFG's are handled in functions of their own, which keep the hooks free
+	// of anything needing a frame
 	HRESULT STDMETHODCALLTYPE CreateRootSignature(ID3D12Device* self, UINT nodeMask, const void* blob, SIZE_T size,
 		REFIID riid, void** rootSignature)
 	{
-		if (auto r = Find(blob, size, _ReturnAddress()); r && r->path == Path::AmdIntrinsics)
-		{
-			HRESULT hr = originalCreateRootSignature(self, nodeMask, r->shader, r->size, riid, rootSignature);
-
-			if (SUCCEEDED(hr))
-				return hr;
-
-			Log::Warn("Wave matrices: root signature creation failed ({:X}), using XeFG's", (uint32_t)hr);
-		}
+		if (auto r = Find(blob, size); r && r->path == Path::AmdIntrinsics && FromXeFG(_ReturnAddress()))
+			return CreateXeFGRootSignature(self, nodeMask, *r, blob, size, riid, rootSignature);
 
 		return originalCreateRootSignature(self, nodeMask, blob, size, riid, rootSignature);
 	}
 
 	// The network port learns XeFG's pipelines by their own bytecode
-	HRESULT Created(HRESULT hr, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState,
-		void* returnAddress)
+	HRESULT Created(HRESULT hr, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
 	{
-		if (SUCCEEDED(hr) && desc && pipelineState && *pipelineState && riid == __uuidof(ID3D12PipelineState) &&
-			FromXeFG(returnAddress))
+		if (SUCCEEDED(hr) && pipelineState && *pipelineState && riid == __uuidof(ID3D12PipelineState))
 			NetworkPort::OnPipeline(static_cast<ID3D12PipelineState*>(*pipelineState), desc->CS.pShaderBytecode,
 				desc->CS.BytecodeLength);
 		return hr;
 	}
 
-	HRESULT STDMETHODCALLTYPE CreateComputePipelineState(ID3D12Device* self,
-		const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
+	__declspec(noinline) HRESULT CreateXeFGPipeline(ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+		REFIID riid, void** pipelineState)
 	{
-		void* const returnAddress = _ReturnAddress();
-		const auto always = desc && FromXeFG(returnAddress) ?
-			NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength) : std::span<const uint8_t>{};
+		const auto always = NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
 
 		if (!always.empty())
 		{
@@ -238,12 +273,12 @@ namespace
 			HRESULT hr = originalCreateComputePipelineState(self, &replaced, riid, pipelineState);
 
 			if (SUCCEEDED(hr))
-				return Created(hr, desc, riid, pipelineState, returnAddress);
+				return Created(hr, desc, riid, pipelineState);
 
 			Log::Warn("Flow upsample: pipeline creation failed ({:X}), using XeFG's shader", (uint32_t)hr);
 			NetworkPort::ReplacementFailed();
 		}
-		else if (auto r = desc ? Find(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, returnAddress) : nullptr)
+		else if (auto r = Find(desc->CS.pShaderBytecode, desc->CS.BytecodeLength))
 		{
 			auto replaced = *desc;
 			replaced.CS = { r->shader, r->size };
@@ -254,7 +289,7 @@ namespace
 			{
 				Log::Info("Wave matrices ({}): replaced XeFG shader {} ({} so far)", Name(r->path),
 					(const void*)desc->CS.pShaderBytecode, ++replacedPipelines);
-				return Created(hr, desc, riid, pipelineState, returnAddress);
+				return Created(hr, desc, riid, pipelineState);
 			}
 
 			// The root signature is XeFG's or a superset of it, its own shader still fits
@@ -262,8 +297,16 @@ namespace
 				(uint32_t)hr);
 		}
 
-		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState,
-			returnAddress);
+		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState);
+	}
+
+	HRESULT STDMETHODCALLTYPE CreateComputePipelineState(ID3D12Device* self,
+		const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
+	{
+		if (desc && FromXeFG(_ReturnAddress()))
+			return CreateXeFGPipeline(self, desc, riid, pipelineState);
+
+		return originalCreateComputePipelineState(self, desc, riid, pipelineState);
 	}
 
 	// AMD's driver extension factory of device, null on any other GPU or driver
@@ -300,35 +343,12 @@ namespace
 			layout == AmdLayout::Rdna3Emulated ? "RDNA3, emulated with wave reads" : "none";
 	}
 
-	// Elements of 256 that one int8 16x16x16 multiply-accumulate of fixed pseudo-random signed data gives right on
-	// device, run with the register layout the kernels assume (shaders/WaveMatrixSelfTest.hlsl), -1 if the test
-	// couldn't run. Uses its own compute queue and small buffers, all released afterwards. forceFail checks against
-	// a wrong reference
-	int AmdLayoutMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, bool forceFail)
+	// The first count int32 a self-test shader (blob, with its root signature: an SRV and a UAV, both root views)
+	// writes from the 1536 bytes of input that equal expected, -1 if the test couldn't run. Uses its own compute queue
+	// and small buffers, all released afterwards
+	int SelfTestMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, const void* inputBytes,
+		const int32_t* expected, int count, const char* what)
 	{
-		int8_t a[256], b[256];
-		int32_t c[256], expected[256];
-		uint32_t state = 0x12345678;
-		auto next = [&state] { return state = state * 1664525u + 1013904223u; };
-
-		for (int i = 0; i < 256; i++)
-		{
-			a[i] = static_cast<int8_t>(next() >> 24);
-			b[i] = static_cast<int8_t>(next() >> 24);
-			c[i] = static_cast<int32_t>((next() >> 16) % 10001) - 5000;
-		}
-
-		for (int i = 0; i < 16; i++)
-		{
-			for (int j = 0; j < 16; j++)
-			{
-				int32_t sum = c[i * 16 + j] + (forceFail ? 1 : 0);
-				for (int k = 0; k < 16; k++)
-					sum += a[i * 16 + k] * b[j * 16 + k];
-				expected[i * 16 + j] = sum;
-			}
-		}
-
 		const auto buffer = [device](UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
 			D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& resource)
 			{
@@ -389,9 +409,7 @@ namespace
 
 			if (SUCCEEDED(hr))
 			{
-				memcpy(mapped, a, 256);
-				memcpy(static_cast<uint8_t*>(mapped) + 256, b, 256);
-				memcpy(static_cast<uint8_t*>(mapped) + 512, c, 1024);
+				memcpy(mapped, inputBytes, 1536);
 				input->Unmap(0, nullptr);
 
 				D3D12_RESOURCE_BARRIER barrier{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
@@ -426,7 +444,7 @@ namespace
 				{
 					const auto* result = static_cast<const int32_t*>(mapped);
 					matches = 0;
-					for (int i = 0; i < 256; i++)
+					for (int i = 0; i < count; i++)
 						matches += result[i] == expected[i];
 					readback->Unmap(0, nullptr);
 				}
@@ -434,8 +452,8 @@ namespace
 		}
 
 		if (matches < 0)
-			Log::Warn("Wave matrices: AMD intrinsics self-test couldn't run ({:X}{}{})", (uint32_t)hr,
-				*stage ? " at " : "", stage);
+			Log::Warn("Wave matrices: {} self-test couldn't run ({:X}{}{})", what, (uint32_t)hr, *stage ? " at " : "",
+				stage);
 
 		// The GPU may still be using them when it didn't finish: leaked on purpose
 		if (!finished && SUCCEEDED(hr))
@@ -447,6 +465,78 @@ namespace
 			CloseHandle(event);
 
 		return matches;
+	}
+
+	// Elements of 256 that one int8 16x16x16 multiply-accumulate of fixed pseudo-random signed data gives right on
+	// device, run with the register layout the kernels assume (shaders/WaveMatrixSelfTest.hlsl), -1 if the test
+	// couldn't run. forceFail checks against a wrong reference
+	int AmdLayoutMatches(ID3D12Device* device, const uint8_t* blob, size_t blobSize, bool forceFail)
+	{
+		struct { int8_t a[256], b[256]; int32_t c[256]; } in;
+		int32_t expected[256];
+		uint32_t state = 0x12345678;
+		auto next = [&state] { return state = state * 1664525u + 1013904223u; };
+
+		for (int i = 0; i < 256; i++)
+		{
+			in.a[i] = static_cast<int8_t>(next() >> 24);
+			in.b[i] = static_cast<int8_t>(next() >> 24);
+			in.c[i] = static_cast<int32_t>((next() >> 16) % 10001) - 5000;
+		}
+
+		for (int i = 0; i < 16; i++)
+		{
+			for (int j = 0; j < 16; j++)
+			{
+				int32_t sum = in.c[i * 16 + j] + (forceFail ? 1 : 0);
+				for (int k = 0; k < 16; k++)
+					sum += in.a[i * 16 + k] * in.b[j * 16 + k];
+				expected[i * 16 + j] = sum;
+			}
+		}
+
+		return SelfTestMatches(device, blob, blobSize, &in, expected, 256, "AMD intrinsics");
+	}
+
+	const char* ShapeName(LinAlgShape shape)
+	{
+		return shape == LinAlgShape::M16K16N16 ? "16x16x16" : shape == LinAlgShape::M16K32N8 ? "16x32x8" :
+			shape == LinAlgShape::M16K32N8Emulated ? "16x32x8 made of 16x16x16" : "none";
+	}
+
+	// Accumulator elements that one multiply of LinAlg matrices of shape gives right on device, loaded and stored as
+	// the kernels do it (shaders/WaveMatrixSelfTestLinAlg.hlsl), of total; -1 if the test couldn't run
+	int LinAlgMatches(ID3D12Device* device, LinAlgShape shape, int& total, bool forceFail)
+	{
+		const bool k16 = shape == LinAlgShape::M16K16N16;
+		const int k = k16 ? 16 : 32, columns = k16 ? 16 : 8;
+		int8_t in[1536];
+		int32_t expected[256];
+		uint32_t state = 0x9E3779B9;
+
+		for (auto& byte : in)
+			byte = static_cast<int8_t>((state = state * 1664525u + 1013904223u) >> 24);
+
+		// A's row r: k bytes from r * k; B's column j: k bytes from 512 + j * 16; stored at column * 16 + row
+		for (int j = 0; j < columns; j++)
+		{
+			for (int r = 0; r < 16; r++)
+			{
+				int32_t sum = forceFail ? 1 : 0;
+				for (int i = 0; i < k; i++)
+					sum += in[r * k + i] * in[512 + j * 16 + i];
+				expected[j * 16 + r] = sum;
+			}
+		}
+
+		total = columns * 16;
+		Blob blob = k16 ? Blob{ LinAlgSelfTest, sizeof(LinAlgSelfTest) } :
+			Blob{ LinAlgSelfTestK32, sizeof(LinAlgSelfTestK32) };
+#ifdef WMMA_EMULATION
+		if (shape == LinAlgShape::M16K32N8Emulated)
+			blob = { LinAlgSelfTestK32Emu, sizeof(LinAlgSelfTestK32Emu) };
+#endif
+		return SelfTestMatches(device, blob.data, blob.size, in, expected, total, "LinAlg");
 	}
 
 	// int8 16x16x16 WMMA through AMD's driver extension, enabled on device
@@ -561,9 +651,10 @@ namespace
 		return false;
 	}
 
-	// Shader Model 6.10 with int8 16x16x16 wave32 matrices: the shaders' A, B and accumulator matrices and their
-	// multiply-add. The runtime has to be the 1.621 Agility SDK or newer, older ones fail the queries
-	bool CheckLinAlg(ID3D12Device* device)
+	// Shader Model 6.10 with int8 wave32 matrices of a shape the kernels have: their A, B and accumulator matrices and
+	// the multiply-add, which have to give the right product on the device. The runtime has to be the 1.621 Agility
+	// SDK or newer, older ones fail the queries
+	LinAlgShape CheckLinAlg(ID3D12Device* device)
 	{
 		D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{ ShaderModel6_10 };
 		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) ||
@@ -571,7 +662,7 @@ namespace
 		{
 			Log::Info("Wave matrices: no Shader Model 6.10 for LinAlg (highest {:X}, needs the 1.621 Agility SDK)",
 				(uint32_t)shaderModel.HighestShaderModel);
-			return false;
+			return LinAlgShape::None;
 		}
 
 		UINT tier = 0;
@@ -583,27 +674,156 @@ namespace
 		{
 			Log::Info("Wave matrices: no LinAlg (tier {:X}) or no wave32 ({}-{})", tier, options1.WaveLaneCountMin,
 				options1.WaveLaneCountMax);
-			return false;
+			return LinAlgShape::None;
 		}
 
-		LinearAlgebraMatrixOperationSupport multiply{ OperationWaveMatrixMultiply };
-		multiply.waveMultiply = { 32, TypeSInt8, TypeSInt8, TypeSInt32, 16, 16, 16, 0 };
-		bool supported = SUCCEEDED(device->CheckFeatureSupport(FeatureLinearAlgebraMatrixOperationSupport, &multiply,
-			sizeof(multiply))) && (multiply.waveMultiply.supportFlags & MultiplicationSupported);
+		// A (m x k) x B (k x n) -> accumulator (m x n)
+		const auto has = [device](UINT m, UINT k, UINT n)
+			{
+				LinearAlgebraMatrixOperationSupport multiply{ OperationWaveMatrixMultiply };
+				multiply.waveMultiply = { 32, TypeSInt8, TypeSInt8, TypeSInt32, m, k, n, 0 };
+				bool supported = SUCCEEDED(device->CheckFeatureSupport(FeatureLinearAlgebraMatrixOperationSupport,
+					&multiply, sizeof(multiply))) && (multiply.waveMultiply.supportFlags & MultiplicationSupported);
 
-		const UINT matrices[][2] = { { TypeSInt8, UseA }, { TypeSInt8, UseB }, { TypeSInt32, UseAccumulator } };
-		for (const auto& [type, use] : matrices)
+				const UINT matrices[][4] = { { TypeSInt8, UseA, m, k }, { TypeSInt8, UseB, k, n },
+					{ TypeSInt32, UseAccumulator, m, n } };
+				for (const auto& [type, use, rows, columns] : matrices)
+				{
+					LinearAlgebraMatrixOperationSupport construction{ OperationMatrixConstruction };
+					construction.construction = { type, use, ScopeWave, 32, 0, rows, columns, FALSE };
+					supported = supported && SUCCEEDED(device->CheckFeatureSupport(
+						FeatureLinearAlgebraMatrixOperationSupport, &construction, sizeof(construction))) &&
+						construction.construction.supported;
+				}
+
+				return supported;
+			};
+
+		LinAlgShape shape = !NrBackend::nvidia() && has(16, 16, 16) ? LinAlgShape::M16K16N16 : has(16, 32, 8) ? LinAlgShape::M16K32N8 :
+			LinAlgShape::None;
+
+		if (shape == LinAlgShape::None)
 		{
-			LinearAlgebraMatrixOperationSupport construction{ OperationMatrixConstruction };
-			construction.construction = { type, use, ScopeWave, 32, 0, 16, 16, FALSE };
-			supported = supported && SUCCEEDED(device->CheckFeatureSupport(FeatureLinearAlgebraMatrixOperationSupport,
-				&construction, sizeof(construction))) && construction.construction.supported;
+			Log::Info("Wave matrices: LinAlg has no int8 16x16x16 or 16x32x8 wave32 matrices");
+			return shape;
 		}
 
-		if (!supported)
-			Log::Info("Wave matrices: LinAlg has no int8 16x16x16 wave32 matrices");
+		char setting[16]{};
+		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_LINALG_SHAPE", setting, sizeof(setting)))
+		{
+#ifdef WMMA_EMULATION
+			if (strcmp(setting, "k32emu") == 0 && shape == LinAlgShape::M16K16N16)
+				shape = LinAlgShape::M16K32N8Emulated;
+			else
+#endif
+				Log::Warn("Wave matrices: DLSSG_TO_XEFG_LINALG_SHAPE={} isn't available here", setting);
+		}
 
-		return supported;
+		// Require a verified product even when the AMD extension test is disabled.
+		char selfTest[8]{};
+		GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA_SELFTEST", selfTest, sizeof(selfTest));
+		int total = 0;
+		const int matches = LinAlgMatches(device, shape, total, strcmp(selfTest, "fail") == 0);
+		if (total > 0 && matches == total)
+			Log::Info("Wave matrices: LinAlg {} matrices give the right product", ShapeName(shape));
+		else
+		{
+			Log::Warn("Wave matrices: LinAlg {} matrices {}, not used", ShapeName(shape), matches < 0 ?
+				"can't be verified on this GPU" : std::format("give another product than the kernels expect ({} of {} "
+					"elements right)", matches, total));
+			return LinAlgShape::None;
+		}
+
+		return shape;
+	}
+
+	// gdi32's D3DKMT functions and their structures for an adapter's PCI ids (d3dkmthk.h)
+	struct KmtOpenAdapterFromLuid { LUID luid; UINT adapter; };
+	struct KmtQueryAdapterInfo { UINT adapter; UINT type; void* data; UINT size; };
+	struct KmtQueryDeviceIds { UINT physicalAdapterIndex, vendorId, deviceId, subVendorId, subSystemId, revisionId, busType; };
+	struct KmtCloseAdapter { UINT adapter; };
+	constexpr UINT KmtPhysicalAdapterDeviceIds = 31; // KMTQAITYPE_PHYSICALADAPTERDEVICEIDS
+
+	// The PCI vendor << 16 | device of the adapter as its kernel-mode driver reports them, 0 where it doesn't: below
+	// DXGI, whose adapter descriptions spoofers change
+	uint32_t KernelPciIds(LUID luid)
+	{
+		HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+		auto open = gdi ? reinterpret_cast<LONG(APIENTRY*)(KmtOpenAdapterFromLuid*)>(
+			GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid")) : nullptr;
+		auto query = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtQueryAdapterInfo*)>(
+			GetProcAddress(gdi, "D3DKMTQueryAdapterInfo")) : nullptr;
+		auto close = gdi ? reinterpret_cast<LONG(APIENTRY*)(const KmtCloseAdapter*)>(
+			GetProcAddress(gdi, "D3DKMTCloseAdapter")) : nullptr;
+		KmtOpenAdapterFromLuid adapter{ luid };
+
+		if (!open || !query || !close || open(&adapter) < 0)
+			return 0;
+
+		KmtQueryDeviceIds ids{};
+		const KmtQueryAdapterInfo info{ adapter.adapter, KmtPhysicalAdapterDeviceIds, &ids, sizeof(ids) };
+		const bool found = query(&info) >= 0;
+		const KmtCloseAdapter closed{ adapter.adapter };
+		close(&closed);
+		return found ? ids.vendorId << 16 | (ids.deviceId & 0xFFFF) : 0;
+	}
+
+	// AMD's RDNA2 (GFX10.3) GPUs by PCI device id (pci.ids, libdrm's amdgpu.ids): Navi 21, 22 and 23 (the 0x73F0
+	// among them is Navi 33, RDNA3), Navi 24, and the APUs Van Gogh and Sephiroth (Steam Deck), Rembrandt, Raphael,
+	// Granite Ridge and Mendocino
+	bool Rdna2(uint32_t device)
+	{
+		return (device >= 0x73A0 && device <= 0x73EF) || device == 0x73FF || (device >= 0x7420 && device <= 0x743F) ||
+			device == 0x163F || device == 0x1435 || device == 0x1681 || device == 0x164E || device == 0x13C0 ||
+			device == 0x1506;
+	}
+
+	using WaveMatrix::DotSupport;
+	using WaveMatrix::DotProducts;
+	DotSupport DotSettings(bool usable, bool rdna2, uint32_t size, uint32_t minSize, uint32_t maxSize)
+	{
+		char setting[8]{};
+		const bool set = GetEnvironmentVariableA("DLSSG_TO_XEFG_DOT", setting, sizeof(setting)) != 0;
+		char wave[8]{};
+		if (GetEnvironmentVariableA("DLSSG_TO_XEFG_DOT_WAVE", wave, sizeof(wave)) && (!strcmp(wave, "32") ||
+			!strcmp(wave, "64")))
+			size = wave[0] == '6' ? 64 : 32;
+		size = std::clamp(size, minSize, (std::max)(minSize, maxSize));
+
+		if (!usable || (set && setting[0] == '0') || (size != 32 && size != 64))
+			return {};
+
+		const bool preferred = (set && setting[0] == '1') || rdna2;
+		return { preferred ? DotProducts::Preferred : DotProducts::Usable, size };
+	}
+
+	// See Support::dots
+	DotSupport CheckDotProducts(ID3D12Device* device)
+	{
+		D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{ D3D_SHADER_MODEL_6_6 };
+		D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+		const bool sm66 = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel,
+			sizeof(shaderModel))) && shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6 &&
+			SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) &&
+			options1.WaveOps;
+
+		DotSupport found;
+		std::string gpu;
+		{
+			const uint32_t ids = KernelPciIds(device->GetAdapterLuid());
+			found = DotSettings(true, ids >> 16 == 0x1002 && Rdna2(ids & 0xFFFF), 32, options1.WaveLaneCountMin,
+				options1.WaveLaneCountMax);
+			gpu = ids ? std::format("PCI {:04X}:{:04X}", ids >> 16, ids & 0xFFFF) : "no PCI ids";
+		}
+
+		if (!sm66 || found.subgroupSize < options1.WaveLaneCountMin || found.subgroupSize > options1.WaveLaneCountMax)
+			found = {};
+
+		using enum DotProducts;
+		Log::Info("Network port: int8 dot products (DXIL): {} ({}, Shader Model 6.6 {}, waves of {}-{})",
+			found.dots == None ? "no" : std::format("{}, waves of {}", found.dots == Preferred ? "preferred" : "usable",
+				found.subgroupSize), gpu, sm66, options1.WaveLaneCountMin, options1.WaveLaneCountMax);
+		return found;
 	}
 
 	template <class T> void Patch(void** vtable, size_t slot, void* hook, T& original)
@@ -628,25 +848,44 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 			// Without wave matrices too: the network port learns XeFG's pipelines here and the flow upsample is replaced
 			// ponytail: patches the shared vtable of the game's device class for good, everyone else passes through
 			auto vtable = *reinterpret_cast<void***>(device);
+			PinThisModule();
 			Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
 				originalCreateRootSignature);
 			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
 				originalCreateComputePipelineState);
 
+			const auto dots = CheckDotProducts(device);
+			dotWaveSize = dots.subgroupSize;
+
 			char setting[8]{};
 			if (GetEnvironmentVariableA("DLSSG_TO_XEFG_WMMA", setting, sizeof(setting)) && setting[0] == '0')
 			{
 				Log::Info("Wave matrices: off (DLSSG_TO_XEFG_WMMA=0)");
-				return Support{};
+				return Support{ false, false, dots };
 			}
 
-			const Support found{ EnableAmdIntrinsics(device), CheckLinAlg(device) };
+			const bool amdIntrinsics = !NrBackend::nvidia() && EnableAmdIntrinsics(device);
+			linAlgShape = CheckLinAlg(device);
+			const Support found{ amdIntrinsics, linAlgShape != LinAlgShape::None, dots };
+
+			if (linAlgShape == LinAlgShape::M16K32N8 || linAlgShape == LinAlgShape::M16K32N8Emulated)
+			{
+				const uint32_t ids = KernelPciIds(device->GetAdapterLuid());
+				bool rtx50 = ids >> 16 == 0x10DE && (ids & 0xFF80) == 0x2B80;
+				char tuning[8]{};
+				if (GetEnvironmentVariableA("DLSSG_TO_XEFG_LINALG_TUNING", tuning, sizeof(tuning)))
+					rtx50 = strcmp(tuning, "rtx50") == 0;
+				linAlgTuning = rtx50 ? LinAlgTuning::Rtx50 : LinAlgTuning::Rtx30;
+				Log::Info("Wave matrices: LinAlg 16x32x8 kernels in the tile configurations of the {} (PCI {:04X}:{:04X}"
+					"{})", rtx50 ? "RTX 5090 D" : "RTX 3080 Ti", ids >> 16, ids & 0xFFFF,
+					tuning[0] ? ", DLSSG_TO_XEFG_LINALG_TUNING" : "");
+			}
 
 			if (!found.amdIntrinsics && !found.linAlg)
 				return found;
 
-			Log::Info("Wave matrices: AMD intrinsics {}, LinAlg {}, XeFG's 3x3 224- and 64-channel convolutions can "
-				"run on int8 wave matrices", found.amdIntrinsics, found.linAlg);
+			Log::Info("Wave matrices: AMD intrinsics {}, LinAlg {} ({}), XeFG's convolutions can run on int8 wave "
+				"matrices", found.amdIntrinsics, found.linAlg, ShapeName(linAlgShape));
 			return found;
 		}();
 
@@ -656,6 +895,21 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 WaveMatrix::AmdLayout WaveMatrix::Layout()
 {
 	return amdLayout;
+}
+
+WaveMatrix::LinAlgShape WaveMatrix::LinAlg()
+{
+	return linAlgShape;
+}
+
+WaveMatrix::LinAlgTuning WaveMatrix::Tuning()
+{
+	return linAlgTuning;
+}
+
+uint32_t WaveMatrix::DotWaveSize()
+{
+	return dotWaveSize;
 }
 
 bool WaveMatrix::HasAmdExtension(ID3D12Device* device)

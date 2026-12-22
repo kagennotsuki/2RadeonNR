@@ -1,10 +1,44 @@
 #include "ngx_nvidia_backend.h"
+#include "nr_r3_trace.h"
 #include <cstdio>
 #include "nr_ngx_param.h"
 #include "nr_real_nvapi.h"
 #include <stdexcept>
 namespace NvidiaNR {
 namespace fs=std::filesystem;
+// NO1950/Neural-coprocessor V45/V46: the worker needs a separate image
+// even when Streamline has already bound the game's copy to the render GPU.
+static HMODULE loadPrivateModel(const fs::path& path, void (*trace)(const char*)){
+    auto describe=[&](HMODULE mod,const char* label){
+        std::wstring buf(32768,L'\0');
+        DWORD n=GetModuleFileNameW(mod,buf.data(),DWORD(buf.size()));
+        if(!n || n>=buf.size()) throw std::runtime_error("Cannot identify NR module");
+        buf.resize(n);
+        fs::path actual(buf);
+        if(trace){
+            auto utf8=actual.u8string();
+            char prefix[100];
+            sprintf_s(prefix,"NR-private1 %s module=%p path=",label,(void*)mod);
+            trace((std::string(prefix)+reinterpret_cast<const char*>(utf8.c_str())).c_str());
+        }
+        return actual;
+    };
+    if(!path.is_absolute()) throw std::runtime_error("Expected absolute NR path");
+    HMODULE resident=GetModuleHandleW(path.filename().c_str());
+    if(resident && fs::equivalent(describe(resident,"resident"),path))
+        throw std::runtime_error("Private NR image already occupied");
+    if(GetModuleHandleW(path.c_str())) throw std::runtime_error("Private NR path already loaded");
+    // Match the forwarder's absolute path and search mode. Keep a process
+    // reference so its later LoadLibraryEx and NVAPI tracking use this image.
+    HMODULE own=LoadLibraryExW(path.c_str(),nullptr,LOAD_WITH_ALTERED_SEARCH_PATH);
+    if(!own) throw std::system_error(GetLastError(),std::system_category(),"Private NR LoadLibraryEx");
+    try{
+        auto actual=describe(own,"worker");
+        if(own==resident || !fs::equivalent(actual,path) || GetModuleHandleW(path.c_str())!=own)
+            throw std::runtime_error("Private NR isolation failed");
+    }catch(...){ FreeLibrary(own); throw; }
+    return own;
+}
 static HMODULE load(const fs::path& p){
     if(!p.is_absolute() || !fs::is_regular_file(p)) throw std::runtime_error("Missing "+p.string());
     if(GetModuleHandleW(p.filename().c_str())) throw std::runtime_error("Module already in use");
@@ -97,7 +131,6 @@ void Session::bind(ID3D12Device* device,fs::path runtime,fs::path cache){
     auto root=fs::canonical(runtime);
     model=root/L"nvngx_dlssnr.dll";
     if(!fs::is_regular_file(model)) throw std::runtime_error("Missing nvngx_dlssnr.dll");
-    if(GetModuleHandleW(model.filename().c_str())) throw std::runtime_error("Existing NR module");
     auto fw=load(root/L"nvngx.dll_dlssnr.dll");
     RealNvapi::TrackModule(fw);
     resolve(fw,"dlssnr_call_create",create);
@@ -123,6 +156,13 @@ void Session::bind(ID3D12Device* device,fs::path runtime,fs::path cache){
         RealNvapi::TrackModule(GetModuleHandleW(L"_nvngx.dll"));
     }
     floatSlot=discoverFloatSlot(fw,caps);
+    RealNvapi::TrackModule(loadPrivateModel(model,trace));
+    if(trace){
+        const auto luid=dev->GetAdapterLuid();
+        char msg[100];
+        sprintf_s(msg,"NR-private1 ready worker LUID=%08X:%08X",unsigned(luid.HighPart),unsigned(luid.LowPart));
+        trace(msg);
+    }
     puts("NGX parameters ready");
 }
 // Inspect resources without executing the model or keeping a loader reference.
@@ -142,8 +182,8 @@ Feature Session::make(Cmd cmd,U w,U h,Controls c,ModelPreset preset){
     if(!caps) throw std::runtime_error("NGX not bound");
     RealNvapi::Scope realNvapiScope;
     auto attempt=[&](){
+        NrR3::log("nv.create.begin net=%ux%u",w,h);
         auto hnd=create(model.c_str(),data.c_str(),dev,cmd,caps,w,h,int(preset),c.intensity,c.style,c.structure,c.tone,c.skin,c.mask,0);
-        RealNvapi::TrackModule(GetModuleHandleW(L"nvngx_dlssnr.dll"));
         if(trace){
             char msg[180];
             sprintf_s(msg,"NR %ux%u snippetInit=0x%08X lastCreate=0x%08X handle=%d",w,h,unsigned(*lastInit),unsigned(*lastCreate),int(hnd!=nullptr));
@@ -174,6 +214,7 @@ Feature Session::make(Cmd cmd,U w,U h,Controls c,ModelPreset preset){
             handle=attempt();
         }
     }
+    NrR3::log("nv.create.end handle=%p net=%ux%u rc=%x",handle,w,h,unsigned(*lastCreate));
     printf("create %ux%u init=%08X create=%08X\n",w,h,unsigned(*lastInit),unsigned(*lastCreate));
     if(!handle || *lastCreate!=1){
         const char* msg=error();
@@ -186,7 +227,9 @@ Feature Session::make(Cmd cmd,U w,U h,Controls c,ModelPreset preset){
 }
 void Session::record(Cmd cmd,const Feature& f,Res color,Res motion,Res depth,Res output,bool reset,bool inverted,float sx,float sy){
     RealNvapi::Scope realNvapiScope;
-    U w=f.w,h=f.h;
+    const bool fixed=!f.workW && !f.workH;
+    const U w=fixed?f.w:f.workW, h=fixed?f.h:f.workH;
+    if(!w || !h || w>f.w || h>f.h) throw std::runtime_error("NR evaluation outside feature capacity");
     const auto& c=f.controls;
     int rc=eval(cmd,f.handle,caps,color,depth,motion,output,w,h,w,h,w,h,0,0,0,0,inverted,reset,
                 c.intensity,c.style,c.structure,c.tone,c.skin,c.mask,sx,sy);
@@ -195,7 +238,11 @@ void Session::record(Cmd cmd,const Feature& f,Res color,Res motion,Res depth,Res
 }
 void Session::retire(Feature& f){
     RealNvapi::Scope realNvapiScope;
-    if(f.handle) release(f.handle);
+    if(f.handle) {
+        NrR3::log("nv.release.begin handle=%p net=%ux%u",f.handle,f.w,f.h);
+        release(f.handle);
+        NrR3::log("nv.release.end");
+    }
     f={};
 }
 }

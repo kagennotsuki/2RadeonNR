@@ -30,6 +30,7 @@ import time
 import zipfile
 from hashlib import sha256
 from pathlib import Path
+from installer_payload import history, validate
 
 FORBIDDEN_PAT = re.compile(
     r"(^|/)(nvngx_dlssnr\.dll|nvngx_dlssd\.dll|nvngx_dlssg\.dll|CC_[^/]+\.bin)$",
@@ -74,7 +75,7 @@ def read_hash(path: Path) -> str:
         return sha256_stream(f)
 
 
-def build_replacements(repo: Path, installer_dir: Path | None) -> dict[str, Path]:
+def build_replacements(repo: Path, installer_dir: Path | None, include_part1: bool = False) -> dict[str, Path]:
     rep: dict[str, Path] = {
         "Licenses/2RadeonNR-THIRD_PARTY_NOTICES.md": repo / "THIRD_PARTY_NOTICES.md",
         "payload/2radeonnr/dx12/OptiScaler/plugins/2radeonnr.asi": repo / "prebuilt" / "OptiScaler" / "plugins" / "2radeonnr.asi",
@@ -84,6 +85,13 @@ def build_replacements(repo: Path, installer_dir: Path | None) -> dict[str, Path
         "payload/2radeonnr/nr/xess_proxy.gpu.txt": repo / "configs" / "xess_proxy.gpu.txt",
         "payload/2radeonnr/nr/2radeonnr.backend.ini": repo / "configs" / "2radeonnr.backend.ini",
     }
+    if include_part1:
+        core_dll = repo / "prebuilt" / "dlssnr_core.dll"
+        nr_ini = repo / "configs" / "dlssnr-amd.ini"
+        if core_dll.is_file():
+            rep["payload/2radeonnr/nr/dlssnr_core.dll"] = core_dll
+        if nr_ini.is_file():
+            rep["payload/2radeonnr/nrini/dlssnr-amd.ini"] = nr_ini
     if installer_dir is not None:
         exe = installer_dir / "2RadeonNR-Installer.exe"
         cfg = installer_dir / "2RadeonNR-Installer.exe.config"
@@ -120,10 +128,12 @@ def patch_manifest(
                 patch_rows.append(f"{rel}\t{old_hash}\t{new_hash}")
             entry["Hash"] = new_hash
         entries[rel] = entry["Hash"].upper()
+    history(manifest)
+    validate(manifest)
     return entries, patch_rows
 
 
-def build_docs(repo: Path, version_tag: str, base_ver: str, release_note: str, prev_origin: str) -> dict[str, bytes]:
+def build_docs(repo: Path, version_tag: str, min_bases: dict[str, str], release_note: str, prev_origin: str) -> dict[str, bytes]:
     help_raw = (repo / "installer" / "使用帮助.txt").read_text(encoding="utf-8-sig")
     help_4part = help_raw.replace(
         "1. 把下载的压缩包（共三块，按需解压合并到同一个普通文件夹：Part 1 跨卡 NR 与安装器、Part 2 DX12/Vulkan RedOtter、Part 3 RE 引擎 OpenNR）解压后双击 2RadeonNR-Installer.exe。",
@@ -133,11 +143,11 @@ def build_docs(repo: Path, version_tag: str, base_ver: str, release_note: str, p
 
 ## 极简使用方法（推荐小白使用）
 1. 把下载的压缩包（**不用手动解压**）全部放进**同一个文件夹**，并把 `2RadeonNR-OneClick-Extract.cmd` 也放进该文件夹：
-   - **必放**：`0号-程序核心包`（约 8 MB）+ `1号-公共基础底包`（要求底包版本 `>= {base_ver}`）
-   - **普通 DX12 / Vulkan 游戏**（如 2077、终末地、控制等）：再放 `2号-DX12与Vulkan底包`
-   - **RE 引擎游戏**（如生化危机等）：再放 `3号-RE引擎底包`
+   - **必放**：`0号-程序核心包`（约 10 MB）+ `1号-公共基础底包`（要求底包版本 `>= {min_bases["1"]}`）
+   - **普通 DX12 / Vulkan 游戏**（如 2077、终末地、控制等）：再放 `2号-DX12与Vulkan底包`（要求 `>= {min_bases["2"]}`）
+   - **RE 引擎游戏**（如生化危机等）：再放 `3号-RE引擎底包`（要求 `>= {min_bases["3"]}`）
 2. 双击 `2RadeonNR-OneClick-Extract.cmd`，脚本会自动检查缺包/旧包并合并解压到 `2RadeonNR-安装包/`，完成后自动启动 `2RadeonNR-Installer.exe`。
-3. 以后如果只发布了新版 **0 号程序核心包（~8 MB）**，只需把新包放进同一个文件夹再次双击脚本，3 秒即可增量更新，无需重新下载几百 MB 的大底包。
+3. 增量更新时，只需把新发布的分包放进原来放旧分包的同一个文件夹里再次双击脚本即可，未改动的旧底包无需重新下载。
 
 ## 本版（{version_tag}）更新要点
 {release_note}
@@ -155,16 +165,16 @@ def build_docs(repo: Path, version_tag: str, base_ver: str, release_note: str, p
     }
 
 
-def make_part_manifest(version_tag: str, version_num: int, base_ver: str) -> bytes:
+def make_part_manifest(version_tag: str, version_num: int, min_bases: dict[str, str]) -> bytes:
     obj = {
         "SchemaVersion": 1,
         "Part": 0,
         "AppVersion": version_tag,
         "AppVersionCode": version_num,
         "MinBaseVersion": {
-            "1": base_ver,
-            "2": base_ver,
-            "3": base_ver,
+            "1": min_bases["1"],
+            "2": min_bases["2"],
+            "3": min_bases["3"],
         },
         "Notes": "每次更新程序核心包时，脚本会自动校验同目录的 1/2/3 号底包是否满足 MinBaseVersion。",
     }
@@ -201,28 +211,64 @@ def run_full_mode(args: argparse.Namespace, repo: Path) -> None:
     if not template_zip.is_file():
         raise FileNotFoundError(f"Missing template full ZIP: {template_zip}")
 
+    emit_parts = sorted({int(x.strip()) for x in args.parts.split(",") if x.strip()})
+    for pid in emit_parts:
+        if pid not in (0, 1, 2, 3):
+            raise ValueError(f"Invalid part id in --parts: {pid}")
+
+    min_bases = {
+        "1": args.min_base1 or args.base_ver,
+        "2": args.min_base2 or args.base_ver,
+        "3": args.min_base3 or args.base_ver,
+    }
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     installer_dir = Path(args.installer_dir) if args.installer_dir else None
-    replacements = build_replacements(repo, installer_dir)
+    replacements = build_replacements(repo, installer_dir, include_part1=(1 in emit_parts))
 
     with zipfile.ZipFile(template_zip) as ztpl:
-        tpl_names = ztpl.namelist()
+        raw_names = [n for n in ztpl.namelist() if not n.endswith("/")]
+        prefix = ""
+        if "payload.json" not in raw_names:
+            cands = [n for n in raw_names if n.endswith("/payload.json")]
+            if len(cands) == 1:
+                prefix = cands[0][: -len("payload.json")]
+        tpl_map: dict[str, str] = {}
+        for rn in raw_names:
+            if prefix and not rn.startswith(prefix):
+                continue
+            rel = rn[len(prefix):] if prefix else rn
+            if not rel or rel.endswith("-测试说明.txt") or rel in ("part_manifest.json", "base_info_part1.json", "base_info_part2.json", "base_info_part3.json"):
+                continue
+            if rel in tpl_map:
+                raise ValueError(f"Duplicate template entry: {rel}")
+            tpl_map[rel] = rn
+        tpl_names = sorted(tpl_map.keys())
         leaked = [n for n in tpl_names if FORBIDDEN_PAT.search(n)]
         if leaked:
             raise RuntimeError(f"FORBIDDEN proprietary weight files detected: {leaked}")
-        manifest = json.loads(ztpl.read("payload.json").decode("utf-8-sig"))
-        prev_origin = ztpl.read("来源目录说明.md").decode("utf-8-sig")
+        manifest = json.loads(ztpl.read(tpl_map["payload.json"]).decode("utf-8-sig"))
+        prev_origin = ztpl.read(tpl_map["来源目录说明.md"]).decode("utf-8-sig")
 
     entries, patch_rows = patch_manifest(manifest, replacements, args.version_title)
-    docs = build_docs(repo, args.version_tag, args.base_ver, args.release_note, prev_origin)
-    part_manifest_bytes = make_part_manifest(args.version_tag, args.version_code, args.base_ver)
+    docs = build_docs(repo, args.version_tag, min_bases, args.release_note, prev_origin)
+    part_manifest_bytes = make_part_manifest(args.version_tag, args.version_code, min_bases)
     payload_json_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+
+    # Validate the effective bytes after substitutions, including unmodified resources.
+    actual = {n for n in tpl_names if n.casefold().startswith("payload/")}
+    if actual != entries.keys():
+        raise ValueError(f"Template inventory mismatch: {sorted(actual ^ entries.keys())[:5]}")
+    with zipfile.ZipFile(template_zip) as ztpl:
+        for name in actual - replacements.keys():
+            with ztpl.open(tpl_map[name]) as member:
+                if sha256_stream(member) != entries[name]:
+                    raise ValueError(f"Unexpected template bytes: {name}")
 
     # Classify every file into Part 0, 1, 2, or 3
     items_by_src = {f["Source"].replace("\\", "/"): f for f in manifest["Files"]}
     part_files: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
-    for n in sorted(tpl_names):
+    for n in tpl_names:
         if n in PART0_FIXED_FILES:
             part_files[0].append(n)
             continue
@@ -235,19 +281,19 @@ def run_full_mode(args: argparse.Namespace, repo: Path) -> None:
             part_files[1].append(n)
 
     p0_path = out_dir / f"2RadeonNR-0-App-Core-{args.version_tag}.zip"
-    p1_path = out_dir / f"2RadeonNR-1-Base-Shared-base{args.base_ver}.zip"
-    p2_path = out_dir / f"2RadeonNR-2-Base-DX12-Vulkan-base{args.base_ver}.zip"
-    p3_path = out_dir / f"2RadeonNR-3-Base-RE-Engine-base{args.base_ver}.zip"
+    p1_path = out_dir / f"2RadeonNR-1-Base-Shared-base{min_bases['1']}.zip"
+    p2_path = out_dir / f"2RadeonNR-2-Base-DX12-Vulkan-base{min_bases['2']}.zip"
+    p3_path = out_dir / f"2RadeonNR-3-Base-RE-Engine-base{min_bases['3']}.zip"
     part_paths = {0: p0_path, 1: p1_path, 2: p2_path, 3: p3_path}
 
     with zipfile.ZipFile(template_zip) as ztpl:
-        for pid in (0, 1, 2, 3):
+        for pid in emit_parts:
             target = part_paths[pid]
             tmp = target.with_suffix(".zip.tmp")
             if tmp.exists():
                 tmp.unlink()
             print(f"[pack-full] Writing Part {pid}: {target.name} ({len(part_files[pid])} files) ...")
-            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zout:
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
                 for n in part_files[pid]:
                     if n == "payload.json":
                         zout.writestr(n, payload_json_bytes)
@@ -256,11 +302,11 @@ def run_full_mode(args: argparse.Namespace, repo: Path) -> None:
                     elif n in replacements:
                         zout.write(replacements[n], n)
                     else:
-                        zout.writestr(n, ztpl.read(n))
+                        zout.writestr(n, ztpl.read(tpl_map[n]))
                 if pid == 0:
                     zout.writestr("part_manifest.json", part_manifest_bytes)
                 else:
-                    zout.writestr(f"base_info_part{pid}.json", make_base_info(pid, args.base_ver))
+                    zout.writestr(f"base_info_part{pid}.json", make_base_info(pid, min_bases[str(pid)]))
             with zipfile.ZipFile(tmp) as zchk:
                 bad = zchk.testzip()
                 if bad:
@@ -272,15 +318,16 @@ def run_full_mode(args: argparse.Namespace, repo: Path) -> None:
 
     # Write SHA256SUMS
     sha_lines = []
-    for pid in (0, 1, 2, 3):
+    for pid in emit_parts:
         p = part_paths[pid]
         sha_lines.append(f"{read_hash(p)}  {p.name}")
     sha_lines.append(f"{read_hash(script_dst)}  {script_dst.name}")
-    (out_dir / "SHA256SUMS-4parts.txt").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+    sha_name = "SHA256SUMS-4parts.txt" if emit_parts == [0, 1, 2, 3] else "SHA256SUMS-incremental.txt"
+    (out_dir / sha_name).write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
 
     dt = time.perf_counter() - t0
-    print(f"\n[pack-full] DONE in {dt:.1f}s (0 proprietary weights, {len(entries)} payload SHA-256 entries):")
-    for pid in (0, 1, 2, 3):
+    print(f"\n[pack-full] DONE in {dt:.1f}s (0 proprietary weights, {len(entries)} payload SHA-256 entries, parts={emit_parts}):")
+    for pid in emit_parts:
         p = part_paths[pid]
         print(f"  Part {pid}: {p.name}  ({p.stat().st_size / (1024*1024):.2f} MB)  SHA256={read_hash(p)[:12]}...")
     print(f"  Script: {script_dst.name}")
@@ -303,14 +350,24 @@ def run_app_only_mode(args: argparse.Namespace, repo: Path) -> None:
 
     with zipfile.ZipFile(prev_p0) as zp0:
         p0_names = zp0.namelist()
+        if len(p0_names) != len(set(p0_names)):
+            raise ValueError("Duplicate Part 0 entry")
         manifest = json.loads(zp0.read("payload.json").decode("utf-8-sig"))
         prev_origin = zp0.read("来源目录说明.md").decode("utf-8-sig")
         prev_pm = json.loads(zp0.read("part_manifest.json").decode("utf-8-sig"))
 
+    required = {row["Source"].replace(chr(92), "/") for row in manifest["Files"]} & PART0_FIXED_FILES
+    if required != {name for name in p0_names if name.casefold().startswith("payload/")}:
+        raise ValueError("Part 0 payload mismatch")
     base_ver = args.base_ver or prev_pm["MinBaseVersion"]["1"]
+    min_bases = {
+        "1": args.min_base1 or prev_pm["MinBaseVersion"]["1"],
+        "2": args.min_base2 or prev_pm["MinBaseVersion"]["2"],
+        "3": args.min_base3 or prev_pm["MinBaseVersion"]["3"],
+    }
     entries, patch_rows = patch_manifest(manifest, replacements, args.version_title)
-    docs = build_docs(repo, args.version_tag, base_ver, args.release_note, prev_origin)
-    part_manifest_bytes = make_part_manifest(args.version_tag, args.version_code, base_ver)
+    docs = build_docs(repo, args.version_tag, min_bases, args.release_note, prev_origin)
+    part_manifest_bytes = make_part_manifest(args.version_tag, args.version_code, min_bases)
     payload_json_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
 
     p0_path = out_dir / f"2RadeonNR-0-App-Core-{args.version_tag}.zip"
@@ -318,7 +375,7 @@ def run_app_only_mode(args: argparse.Namespace, repo: Path) -> None:
     if tmp.exists():
         tmp.unlink()
 
-    with zipfile.ZipFile(prev_p0) as zp0, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4) as zout:
+    with zipfile.ZipFile(prev_p0) as zp0, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
         for n in sorted(p0_names):
             if n == "payload.json":
                 zout.writestr(n, payload_json_bytes)
@@ -361,7 +418,11 @@ def main() -> None:
     parser.add_argument("--version-tag", required=True, help="e.g. v26.4-20261215")
     parser.add_argument("--version-code", type=int, required=True, help="Monotonic integer, e.g. 2604")
     parser.add_argument("--version-title", required=True, help="Shown in installer manifest")
-    parser.add_argument("--base-ver", default="", help="Base version string, e.g. 20261215")
+    parser.add_argument("--base-ver", default="", help="Default base version string, e.g. 20261215")
+    parser.add_argument("--min-base1", default="", help="Override MinBaseVersion / BaseVersion for Part 1")
+    parser.add_argument("--min-base2", default="", help="Override MinBaseVersion / BaseVersion for Part 2")
+    parser.add_argument("--min-base3", default="", help="Override MinBaseVersion / BaseVersion for Part 3")
+    parser.add_argument("--parts", default="0,1,2,3", help="Comma-separated part IDs to emit in full mode, e.g. 0,1")
     parser.add_argument("--release-note", required=True, help="Markdown bullets for this version")
     parser.add_argument("--template-full-zip", default="", help="Required for --mode full")
     parser.add_argument("--prev-part0-zip", default="", help="Required for --mode app-only")

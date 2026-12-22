@@ -1,0 +1,83 @@
+file stage1/nr_dlssnr_model.cpp e04d451c5f183eda0de3c737d45224131da77a53128b94d40f5bc29d665382a4
+@@ -1,3 +1,4 @@
++#include "r3_core.hpp"
+ #include "nr_frame_reuse_policy.hpp"
+ #include "nr_frame_pair.hpp"
+ // The DLSS-NR model behind both doors; see nr_dlssnr_model.hpp for which two and why.
+@@ -1430,6 +1431,9 @@
+ #include "nr_processing_core.inl"
+ 
+ // Only the DX12 worker that owns the NGX session can opt in. Other callers keep the bridge.
++extern "C" __declspec(dllexport) void TwoRadeonNrSetTraceR3(R3Core::Sink sink) {
++    R3Core::sink.store(sink);
++}
+ static ID3D12Device* worker_direct_device = nullptr;
+ static ID3D12CommandQueue* worker_direct_queue = nullptr;
+ static ID3D12GraphicsCommandList* worker_direct_list = nullptr;
+@@ -1726,6 +1730,17 @@
+         nr::pe::d3d12_direct::own_list_opened(cmd, nullptr);
+         const bool handled = backend(frame);
+         cmd->ClearState(nullptr);
++        if (R3Core::sink.load()) {
++            static thread_local int previous = -1;
++            static thread_local unsigned long long prevId = 0;
++            const int state = handled ? (nr::pe::d3d12_passthrough::backend_produced() ? 1 : 2) : waiting ? 3 : 0;
++            if (previous != state || prevId != f->id) {
++                prevId = f->id;
++                previous = state;
++                R3Core::emit("route", f->id, state, state==1 ? "direct-produced" : state==2 ? "handled-no-output" :
++                    state==3 ? "waiting" : "bridge");
++            }
++        }
+         worker_direct_active = handled || waiting;
+         if (handled) {
+             two_radeon_nr_produced_d3d12 = nr::pe::d3d12_passthrough::backend_produced();
+file stage1/nr_d3d12_direct_state.cpp 79ade1c84306baaddfbb0bd5684a6c3bad08363fc4410a215a814d0dc0f115ce
+@@ -1,3 +1,4 @@
++#include "r3_core.hpp"
+ #include "nr_d3d12_direct_state.hpp"
+ #include "nr_hud_method_hook.hpp"
+ #include "nr_path_u8.hpp"
+@@ -1001,6 +1002,13 @@
+     }
+     void* close_fn = split_vt ? nr::pe::split::orig_list_method(vt, 9) : vt[9];
+     void* reset_fn = split_vt ? nr::pe::split::orig_list_method(vt, 10) : vt[10];
++    if (R3Core::sink.load()) {
++        static thread_local void *lastVt=nullptr, *lastClose=nullptr, *lastReset=nullptr;
++        if (lastVt!=vt || lastClose!=close_fn || lastReset!=reset_fn) {
++            lastVt=vt; lastClose=close_fn; lastReset=reset_fn;
++            R3Core::emit("list.checked",0,split_vt,"before peer resolution",cl,close_fn,reset_fn);
++        }
++    }
+     if (close_fn != g_hooked_cl_close_fn || reset_fn != g_hooked_cl_reset_fn) {
+         struct PeerVtCache {
+             void** vt = nullptr;
+@@ -1028,6 +1036,7 @@
+                 ok = core_or_hooked(close_fn, reset_fn);
+             }
+             if (!ok) {
++                R3Core::emit("list.rejected",0,split_vt,"after peer resolution",cl,close_fn,reset_fn);
+                 if (why) *why = "the command list vtable is wrapped outside D3D12 module";
+                 return false;
+             }
+file pe/nr_d3d12_passthrough_backend.cpp 105f7cc0ca7caa4357e6dba5a38dce2b7fa472c317bc9a71439d9302033f7477
+@@ -1,3 +1,4 @@
++#include "r3_core.hpp"
+ #include "nr_pe_control.hpp"
+ #include "nr_frame_pair.hpp"
+ #include "nr_frame_chain.hpp"
+@@ -685,12 +686,14 @@
+         ff.fallbacks = 0;
+         ff.transitions = 0;
+     }
++    if (!ff.latched) R3Core::emit("fallback",feature,ff.fallbacks+1,why.c_str());
+     ++ff.fallbacks;
+     if (ff.last_was_direct) {
+         ++ff.transitions;
+         ff.last_was_direct = false;
+     }
+     if (!ff.latched && (ff.fallbacks >= kFallbackLatchCount || ff.transitions >= kFallbackSwitchLatchCount)) {
++        R3Core::emit("latched",feature,ff.fallbacks,why.c_str());
+         ff.latched = true;
+         ff.latch_why = why;
+         nr::pe::log("[d3d12] feature #%llu latched to the Vulkan bridge after %u fallback(s) / %u switch(es) (%s)",

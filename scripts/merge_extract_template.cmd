@@ -10,6 +10,10 @@ exit /b %ERRORLEVEL%
 #===PS_START===
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    [AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling', $false)
+    [AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths', $false)
+} catch {}
 $Host.UI.RawUI.WindowTitle = '2RadeonNR 一键整合解压工具'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -101,22 +105,40 @@ function Compare-VerStr($cur, $minReq) {
     return [string]::Compare($cur, $minReq, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function To-LongPath([string]$p) {
+    if (-not $p) { return $p }
+    if ($p.StartsWith('\\?\')) { return $p }
+    $full = [IO.Path]::GetFullPath($p)
+    if ($full.Length -lt 240) { return $full }
+    if ($full.StartsWith('\\')) { return '\\?\UNC\' + $full.Substring(2) }
+    return '\\?\' + $full
+}
+
 function Extract-ZipOverwrite($zipPath, $destDir) {
-    $z = [IO.Compression.ZipFile]::OpenRead($zipPath)
+    $z = [IO.Compression.ZipFile]::OpenRead((To-LongPath $zipPath))
     try {
         $total = $z.Entries.Count
         foreach ($entry in $z.Entries) {
             if (-not $entry.Name) { continue }
             $rel = $entry.FullName -replace '/', '\'
             $dst = Join-Path $destDir $rel
-            $parent = Split-Path -Parent $dst
-            if (-not (Test-Path -LiteralPath $parent)) {
-                New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            $dstLp = To-LongPath $dst
+            $parentLp = [IO.Path]::GetDirectoryName($dstLp)
+            if ($parentLp -and -not [IO.Directory]::Exists($parentLp)) {
+                [IO.Directory]::CreateDirectory($parentLp) | Out-Null
             }
             $done = $false
             for ($try = 1; $try -le 5; $try++) {
                 try {
-                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dst, $true)
+                    if ($dstLp.StartsWith('\\?\')) {
+                        $inStream = $entry.Open()
+                        try {
+                            $outStream = [IO.File]::Open($dstLp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                            try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+                        } finally { $inStream.Dispose() }
+                    } else {
+                        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dstLp, $true)
+                    }
                     $done = $true
                     break
                 } catch [IO.IOException] {
@@ -131,20 +153,20 @@ function Extract-ZipOverwrite($zipPath, $destDir) {
     }
 }
 
-function Close-RunningInstaller {
-    $procs = Get-Process -Name '2RadeonNR-Installer' -ErrorAction SilentlyContinue
-    if ($procs) {
-        Write-Host '  [提示] 检测到安装器正在运行，正在自动关闭它以便覆盖更新...' -ForegroundColor DarkYellow
-        foreach ($p in $procs) {
-            try { $p.CloseMainWindow() | Out-Null } catch {}
-        }
-        Start-Sleep -Milliseconds 400
-        $procs = Get-Process -Name '2RadeonNR-Installer' -ErrorAction SilentlyContinue
-        if ($procs) {
-            foreach ($p in $procs) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
-            Start-Sleep -Milliseconds 300
-        }
+function Assert-InstallerClosed {
+    $target = [IO.Path]::GetFullPath((Join-Path $outDir '2RadeonNR-Installer.exe'))
+    foreach ($proc in (Get-Process -Name '2RadeonNR-Installer' -ErrorAction SilentlyContinue)) {
+        if ($proc.Path -eq $target) { throw "请退出目标目录中的安装器后再整合：$target" }
     }
+}
+
+function Get-ArchiveDigest([string]$file) {
+    $stream = [IO.File]::OpenRead((To-LongPath $file))
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
 }
 
 while ($true) {
@@ -265,7 +287,7 @@ while ($true) {
     Write-Host ''
     Write-Host '----------------------------------------------------------------------' -ForegroundColor DarkGray
     Write-Host "检查通过！准备整合解压到：$outDir" -ForegroundColor Cyan
-    Close-RunningInstaller
+    Assert-InstallerClosed
 
     if (-not (Test-Path -LiteralPath $outDir)) {
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null
@@ -285,7 +307,7 @@ while ($true) {
     foreach ($partId in $extractOrder) {
         if (-not $chosen.ContainsKey($partId)) { continue }
         $c = $chosen[$partId]
-        $curHash = (Get-FileHash -LiteralPath $c.Path -Algorithm SHA256).Hash.ToUpper()
+        $curHash = Get-ArchiveDigest $c.Path
         $key = "Part$partId"
         $installerExists = Test-Path -LiteralPath (Join-Path $outDir '2RadeonNR-Installer.exe') -PathType Leaf
         $baseMarkerExists = ($partId -eq 0) -or (Test-Path -LiteralPath (Join-Path $outDir "base_info_part$partId.json") -PathType Leaf)
@@ -294,6 +316,15 @@ while ($true) {
             Write-Host "  [跳过] $($partId)号底包未变化，无需重复解压（省时）：$($c.Name)" -ForegroundColor DarkGreen
             $newState[$key] = $prevState[$key]
             continue
+        }
+
+        if ($partId -eq 1) {
+            foreach ($staleSub in @('payload\2radeonnr\nr', 'payload\2radeonnr\nrini')) {
+                $staleLp = To-LongPath (Join-Path $outDir $staleSub)
+                if ([IO.Directory]::Exists($staleLp)) {
+                    [IO.Directory]::Delete($staleLp, $true)
+                }
+            }
         }
 
         Write-Host "  [解压中] 正在解压 $($partId)号包：$($c.Name) ..." -ForegroundColor White

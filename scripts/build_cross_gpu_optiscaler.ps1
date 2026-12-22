@@ -21,17 +21,31 @@ $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuil
     Select-Object -First 1
 if ($LASTEXITCODE -ne 0 -or -not $msbuild) { throw 'Visual Studio MSBuild not found.' }
 
+function Test-PatchApplied([string]$Repo, [string]$PatchPath) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & git -C $Repo apply --reverse --check $PatchPath 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 $present = Join-Path $patchDir 'cross_gpu_present.patch'
 $limit = Join-Path $patchDir 'vulkan_nr_frame_limit.patch'
-& git -C $Source apply --reverse --check $limit 2>$null
-if ($LASTEXITCODE -ne 0) {
-    & git -C $Source apply --reverse --check $present 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        & git -C $Source apply $present
-        if ($LASTEXITCODE -ne 0) { throw 'Applying the cross-GPU Present patch failed.' }
+$decouple = Join-Path $patchDir 'vulkan_upscaler_decouple.patch'
+if (-not (Test-PatchApplied $Source $decouple)) {
+    if (-not (Test-PatchApplied $Source $limit)) {
+        if (-not (Test-PatchApplied $Source $present)) {
+            & git -C $Source apply $present
+            if ($LASTEXITCODE -ne 0) { throw 'Applying the cross-GPU Present patch failed.' }
+        }
+        & git -C $Source apply $limit
+        if ($LASTEXITCODE -ne 0) { throw 'Applying the Vulkan frame limit patch failed.' }
     }
-    & git -C $Source apply $limit
-    if ($LASTEXITCODE -ne 0) { throw 'Applying the Vulkan frame limit patch failed.' }
+    & git -C $Source apply $decouple
+    if ($LASTEXITCODE -ne 0) { throw 'Applying the Vulkan upscaler decouple patch failed.' }
 }
 
 New-Item -ItemType Directory -Path $Out -Force | Out-Null

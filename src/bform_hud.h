@@ -146,6 +146,77 @@ private:
     std::atomic<int64_t> lastUpdateQpc_{0};
 };
 
+// Single present-thread writer. The HUD reads only the published mode and EMA.
+// Match the preceding proxy return to its asynchronous original-frame submit.
+// A late submit may occur after the next input arrived, so use the return boundary.
+class FgWaitTracker {
+public:
+    struct Stats {
+        unsigned measured{}, overlap{}, restart{}, missing{}, ambiguous{}, invalid{};
+    };
+    // Called only by the present thread, alongside the 150-frame XeFG report.
+    Stats TakeStats() {
+        const auto result = stats_;
+        stats_ = {};
+        return result;
+    }
+    void Record(int mult, double periodMs, int64_t presentStart, int64_t end,
+                int64_t submit, double ticksPerMs, bool discontinuity, bool fromWorker = false) {
+        if (mult < 2 || mult > 6 || ticksPerMs <= 0 || presentStart <= 0 ||
+            end < presentStart || periodMs < 2 || periodMs > 100) {
+            ++stats_.invalid;
+            Reset();
+            return;
+        }
+        const int64_t prev = lastEnd_;
+        const bool continuous = !discontinuity && prev > 0 && end > prev &&
+            end - prev <= 250.0 * ticksPerMs && mult == lastMult_;
+        lastEnd_ = end;
+        lastMult_ = mult;
+        // XeFG can finish burst N-1 on its worker while the caller is already
+        // inside Present(N). Only accept a short overlap, never a synchronous
+        // submit or a long blocking Present that could have finished N itself.
+        const double periodTicks = periodMs * ticksPerMs;
+        const bool overlap = submit >= presentStart;
+        const bool boundedOverlap = fromWorker && submit <= end &&
+            end - presentStart < 0.5 * periodTicks && submit - prev >= 0.25 * periodTicks;
+        const bool measured = continuous && submit > prev && submit - prev <= 1.5 * periodTicks &&
+            (!overlap || boundedOverlap);
+        if (measured) {
+            ++stats_.measured;
+            if (overlap) ++stats_.overlap;
+        } else if (!continuous) ++stats_.restart;
+        else if (submit <= prev) ++stats_.missing;
+        else ++stats_.ambiguous;
+        // A blocking Present can already account for some or all of the wait.
+        const double wait = measured ? (submit - prev) / ticksPerMs :
+            (std::max)(0.0, periodMs * (mult - 1) / mult - (end - presentStart) / ticksPerMs);
+        const int mode = measured ? mult : -mult;
+        if (wait == 0.0 || !continuous || mode_.load(std::memory_order_relaxed) != mode) latency_.Reset();
+        latency_.RecordMs(wait);
+        mode_.store(mode, std::memory_order_release);
+    }
+
+    double Ms(int mult, bool& estimated) const {
+        const int mode = mode_.load(std::memory_order_acquire);
+        estimated = mode == -mult;
+        return (mult >= 2 && (mode == mult || estimated)) ? latency_.Ms() : 0.0;
+    }
+
+    void Reset() {
+        mode_.store(0, std::memory_order_release);
+        latency_.Reset();
+        lastEnd_ = 0;
+        lastMult_ = 0;
+    }
+private:
+    Stats stats_{};
+    LatencyTracker latency_;
+    std::atomic<int> mode_{0};
+    int64_t lastEnd_ = 0;
+    int lastMult_ = 0;
+};
+
 struct HudLine {
     char text[64] = {};
     uint32_t rgba = 0xFFFFFFFFu; // 0xAABBGGRR

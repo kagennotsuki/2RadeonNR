@@ -3,8 +3,8 @@
 // Architecture:
 //   1. Complete official Intel xefgSwapChain (CreateSwapChainForHwnd, FLIP_DISCARD) + libxell.dll
 //      + non-invasive 2x..6x unlock + woken-up Intel official scheduler (XeFGPacing, GPL-3.0).
-//   2. AMD WaveMatrix + NetworkPort acceleration (wrapped on internal xefgD3D12Execute via MinHook);
-//      automatically bypassed on NVIDIA secondary GPUs so NVIDIA uses pure official shaders.
+//   2. WaveMatrix + NetworkPort acceleration (wrapped on internal xefgD3D12Execute via MinHook);
+//      NVIDIA uses verified 16x32x8 matrices, dot products or the official shaders.
 //   3. Manual FPS cap + Continuity-Only Closed-Loop Auto FPS Cap (monitors ONLY whether real frames
 //      fed to XeFG are continuous, strictly filtering out fake discontinuities).
 //   4. 9-frame median of primary GPU source arrival period fed into frameRenderTime.
@@ -137,7 +137,7 @@ private:
 };
 
 // Internal hook bridge for wrapping unexported xefgD3D12Execute inside libxess_fg.dll
-// with AMD NetworkPort kernels & GPU timestamp timing.
+// with NetworkPort kernels & GPU timestamp timing.
 namespace Detail {
 using PfnInternalExec = xefgd_result_t(*)(xefgd_handle_t, ID3D12GraphicsCommandList*, const xefgd_exec_params_t*);
 
@@ -210,7 +210,7 @@ inline bool EnsureInternalExecHook(void* target) {
 } // namespace Detail
 
 // Official Intel xefgSwapChain wrapper (owns xefg_swapchain_handle_t + xell_context_handle_t
-// + woken-up XeFGPacing + optional AMD WaveMatrix/NetworkPort hook).
+// + woken-up XeFGPacing + optional WaveMatrix/NetworkPort hook).
 class OfficialSwapChain {
 public:
     using LogFn = void (*)(const char*);
@@ -226,16 +226,16 @@ public:
     uint32_t MaxSupportedInterp() const { return maxSupportedInterp_; }
     int ActiveMult() const { return enabled_ ? (int)(curNumInterp_ + 1) : 1; }
     StatusCode GetStatus() const { return status_.load(std::memory_order_relaxed); }
-    bool IsNvidiaBypass() const { return nvidiaBypass_; }
+    bool IsNvidiaWorker() const { return nvidiaWorker_; }
     bool OfficialSchedulerAwake() const { return XeFGPacing::IsOfficialSchedulerActive(); }
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     DXGI_FORMAT Format() const { return format_; }
     bool InvertedDepth() const { return invertedDepth_; }
 
-    // Checks if user toggled AMD WaveMatrix/NetworkPort options in menu (requires context rebuild).
+    // Checks if user toggled WaveMatrix/NetworkPort options in menu (requires context rebuild).
     bool NeedsOptionRebuild() const {
-        if (!IsReady() || nvidiaBypass_) return false;
+        if (!IsReady()) return false;
         const auto wantWm = PickWaveMatrixPath();
         return (wantWm != activeWmPath_);
     }
@@ -308,26 +308,18 @@ public:
         // Wake Intel's own internal software scheduler (0x21EE30 / 0x224B30) on 1.3.1.78
         XeFGPacing::Install(reinterpret_cast<uint8_t*>(fgMod));
 
-        // NVIDIA vs AMD acceleration guard
-        nvidiaBypass_ = isNvidia;
-        activeWmPath_ = WaveMatrix::Path::None;
-        if (isNvidia) {
-            Plugin::amdIntrinsics.store(Plugin::Xmx::Unsupported, std::memory_order_relaxed);
-            Plugin::linAlg.store(Plugin::Xmx::Unsupported, std::memory_order_relaxed);
-            WaveMatrix::Use(WaveMatrix::Path::None, 0, 0);
-            EmitLog("XeFG: N 卡副卡后端，已自动跳过 AMD 波矩阵/网络核心加速，使用 Intel 官方原生路径");
-        } else {
-            const WaveMatrix::Support sup = WaveMatrix::Prepare(dev);
-            Plugin::amdIntrinsics.store(sup.amdIntrinsics ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported,
-                                        std::memory_order_relaxed);
-            Plugin::linAlg.store(sup.linAlg ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported,
-                                 std::memory_order_relaxed);
-            activeWmPath_ = PickWaveMatrixPath();
-            WaveMatrix::Use(activeWmPath_, width, height);
-            EmitLog("XeFG: AMD 副卡加速检测 amdWm=%d linAlg=%d activePath=%d netPort=%d",
-                    sup.amdIntrinsics ? 1 : 0, sup.linAlg ? 1 : 0, (int)activeWmPath_,
-                    Plugin::options.networkPort.load(std::memory_order_relaxed) ? 1 : 0);
-        }
+        nvidiaWorker_ = isNvidia;
+        const auto sup = WaveMatrix::Prepare(dev);
+        Plugin::amdIntrinsics.store(!isNvidia && sup.amdIntrinsics ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported,
+                                    std::memory_order_relaxed);
+        Plugin::linAlg.store(sup.linAlg ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported,
+                             std::memory_order_relaxed);
+        dotSupport_ = sup.dots;
+        activeWmPath_ = PickWaveMatrixPath();
+        WaveMatrix::Use(activeWmPath_, width, height);
+        EmitLog("XeFG: %s 副卡加速检测 amdWm=%d linAlg=%d shape=%d dot=%d activePath=%d netPort=%d",
+                isNvidia ? "NVIDIA" : "AMD", int(sup.amdIntrinsics), int(sup.linAlg), int(WaveMatrix::LinAlg()),
+                int(sup.dots.dots), int(activeWmPath_), int(Plugin::options.networkPort.load(std::memory_order_relaxed)));
 
         // Detect whether worker GPU is Intel (0x8086); all non-Intel GPUs (AMD and NVIDIA) require
         // OverrideModel(18) so libxess_fg.dll 1.3.1 does not remap default model 18 -> missing model 16 (-4)
@@ -576,20 +568,18 @@ public:
         lastFramesPresented_ = 1;
         periodFilter_.Reset();
 
-        // Install internal Execute MinHook for AMD NetworkPort + GPU Timing
+        // Install internal Execute MinHook for NetworkPort + GPU Timing
         if (void* execAddr = XeFG::InternalExecuteAddress()) {
             const bool hooked = Detail::EnsureInternalExecHook(execAddr);
-            const bool wantPort = !isNvidia && activeWmPath_ != WaveMatrix::Path::None &&
+            const bool wantPort = activeWmPath_ != WaveMatrix::Path::None &&
                                   Plugin::options.networkPort.load(std::memory_order_relaxed);
             Detail::g_hookPortPath.store((int)(wantPort ? activeWmPath_ : WaveMatrix::Path::None),
                                          std::memory_order_relaxed);
             Detail::g_hookPaddedSplat.store(false, std::memory_order_relaxed);
             Detail::g_hookDev.store(dev, std::memory_order_release);
             Detail::g_hookActive.store(hooked, std::memory_order_release);
-            if (!isNvidia) {
-                EmitLog("XeFG: 内部执行挂钩 %s (NetworkPort=%s)",
+            EmitLog("XeFG: 内部执行挂钩 %s (NetworkPort=%s)",
                         hooked ? "已就绪" : "跳过", wantPort ? "开启" : "关闭");
-            }
         }
 
         outSc3 = sc3;
@@ -602,7 +592,7 @@ public:
                 width_, height_, (int)fmt, maxSupportedInterp_ + 1,
                 lib.major, lib.minor, lib.patch,
                 XeFGPacing::IsOfficialSchedulerActive() ? "已唤醒" : "默认",
-                nvidiaBypass_ ? "N卡跳过" : (activeWmPath_ != WaveMatrix::Path::None ? "AMD波矩阵" : "原版"));
+                activeWmPath_ == WaveMatrix::Path::LinAlg ? "LinAlg矩阵" : activeWmPath_ == WaveMatrix::Path::DotProduct ? "INT8点积" : (activeWmPath_ != WaveMatrix::Path::None ? "AMD波矩阵" : "原版"));
         return true;
     }
 
@@ -617,7 +607,7 @@ public:
         }
 
         // Live NetworkPort toggle on AMD (no rebuild required!)
-        if (!nvidiaBypass_ && activeWmPath_ != WaveMatrix::Path::None) {
+        if (activeWmPath_ != WaveMatrix::Path::None) {
             const bool wantPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
             Detail::g_hookPortPath.store((int)(wantPort ? activeWmPath_ : WaveMatrix::Path::None),
                                          std::memory_order_relaxed);
@@ -758,7 +748,9 @@ public:
     }
 
     // Caller MUST release external IDXGISwapChain3 reference before calling Shutdown().
-    void Shutdown() {
+    // Only the owner that drained the presentation queue can retire device caches.
+    void Shutdown(ID3D12Device* drainedDevice = nullptr) {
+        bool destroyed = false;
         Detail::g_hookActive.store(false, std::memory_order_release);
         Detail::g_hookDev.store(nullptr, std::memory_order_release);
         Detail::g_hookPortPath.store((int)WaveMatrix::Path::None, std::memory_order_relaxed);
@@ -771,6 +763,7 @@ public:
             if (fg_.setEnabled) fg_.setEnabled(fgCtx_, 0);
             if (fg_.destroy) {
                 const xefg_swapchain_result_t r = fg_.destroy(fgCtx_);
+                destroyed = r == XEFG_SWAPCHAIN_RESULT_SUCCESS;
                 if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                     EmitLog("XeFG: xefgSwapChainDestroy 返回 %d", (int)r);
                 }
@@ -778,6 +771,7 @@ public:
             fgCtx_ = nullptr;
         }
         appSc_.Reset();
+        if (destroyed && drainedDevice) NetworkPort::Release(drainedDevice);
         if (xellCtx_) {
             if (xell_.destroyContext) xell_.destroyContext(xellCtx_);
             xellCtx_ = nullptr;
@@ -820,7 +814,14 @@ public:
         }
         const auto tm = Timing::Get();
         const char* schedTag = OfficialSchedulerAwake() ? "官方发牌器已唤醒" : "官方默认调度";
-        const char* accelTag = nvidiaBypass_ ? "N卡原生"
+        const bool portActive = activeWmPath_ != WaveMatrix::Path::None &&
+            Plugin::options.networkPort.load(std::memory_order_relaxed) &&
+            Detail::g_hookActive.load(std::memory_order_acquire) && NetworkPort::Active(activeWmPath_);
+        const char* accelTag = nvidiaWorker_
+            ? (!portActive ? "N卡原版着色器" : activeWmPath_ == WaveMatrix::Path::LinAlg
+                ? "N卡LinAlg矩阵+核移植" : "N卡INT8点积+核移植")
+            : activeWmPath_ == WaveMatrix::Path::DotProduct
+                ? (portActive ? "INT8点积+核移植" : "原版着色器（点积未生效）")
             : (activeWmPath_ == WaveMatrix::Path::AmdIntrinsics
                    ? (Plugin::options.networkPort.load(std::memory_order_relaxed) ? "AMD波矩阵+核移植" : "AMD波矩阵")
                    : (activeWmPath_ == WaveMatrix::Path::LinAlg ? "LinAlg矩阵" : "原版着色器"));
@@ -1015,19 +1016,24 @@ private:
     }
 
     WaveMatrix::Path PickWaveMatrixPath() const {
-        if (nvidiaBypass_) return WaveMatrix::Path::None;
         const bool hasAmd = (Plugin::amdIntrinsics.load(std::memory_order_relaxed) == Plugin::Xmx::Supported);
         const bool hasLin = (Plugin::linAlg.load(std::memory_order_relaxed) == Plugin::Xmx::Supported);
         const auto picked = Plugin::ForApi(Plugin::options.waveMatrices.load(std::memory_order_relaxed), false);
+        if (nvidiaWorker_) {
+            // NetworkPort toggles live. K32 and dot products never replace standalone XeFG shaders.
+            if (picked == Plugin::WaveMatrices::Off || picked == Plugin::WaveMatrices::AmdIntrinsics)
+                return WaveMatrix::Path::None;
+            return WaveMatrix::NvidiaPath(hasLin ? WaveMatrix::LinAlg() : WaveMatrix::LinAlgShape::None,
+                                          dotSupport_.dots, picked == Plugin::WaveMatrices::Auto);
+        }
         switch (picked) {
         case Plugin::WaveMatrices::Off: return WaveMatrix::Path::None;
         case Plugin::WaveMatrices::AmdIntrinsics: return hasAmd ? WaveMatrix::Path::AmdIntrinsics : WaveMatrix::Path::None;
         case Plugin::WaveMatrices::LinAlg: return hasLin ? WaveMatrix::Path::LinAlg : WaveMatrix::Path::None;
         case Plugin::WaveMatrices::Auto:
         default:
-            if (hasAmd) return WaveMatrix::Path::AmdIntrinsics;
-            if (hasLin) return WaveMatrix::Path::LinAlg;
-            return WaveMatrix::Path::None;
+            return WaveMatrix::AutoPath({hasAmd, hasLin, dotSupport_},
+                                        Plugin::options.networkPort.load(std::memory_order_relaxed));
         }
     }
 
@@ -1051,7 +1057,8 @@ private:
 
     std::atomic<StatusCode> status_{StatusCode::Idle};
     bool enabled_ = false;
-    bool nvidiaBypass_ = false;
+    WaveMatrix::DotSupport dotSupport_{};
+    bool nvidiaWorker_ = false;
     bool invertedDepth_ = false;
     bool lastDebugLines_ = false;
     WaveMatrix::Path activeWmPath_ = WaveMatrix::Path::None;

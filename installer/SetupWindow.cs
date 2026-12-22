@@ -16,6 +16,8 @@ namespace RadeonInstaller
         [STAThread]
         static int Main(string[] args)
         {
+            AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+            AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             if (args.Length == 2 && args[0] == "--verify")
@@ -58,11 +60,12 @@ namespace RadeonInstaller
         readonly Label credits = LabelText(
             "组件来源、作者与仓库：\r\n" +
             "• 2RadeonNR 与本安装器：kagennotsuki（https://github.com/kagennotsuki/2RadeonNR · PolyForm Noncommercial 1.0.0）\r\n" +
-            "• 跨卡 NR 核心上游：mochizuki0323 / DLSSNR-AMD 0.1.0-hotfix（https://gitlab.com/mochizuki0323/DLSSNR-AMD）\r\n" +
-            "• XeFG 帧生成加速与发牌器参考：FakeMichau / dlssg-to-xefg · Coldwood1026 / OptiScalerDp4aUnlock（GPL-3.0）\r\n" +
+            "• 跨卡 NR 核心上游：mochizuki0323 / DLSSNR-AMD 0.1.1-alpha-hotfix + TheAutomatic v0.1.1m4（D3D12 直通 / Tiled SRD / 多层叠层）\r\n" +
+            "• 相机滤镜上游：D-PhoebeFOX / CameraFilters v4.1.2（https://github.com/D-PhoebeFOX/CameraFilters）\r\n" +
+            "• XeFG 帧生成加速与发牌器参考：FakeMichau / dlssg-to-xefg（b17/b18/b20/b22）· Coldwood1026 / OptiScalerDp4aUnlock（GPL-3.0）\r\n" +
             "• N 卡副卡转发器参考：janblade / OptiScaler-F5-DLSSNR-Multipass（离线包不含任何 NVIDIA 专有权重）\r\n" +
-            "• 普通 DX12（OptiScaler + OpenRR）与权重转换工具：RedOtter（原 TheAutomatic，https://github.com/TheAutomatic/dlss-5-amd-project）\r\n" +
-            "• RE 引擎（OptiScaler 0.7.1-opennr + OpenRR 0.1.8）：OpenNR（zmodelerlover / MatheusFerreiraS） · REFramework：praydog"
+            "• 普通 DX12（OptiScaler 10.0.0-dev + OtterRR 2.0.1 含 RDNA3 全档适配）与权重转换工具：RedOtter 2.3.3（TheAutomatic）\r\n" +
+            "• RE 引擎（OptiScaler 0.7.2-opennr + OpenRR 0.2.0）：OpenNR（zmodelerlover / MatheusFerreiraS） · REFramework：praydog"
         );
         readonly ComboBox gameRoute = Combo("游戏接口");
         readonly ComboBox proxySelect = Combo("代理 DLL");
@@ -302,7 +305,7 @@ namespace RadeonInstaller
             proxySelect.SelectedIndex = 0;
             optiSource.Items.AddRange(new object[] {
                 "RedOtter（其他游戏选此项 · 10.0.0-dev）",
-                "OpenNR（RE 引擎选此项 · 0.7.1-opennr）"
+                "OpenNR（RE 引擎选此项 · 0.7.2-opennr）"
             });
             optiSource.SelectedIndex = 0;
             model.Items.AddRange(ModelLabels);
@@ -494,7 +497,7 @@ namespace RadeonInstaller
                     notes.Add("提示：当前按常规接口部署，建议将「OptiScaler」选为 RedOtter（仅 RE 引擎推荐 OpenNR）。");
                 else
                     notes.Add(optiSource.SelectedIndex == 1
-                        ? "OptiScaler：OpenNR（0.7.1-opennr · RE 引擎推荐；其他游戏建议选 RedOtter）。"
+                        ? "OptiScaler：OpenNR（0.7.2-opennr · RE 引擎推荐；其他游戏建议选 RedOtter）。"
                         : "OptiScaler：RedOtter（10.0.0-dev · 非 RE 引擎推荐；RE 引擎建议选 OpenNR）。");
 
                 if (invalidVkRr)
@@ -504,11 +507,11 @@ namespace RadeonInstaller
                 }
                 else if (installOpenRr)
                 {
-                    DlssdReport dr = DlssdReport.Inspect(game, dlssdPath.Text);
+                    DlssdReport dr = DlssdReport.Inspect(game, dlssdPath.Text, optiSource.SelectedIndex == 1 && installer.HasOpenRr020);
                     dlssdReady = dr.Ready;
                     if (!dr.Ready) notes.Add(dr.Error);
                     else notes.Add(dr.FromGameDir
-                        ? "OpenRR：游戏目录已具备 nvngx_dlssd.dll (" + dr.Version + ")。"
+                        ? "OpenRR：已选 " + dr.SourcePath + " (" + dr.Version + ")。"
                         : "OpenRR：已选择 nvngx_dlssd.dll (" + dr.Version + ")，安装时将写入游戏目录。");
                 }
                 if (!installNr)
@@ -561,11 +564,12 @@ namespace RadeonInstaller
                         else
                         {
                             string verPart = string.IsNullOrEmpty(nrNv.Version) ? "" : " (" + nrNv.Version + ")";
+                            string kindPart = nrNv.IsOfficialStock ? "【官方原版 · 仅 50 系】" : "【跨代兼容版 · 20/30/40/50 系】";
                             notes.Add(nrNv.FromGameDir
-                                ? "N 卡副卡后端（实验）：游戏目录已具备 2radeonnr-nvidia\\nvngx_dlssnr.dll" + verPart + "，将写入 Backend=Auto（升级保留已有配置）。"
+                                ? "N 卡副卡后端（实验）：游戏目录已具备 2radeonnr-nvidia\\nvngx_dlssnr.dll" + verPart + kindPart + "，将写入 Backend=Auto（升级保留已有配置）。"
                                 : nrNv.ReusedWeightDll
-                                    ? "N 卡副卡后端（实验）：已自动复用上方 nvngx_dlssnr.dll" + verPart + "（RTX 20/30/40 系如需跨代兼容版，可点「选 N卡 DLL…」单独指定）。"
-                                    : "N 卡副卡后端（实验）：已选择 nvngx_dlssnr.dll" + verPart + "，安装时将与转发器一并部署至 2radeonnr-nvidia\\。");
+                                    ? "N 卡副卡后端（实验）：已自动复用上方 nvngx_dlssnr.dll" + verPart + kindPart + "（如需单独指定，可点「选 N卡 DLL…」）。"
+                                    : "N 卡副卡后端（实验）：已选择 nvngx_dlssnr.dll" + verPart + kindPart + "，安装时将与转发器一并部署至 2radeonnr-nvidia\\。");
                         }
                     }
                 }
@@ -863,7 +867,7 @@ namespace RadeonInstaller
         {
             using (var picker = new OpenFileDialog
             {
-                Title = "选择 OpenRR 运行库 nvngx_dlssd.dll（需要 310.9.1 或更高版本）",
+                Title = "选择 OpenRR 运行库 nvngx_dlssd.dll（" + DlssdReport.Requirement(optiSource.SelectedIndex == 1 && installer.HasOpenRr020) + "）",
                 Filter = "nvngx_dlssd.dll|nvngx_dlssd.dll|DLL 文件 (*.dll)|*.dll",
                 CheckFileExists = true
             })

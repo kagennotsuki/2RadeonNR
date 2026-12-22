@@ -21,6 +21,7 @@ $incs = @(
     $imgui,
     (Join-Path $imgui 'backends'),
     $src,
+    (Join-Path $src 'camera_filters'),
     (Join-Path $src 'xefg'),
     (Join-Path $src 'xefg\inc'),
     (Join-Path $minhook 'include')
@@ -38,6 +39,17 @@ $cppSrcs = @(
     (Join-Path $src 'optiscaler_adapter_on_core.cpp'),
     (Join-Path $src 'ngx_f18_backend.cpp'),
     (Join-Path $src 'ngx_nvidia_backend.cpp'),
+    (Join-Path $src 'camera_filters\auto_exposure.cpp'),
+    (Join-Path $src 'camera_filters\cfx_state.cpp'),
+    (Join-Path $src 'camera_filters\d3d12_worker_filter.cpp'),
+    (Join-Path $src 'camera_filters\histogram.cpp'),
+    (Join-Path $src 'camera_filters\i18n.cpp'),
+    (Join-Path $src 'camera_filters\luminance_readback.cpp'),
+    (Join-Path $src 'camera_filters\lut.cpp'),
+    (Join-Path $src 'camera_filters\perf_stats.cpp'),
+    (Join-Path $src 'camera_filters\preset_store.cpp'),
+    (Join-Path $src 'camera_filters\settings.cpp'),
+    (Join-Path $src 'camera_filters\shaders_hlsl.cpp'),
     (Join-Path $src 'xefg\XeFG.cpp'),
     (Join-Path $src 'xefg\XeFGLoader.cpp'),
     (Join-Path $src 'xefg\WaveMatrix.cpp'),
@@ -66,7 +78,8 @@ $cl = @(
     "/DEF:`"$defFile`"",
     "/IMPLIB:`"$Out\2radeonnr.lib`"",
     "/OUT:`"$Out\2radeonnr.asi`"",
-    '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib psapi.lib',
+    '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib psapi.lib delayimp.lib',
+    '/DELAYLOAD:d3d12.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:dcomp.dll /DELAYLOAD:D3DCOMPILER_47.dll',
     'kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib'
 ) -join ' '
 

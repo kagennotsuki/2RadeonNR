@@ -29,7 +29,7 @@ namespace NetworkPort
 	// The replacement's pipeline couldn't be created, XeFG's shader runs: flows aren't scaled from now on
 	void ReplacementFailed();
 
-	// XeFG records into list between Begin and End on this thread; path: the wave matrices the port's kernels use,
+	// XeFG records into list between Begin and End on this thread; path: the wave matrices or dot products the port's kernels use,
 	// None records XeFG's own dispatches. time: the generated frame's interpolation time when it isn't one of those
 	// XeFG's 2X to 4X use, 0 when it is. XeFG's flow nets are only accurate at those, so for any other time they run
 	// at 0.5 and the flow upsample scales their flows to it. DLSSG_TO_XEFG_FLOW_TIME=0 gives them the frame's time
@@ -62,4 +62,7 @@ namespace NetworkPort
 	};
 
 	KernelProgress Progress();
+	// True once all three parts actually recorded kernels for this path.
+	bool Active(WaveMatrix::Path path);
+	inline bool DotActive() { return Active(WaveMatrix::Path::DotProduct); }
 } // namespace NetworkPort

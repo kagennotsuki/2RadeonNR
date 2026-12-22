@@ -85,6 +85,16 @@ inline constexpr Key keys[] = {
     {"NRMVecScaleY", kFloat, 3, -2.0f, 2.0f, 1.0f, "Guides", "运动矢量 Y 倍率", "NRMVecScaleY：微调垂直方向运动矢量的缩放系数。", nullptr},
     {"NRPresentFrames", kUint, 0, 0.0f, 1.0f, 0.0f, "Guides", "Present 执行时机", "NRPresentFrames：OptiScaler 路线在 Present 阶段按插帧倍率缩放 MV 每帧运行，或仅在每个游戏帧后的首次 Present 运行。", "每次 Present\0每游戏帧首次 Present\0"},
     {"NRPresentFgSource", kUint, 0, 0.0f, 2.0f, 0.0f, "Guides", "帧生成倍率来源", "NRPresentFgSource：OptiScaler 路线判断帧生成倍率的方式：「自动」优先读取 DLSSG 多帧计数并回退稳定计时。", "自动\0稳定计时\0旧版计时\0"},
+    {"NRSpatialCompression", kBool, 0, 0.0f, 0.0f, 0.0f, "Peripheral compression", "周边压缩", "中心区域保留完整采样密度，压缩外围以减少推理开销。", nullptr},
+    {"NRSpatialCenterX", kFloat, 1, 1.0f, 99.0f, 80.0f, "Peripheral compression", "中心宽度 (%)", "保留完整采样密度的中心区域宽度。", nullptr},
+    {"NRSpatialCenterY", kFloat, 1, 1.0f, 99.0f, 80.0f, "Peripheral compression", "中心高度 (%)", "保留完整采样密度的中心区域高度。", nullptr},
+    {"NRSpatialWorkX", kFloat, 1, 25.0f, 100.0f, 90.0f, "Peripheral compression", "工作宽度 (%)", "压缩后处理宽度占原图的百分比。", nullptr},
+    {"NRSpatialWorkY", kFloat, 1, 25.0f, 100.0f, 90.0f, "Peripheral compression", "工作高度 (%)", "压缩后处理高度占原图的百分比。", nullptr},
+    {"NRSpatialOffsetX", kFloat, 1, -50.0f, 50.0f, 0.0f, "Peripheral compression", "中心水平偏移 (%)", "左右移动中心区域。", nullptr},
+    {"NRSpatialOffsetY", kFloat, 1, -50.0f, 50.0f, 0.0f, "Peripheral compression", "中心垂直偏移 (%)", "上下移动中心区域。", nullptr},
+    {"NRSpatialShiftX", kFloat, 1, -50.0f, 50.0f, 0.0f, "Peripheral compression", "边缘水平分配 (%)", "调整左右两侧的压缩分配。", nullptr},
+    {"NRSpatialShiftY", kFloat, 1, -50.0f, 50.0f, 0.0f, "Peripheral compression", "边缘垂直分配 (%)", "调整上下两侧的压缩分配。", nullptr},
+    {"NRSpatialUpsample", kUint, 0, 0.0f, 1.0f, 0.0f, "Peripheral compression", "放大方式", "边缘感知可减少跨边缘混合。双线性会平滑过渡。启用周边压缩后，此项取代常规放大选项。", "边缘感知\0双线性\0"},
 };
 
 inline constexpr std::size_t firstRenoDx = 10;
@@ -151,5 +161,25 @@ struct HdrPayload {
     float         exposureScale = 1.0f;
     void*         exposureResource = nullptr;
     std::uint32_t exposureState = 0;
+};
+
+inline constexpr std::uint32_t kLayerExtraVersion = 1u;
+struct LayerExtra {
+    std::uint32_t size = sizeof(LayerExtra);
+    std::uint32_t version = kLayerExtraVersion;
+    std::int32_t  layerNumber = 0;      // 1..4 (upstream CallLayer), 0 = outside chain
+    std::int32_t  network = -1;         // -1 = [Global], 0..3 = nr::NetworkChoice (upstream CallNetwork)
+    std::uint32_t passesMode = 1u;      // 0 = Legacy (传统真实多趟), 1 = Fast (快速叠层)
+    std::uint32_t legacyPasses = 1u;    // 1..30 (clamped to 4 unless unlockPasses != 0)
+    std::uint32_t unlockPasses = 0u;    // NRUnlockPasses / UnlockPasses
+    std::uint32_t passFollow[3] = {1u, 1u, 1u};
+    float         passIntensity[3] = {1.0f, 1.0f, 1.0f};
+    std::uint32_t passStyle[3] = {0u, 0u, 0u};
+    float         passLocalTone[3] = {1.0f, 1.0f, 1.0f};
+    float         passLocalStruct[3] = {1.0f, 1.0f, 1.0f};
+    float         passSkinStruct[3] = {-1.0f, -1.0f, -1.0f};
+    std::uint32_t passAutoMask[3] = {0u, 0u, 0u};
+    std::uint32_t debugView = 0u;       // 0=off, 1=network input, 2=network output, 3=delta x20
+    std::uint32_t showSkinMask = 0u;    // wilsjo2 show_skin_mask
 };
 } // namespace NrProcessing

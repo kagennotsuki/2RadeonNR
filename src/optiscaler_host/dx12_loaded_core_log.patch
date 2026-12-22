@@ -1,0 +1,24 @@
+--- a/OptiScaler/hooks/D3D12_Hooks.cpp
++++ b/OptiScaler/hooks/D3D12_Hooks.cpp
+@@ -1457,6 +1457,21 @@
+     _creatingD3D12Device = false;
+ 
+     LOG_DEBUG("o_D3D12CreateDevice result: {:X}", (UINT) result);
++    if (result == S_OK && ppDevice && *ppDevice)
++    {
++        static std::once_flag loggedCore;
++        std::call_once(loggedCore, [] {
++            wchar_t path[2048] {};
++            auto module = GetModuleHandleW(L"D3D12Core.dll");
++            DWORD len = module ? GetModuleFileNameW(module, path, 2048) : 0;
++            version_t v {};
++            if (len && len < 2048 && Util::GetFileVersion(path, &v, nullptr))
++                LOG_INFO("2RadeonNR loaded D3D12Core version={}.{}", v.major, v.minor);
++            else
++                LOG_WARN("2RadeonNR loaded D3D12Core version unavailable");
++        });
++    }
++
+ 
+     // Devices created while detecting GPUs are probes, not the game's
+     const bool detectingGpus = IdentifyGpu::isDetecting();

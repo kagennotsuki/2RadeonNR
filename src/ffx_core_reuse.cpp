@@ -13,6 +13,7 @@
 // 残差处理参考 AMDNR：限幅 0.2 / 边缘保护 0.6 / 输出平滑 0.8
 
 #include <windows.h>
+#include "nr_r3_trace.h"
 #include <dxgi1_6.h>
 #include <dxcore.h>
 #include <d3d12.h>
@@ -52,6 +53,15 @@
 #include "nr_input_capture.h"
 #include "nr_d3d12_direct_state.h"
 #include "wm_probe_common.h"
+#include "camera_filters/filter.h"
+#include "camera_filters/histogram.h"
+#include "camera_filters/perf_stats.h"
+#include "camera_filters/preset_store.h"
+#include "camera_filters/presets.h"
+#include "camera_filters/settings.h"
+#include "camera_filters/logg.h"
+#include "camera_filters/version.h"
+#include "camera_filters/d3d12_worker_filter.h"
 #include "../third_party/optiscaler-plugin-sdk/optiscaler_plugin.h"
 
 using Microsoft::WRL::ComPtr;
@@ -691,9 +701,17 @@ static const UINT kSrvRrGuides  = kSrvA2Dep + 1u;     // four descriptors per Pr
 // ---------------- backend select: NGX feature 18 ----------------
 // Only when xess_proxy.backend.txt says "ngx". Missing file or anything else = today's behaviour.
 // The backend itself lives in ngx_f18_backend.cpp (load + hand over textures + Evaluate).
+#include "nr_backend_config.h"
 #include "nr_core_extensions.h"
+#include "nr_multilayer_inspect.h"
 extern "C" void NgxNativeControls(float,unsigned,float,float,float,bool);
 extern "C" bool NgxBackendLoad(ID3D12Device* dev, bool amdRender);
+extern "C" bool NgxBackendWorkerDirect();
+extern "C" void NgxBackendBindWorker(ID3D12CommandQueue*, ID3D12GraphicsCommandList*);
+extern "C" void NgxNvWillSubmit(ID3D12Fence*,UINT64);
+extern "C" void NgxNvNativeSize(unsigned,unsigned);
+extern "C" void NgxBackendListOpened(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*);
+extern "C" void NgxBackendSubmitted(ID3D12CommandQueue*, ID3D12GraphicsCommandList*);
 extern "C" bool NgxBackendEnsure(ID3D12GraphicsCommandList* cl, unsigned w, unsigned h,
                                  DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM, unsigned slotCount = 1u);
 extern "C" bool NgxBackendEval(ID3D12GraphicsCommandList* cl, ID3D12Resource* color, ID3D12Resource* mv,
@@ -766,6 +784,7 @@ static bool           g_queueHookCfgExplicitOff = false;
 static std::atomic<bool> g_c4HandoffSeen{false};
 // ---------------- worker ----------------
 enum NgxBatch { NgxEval, NgxReadback, NgxCompose, NgxBatchCount };
+static UINT g_outW = 0, g_outH = 0;
 static constexpr DWORD kWorkerWaitMs = 300;
 struct Worker {
     std::thread th; std::mutex m; std::condition_variable cv; std::condition_variable cvOut;
@@ -987,7 +1006,10 @@ static bool ResetNgxBatch(Worker& W, NgxBatch batch, const char* phase) {
     W.cl = sub.cl;
     g_tlAllocResetHr = sub.al->Reset();
     g_tlResetHr = SUCCEEDED(g_tlAllocResetHr) ? W.cl->Reset(sub.al.Get(), nullptr) : E_PENDING;
-    if (SUCCEEDED(g_tlResetHr)) return true;
+    if (SUCCEEDED(g_tlResetHr)) {
+        if (batch == NgxEval) NgxBackendListOpened(W.cl.Get(), sub.al.Get());
+        return true;
+    }
     BtTrace("WORKER_RESET_SKIP", g_tlFrame, phase,
             "iter=%ld allocator_reset_hr=0x%08lX reset_hr=0x%08lX",
             g_tlIter, (unsigned long)g_tlAllocResetHr, (unsigned long)g_tlResetHr);
@@ -996,8 +1018,10 @@ static bool ResetNgxBatch(Worker& W, NgxBatch batch, const char* phase) {
 
 static bool SubmitNgxBatch(Worker& W, NgxBatch batch, const char* phase) {
     BtWorkerExec(phase);
+    if (NrBackend::nvidia()) NgxNvWillSubmit(W.fe.Get(),W.fv+1);
     ID3D12CommandList* lists[] = { W.cl.Get() };
     W.q->ExecuteCommandLists(1, lists);
+    if (batch == NgxEval) NgxBackendSubmitted(W.q.Get(), W.cl.Get());
     if (FAILED(SignalW())) {
         BtWaitEnd(W, W.fv, false);
         return false;
@@ -1079,10 +1103,9 @@ static bool WorkerAllocNetResources() {
     return true;
 }
 
-#include "nr_backend_config.h"
 #include "nr_nv_model.h"
 #include "nr_gpu_timing.h"
-extern "C" void NgxRetireNvModel();
+extern "C" bool NgxRetireNvModel();
 static constexpr UINT kWorkerAmdVendor = 0x1002;
 static constexpr UINT kWorkerNvidiaVendor = 0x10DE;
 
@@ -1163,6 +1186,7 @@ static bool WorkerInit(ID3D12Device* gameDev) {
             return false;
         }
     }
+    NgxBackendBindWorker(W.q.Get(), W.ngx[NgxEval].cl.Get());
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (FAILED(W.dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
                                   IID_PPV_ARGS(W.fe.GetAddressOf())))) return false;
@@ -1181,6 +1205,94 @@ static bool WorkerInit(ID3D12Device* gameDev) {
 static constexpr bool g_bformOn = true;
 static constexpr int  kBCompSlots = 6;   // 6 槽环形池：WorkerMain 与官方 XeFG 呈交线程零拷贝接力
 static std::atomic<int> g_xefgMult{0};   // 0=关(1x), 2..6=官方 XeFG 多倍帧生成（默认关）
+static std::atomic<bool> g_nrBypass{false}; // true=NR 环节直通（副卡跳过网络计算，省去 NR 开销，可开 XeFG）
+static constexpr int kMaxNrStackLayers = NrMultiLayer::kMaxLayers; // 真实叠加多层 NR 最大层数（每层独立句柄与历史态）
+static std::atomic<int> g_nrStackCount{1};  // 1=单层(默认), 2..4=真实串行叠加 2..4 层 NR
+static std::mutex g_nrStackMutex;
+static std::array<TwoRadeonNrLayerControls, kMaxNrStackLayers> g_nrStackLayers = {{
+    { 1.0f, 0u, 1.0f, 1.0f, -1.0f, 0u },
+    { 1.0f, 0u, 0.0f, 1.0f, -1.0f, 0u },
+    { 1.0f, 0u, 0.0f, 1.0f, -1.0f, 0u },
+    { 1.0f, 0u, 0.0f, 1.0f, -1.0f, 0u },
+}};
+
+static void SyncGlobalsToLayer0() {
+    const auto proc = CurrentProcessing();
+    std::array<FastMethodTuning, 3> ft{};
+    {
+        const std::lock_guard<std::mutex> lock(g_fastTuningMutex);
+        ft = g_fastTuning;
+    }
+    std::lock_guard<std::mutex> lk(NrMultiLayer::g_chain.mu);
+    auto& l0 = NrMultiLayer::g_chain.layers[0];
+    l0.ctrl.intensity = float(g_nrIntensity);
+    l0.ctrl.style = unsigned(std::clamp(int(g_nrStyle), 0, 2));
+    l0.ctrl.localTone = float(g_nrTone);
+    l0.ctrl.localStruct = float(g_nrStruct);
+    l0.ctrl.skinStruct = float(g_nrSkin);
+    l0.ctrl.useAutoMask = g_nrAutoMask ? 1u : 0u;
+    l0.preHistory = g_nrPreHistory.load(std::memory_order_relaxed);
+    l0.postHistory = g_nrPostHistory.load(std::memory_order_relaxed);
+    l0.newNoise = g_nrNewNoise.load(std::memory_order_relaxed);
+    l0.processing = proc;
+    l0.fastEnabled = g_fastOn;
+    l0.fastMethod = std::clamp(g_fastMethod, 0, 4);
+    l0.fastIlPasses = std::clamp(g_fastIlPasses, 2, 8);
+    l0.fastIlPreset = std::clamp(g_fastIlPreset.load(std::memory_order_relaxed), 1, 2);
+    l0.fastIlDepthDisocclusion = g_fastIlDepthDisocclusion.load(std::memory_order_relaxed);
+    l0.fastEditStrength = std::clamp(g_fastEditStrength, 0.0f, 4.0f);
+    for (int i = 0; i < 3; ++i) {
+        l0.fastPasses[i] = ft[i].passes;
+        l0.fastHaloLimit[i] = ft[i].haloLimit;
+        l0.fastFine[i] = ft[i].fine;
+    }
+    NrMultiLayer::g_chain.count = std::clamp(g_nrStackCount.load(std::memory_order_relaxed), 1, kMaxNrStackLayers);
+}
+
+static void SyncLayer0ToGlobals() {
+    NrMultiLayer::LayerConfig l0{};
+    int cnt = 1;
+    {
+        std::lock_guard<std::mutex> lk(NrMultiLayer::g_chain.mu);
+        l0 = NrMultiLayer::g_chain.layers[0];
+        cnt = std::clamp(NrMultiLayer::g_chain.count, 1, kMaxNrStackLayers);
+    }
+    g_nrStackCount.store(cnt, std::memory_order_relaxed);
+    g_nrIntensity = l0.ctrl.intensity;
+    g_nrStyle = int(std::clamp(l0.ctrl.style, 0u, 2u));
+    g_nrTone = l0.ctrl.localTone;
+    g_nrStruct = l0.ctrl.localStruct;
+    g_nrSkin = l0.ctrl.skinStruct;
+    g_nrAutoMask = l0.ctrl.useAutoMask != 0u;
+    g_nrPreHistory.store(l0.preHistory, std::memory_order_relaxed);
+    g_nrPostHistory.store(std::clamp(l0.postHistory, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_nrNewNoise.store(l0.newNoise, std::memory_order_relaxed);
+    SetProcessing(l0.processing);
+    g_fastOn = l0.fastEnabled;
+    g_fastMethod = std::clamp(l0.fastMethod, 0, 4);
+    g_fastIlPasses = std::clamp(l0.fastIlPasses, 2, 8);
+    g_fastIlPreset.store(std::clamp(l0.fastIlPreset, 1, 2), std::memory_order_relaxed);
+    g_fastIlDepthDisocclusion.store(l0.fastIlDepthDisocclusion, std::memory_order_relaxed);
+    g_fastEditStrength = std::clamp(l0.fastEditStrength, 0.0f, 4.0f);
+    {
+        const std::lock_guard<std::mutex> lock(g_fastTuningMutex);
+        for (int i = 0; i < 3; ++i) {
+            g_fastTuning[i].passes = l0.fastPasses[i];
+            g_fastTuning[i].haloLimit = l0.fastHaloLimit[i];
+            g_fastTuning[i].fine = l0.fastFine[i];
+        }
+    }
+    g_ctrlDirty = true;
+    NgxBackendSetControls(float(g_nrIntensity), unsigned(std::clamp(int(g_nrStyle), 0, 2)),
+                          float(g_nrTone), float(g_nrStruct), float(g_nrSkin), g_nrAutoMask ? 1u : 0u);
+}
+
+static std::array<TwoRadeonNrLayerControls, kMaxNrStackLayers> SnapshotNrStackLayers() {
+    std::lock_guard<std::mutex> lk(NrMultiLayer::g_chain.mu);
+    std::array<TwoRadeonNrLayerControls, kMaxNrStackLayers> out{};
+    for (int i = 0; i < kMaxNrStackLayers; ++i) out[i] = NrMultiLayer::g_chain.layers[i].ctrl;
+    return out;
+}
 static std::atomic<int>  g_xefgFpsCapMode{0};    // 原帧锁帧模式: 0=关闭, 1=自动锁帧(按喂帧连续性), 2=手动固定
 static std::atomic<int>  g_xefgFpsCapManual{30}; // 手动固定锁帧上限 (20..120 FPS)
 static std::atomic<int>  g_xefgLastMult{2};   // 上次开启的非 1x 补帧倍率（2..6，默认 2x）
@@ -1195,15 +1307,66 @@ static std::atomic<bool>  g_hudOn{false};      // 角落帧率/延迟浮层开�
 static std::atomic<bool>  g_hudDetail{false};  // 浮层信息量：false=精简, true=详细（PgDn 切换）
 static std::atomic<int>   g_hudCorner{0};      // 0=左上角(默认), 1=右上, 2=左下, 3=右下
 static std::atomic<float> g_hudScale{1.0f};    // 0.6..2.0
+static std::atomic<bool>  g_firstWarmupDone{false};  // 本局首次开启 NR 的暖机是否已完成
+static std::atomic<bool>  g_firstWarmupArmed{false}; // 本局是否已首次开启过 NR
+static std::mutex         g_warmupHudMutex;
+static TwoRadeonNrBuildProgress g_warmupSnap{};
+static ULONGLONG          g_warmupStartTick = 0;
+static ULONGLONG          g_warmupLastPollTick = 0;
+
+static void BformUpdateWarmupProgress(bool produced, bool forcePoll = false) {
+    if (g_firstWarmupDone.load(std::memory_order_acquire)) return;
+    if (produced) {
+        g_firstWarmupDone.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(g_warmupHudMutex);
+        g_warmupSnap = {};
+        return;
+    }
+    if (!g_nrOn) return;
+    g_firstWarmupArmed.store(true, std::memory_order_release);
+    const ULONGLONG now = GetTickCount64();
+    TwoRadeonNrBuildProgress queried{};
+    bool got = false;
+    {
+        std::lock_guard<std::mutex> lk(g_warmupHudMutex);
+        if (g_warmupStartTick == 0) g_warmupStartTick = now;
+        if (!forcePoll && g_warmupLastPollTick != 0 && (now - g_warmupLastPollTick) < 100ULL) return;
+        g_warmupLastPollTick = now;
+    }
+    got = NgxBackendGetBuildProgress(queried);
+    std::lock_guard<std::mutex> lk(g_warmupHudMutex);
+    if (g_firstWarmupDone.load(std::memory_order_acquire)) return;
+    if (got && queried.building) {
+        g_warmupSnap = queried;
+    } else if (!g_warmupSnap.building) {
+        g_warmupSnap.size = sizeof(g_warmupSnap);
+        g_warmupSnap.building = 1u;
+        g_warmupSnap.progress = 0.02f;
+        g_warmupSnap.seconds = float(now - g_warmupStartTick) / 1000.0f;
+        snprintf(g_warmupSnap.phase, sizeof(g_warmupSnap.phase), "starting, %.0f s", double(g_warmupSnap.seconds));
+    }
+}
+
+static bool BformWarmupHudVisible() {
+    return !g_firstWarmupDone.load(std::memory_order_acquire) &&
+           g_firstWarmupArmed.load(std::memory_order_acquire) &&
+           g_nrOn &&
+           !g_nrBypass.load(std::memory_order_relaxed);
+}
+
+static bool BformShouldDrawHud() {
+    return g_hudOn.load(std::memory_order_relaxed) || BformWarmupHudVisible();
+}
 static TwoRadeonHud::FpsCounter     g_hudInFps;
 static TwoRadeonHud::FpsCounter     g_hudOutFps;
 static TwoRadeonHud::LatencyTracker g_hudAddLat;
+static TwoRadeonHud::FgWaitTracker g_hudFgWait;
 static TwoRadeonHud::Overlay        g_bHudOverlay;
 static TwoRadeonHud::Overlay        g_aHudOverlay;
 static TwoRadeonHud::HudPayload     BformBuildHudPayload(bool bFormActive, int hdrMode,
                                                          UINT outWOverride = 0, UINT outHOverride = 0);
 static void BformXeFgStatusText(char* out, size_t cap);
-static void BformBpThreadDrain();
+static bool BformBpThreadDrain();
 static void BformBpThreadStop();
 static void BformXeFgShutdown();
 static bool BformBpThreadEnqueue(int slot, UINT64 composeFv, int mult);
@@ -1214,12 +1377,14 @@ static void BformToggleXeFgHotkey(int vk) {
     if (cur >= 2) {
         g_xefgLastMult.store(cur, std::memory_order_relaxed);
         g_xefgMult.store(0, std::memory_order_relaxed);
+        NrR3::log("xefg.request mult=%d",int(g_xefgMult.load()));
         Log("*** %s: XeFG 帧生成 关 (1x · 下次开启将恢复 %dx) ***",
             TwoRadeonNrKeyName(vk).c_str(), cur);
     } else {
         int target = BformNormalizeXeFgMult(g_xefgLastMult.load(std::memory_order_relaxed));
         if (target < 2) target = 2;
         g_xefgMult.store(target, std::memory_order_relaxed);
+        NrR3::log("xefg.request mult=%d",int(g_xefgMult.load()));
         Log("*** %s: XeFG 帧生成 开 (%dx) ***",
             TwoRadeonNrKeyName(vk).c_str(), target);
     }
@@ -1243,6 +1408,7 @@ static bool g_diagSkipNgxEval = false; // 离线分阶段排查 T3 用：保留�
 static int  g_diagForceFifo = -1;      // 离线 T7 取帧策略对照用：-1 默认，0 强制最新帧优先，1 强制 FIFO
 static bool BformBEnsureComp(ID3D12Device* dev);
 static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot = 0, bool rawUpstreamHdr = false);
+static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot = 0);
 static bool BformBEnsureUp(ID3D12Device* dev);
 static UINT g_diagCnt = 1;
 static ComPtr<ID3D12Resource> g_bUp4k[kBCompSlots], g_bTexC, g_bTexM[kBCompSlots], g_bTexD[kBCompSlots];
@@ -2263,6 +2429,7 @@ static ID3D12Resource* RecordDetailStability(Worker& W, ID3D12Resource* input, I
 
 static void QueueWorkerFrame(int frame, int slot) {
     std::lock_guard<std::mutex> lock(g_worker.m);
+    if (g_worker.pauseReq || g_netRebuilding.load() || g_hardFail) return;
     g_worker.inIndex = slot;
     g_worker.inFrame = frame;
     g_worker.f9Dispatch = frame;
@@ -2274,6 +2441,11 @@ static void WorkerMain() {
     Worker& W = g_worker;
     int lastCompSlot = kBCompSlots - 1;
     NrInputCapture::Recorder inputCapture(std::filesystem::path(ModuleDir()) / "dlssnr-amd-capture", Log);
+    NrMultiLayer::InspectGpu inspectGpu;
+    NrMultiLayer::PerLayerGpuTimer layerTimer;
+    cfx::WorkerD3D12Filter cameraFilter;
+    cfx::logg::SetSink([](const char* line) { Log("CameraFilters: %s", line); });
+    cfx::filter::EnsureInitialized();
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     g_vkOnWorkerThread = true;
     TraceLoggingRegister(VulkanXeFgTrace::provider);
@@ -2326,6 +2498,7 @@ static void WorkerMain() {
         if (W.quit) break;
         g_tlIter = InterlockedIncrement(&g_workerIter);
         g_tlFrame = frameId;
+        if(NrR3::enabled()){NrR3::localFrame=frameId;NrR3::worker.store(frameId);}
         g_tlPhase = "begin";
         BtTrace("WORKER_BEGIN", frameId, "begin",
                 "iter=%ld input_slot=%d b_on=%d stage=%d run_state=-1 starved=%d",
@@ -2348,6 +2521,7 @@ static void WorkerMain() {
                         NrHardFail("B HDR rebuild: GPU did not retire the old resources");
                         break;
                     }
+                    cameraFilter.Reset();
                     lastHdrRebuildGen = curHdrGen;
                 }
             }
@@ -2423,7 +2597,11 @@ static void WorkerMain() {
                         NrHardFail("NV model: prior submissions not drained");
                         break;
                     }
-                    NgxRetireNvModel();
+                    if (!NgxRetireNvModel()) {
+                        R28BReleaseUnused(r28s);
+                        NrHardFail("NV model: retirement queue unavailable");
+                        break;
+                    }
                     model.begin(ticket);
                     W.forceHistoryReset=true;
                     W.detHistValid=false;
@@ -2437,6 +2615,8 @@ static void WorkerMain() {
                 continue;
             }
             // ResetNgxBatch has already waited for the previous NgxEval fence.
+            layerTimer.CollectCompleted();
+            layerTimer.Ensure(W.dev.Get(), W.q.Get());
             auto& gpuTimer=NrGpuTiming::eval;
             const bool timeEval=g_hudOn.load(std::memory_order_relaxed);
             if(gpuTimer.collect(W.fe.Get()) && timeEval){
@@ -2471,9 +2651,13 @@ static void WorkerMain() {
                 g_tlDecodeWaitEnqueued = (need && W.xferFe) ? 1 : 0;
                 if (need && W.xferFe) W.q->Wait(W.xferFe.Get(), need);
             }
+            const bool nrBypass = g_nrBypass.load(std::memory_order_relaxed);
+            static bool s_lastNrBypass = false;
+            if (s_lastNrBypass && !nrBypass) W.forceHistoryReset = true;
+            s_lastNrBypass = nrBypass;
             decOk = BformBDecode(W.cl.Get(), decSlot, bSlot);
             if (decOk) g_hudInFps.Tick();
-            if (decOk && g_bTexC) {
+            if (!nrBypass && decOk && g_bTexC) {
                 ID3D12Resource* bDsDst = bUsePqNgx ? W.colorPq.Get() : (bUseFp16 ? W.colorFp16.Get() : W.color.Get());
                 D3D12_RESOURCE_STATES& bDsState = bUsePqNgx ? W.ngxColPqState : (bUseFp16 ? W.ngxColFp16State : W.ngxColState);
                 if (BformBDownsample(W.cl.Get(), bDsDst, bDsState, bRawUpstreamHdr)) {
@@ -2482,7 +2666,10 @@ static void WorkerMain() {
                 }
             }
             bMvOk = false;
-            {
+            if (nrBypass) {
+                bMvOk = decOk && (!r28Live || (decSlot >= 0 && decSlot < K && g_r28[decSlot].mvOk));
+                bDepOk = decOk && g_bTexD[bSlot] && (!r28Live || (decSlot >= 0 && decSlot < K && g_r28[decSlot].depOk));
+            } else {
                 bool mvOkSlot = !r28Live || (decSlot >= 0 && decSlot < K && g_r28[decSlot].mvOk);
                 if (!mvOkSlot) InterlockedIncrement(&g_r28CntMvOkZero);
                 if (bPrep && W.vel) {
@@ -2560,20 +2747,52 @@ static void WorkerMain() {
             const int depthMode = renoDx ? int(processing.values[NrProcessing::depthMode])
                 : g_nrDepthMode.load(std::memory_order_relaxed);
             const bool depInv = depthMode == 0 ? gameDepInv : depthMode == 2;
+            const int nrStackLayers = std::clamp(g_nrStackCount.load(std::memory_order_relaxed), 1, kMaxNrStackLayers);
+            static int s_lastNrStackLayers = 1;
+            if (s_lastNrStackLayers != nrStackLayers) {
+                W.forceHistoryReset = true;
+                s_lastNrStackLayers = nrStackLayers;
+            }
+            uint32_t layer0PassesMode = 1u;
+            unsigned nvTotalLegacySlots = 0u;
+            {
+                std::lock_guard<std::mutex> lk(NrMultiLayer::g_chain.mu);
+                layer0PassesMode = NrMultiLayer::g_chain.layers[0].passesMode;
+                if (nativeNv) {
+                    for (int i = 0; i < nrStackLayers; ++i) {
+                        const auto& L = NrMultiLayer::g_chain.layers[i];
+                        if (!NrMultiLayer::IsLayerEffectivelyEnabled(L, i)) continue;
+                        const unsigned lp = (L.passesMode == 0u)
+                            ? std::clamp(L.legacyPasses, 1u, L.unlockPasses ? 30u : 4u)
+                            : 1u;
+                        nvTotalLegacySlots += lp;
+                    }
+                }
+            }
             const FastPasses::Settings fastCfg = CurrentFastSettings();
-            const int fastEffWant = !upstreamProcessing && fastCfg.enabled ? FastPasses::EffectiveMethod(fastCfg, W.vel != nullptr) : -1;
+            const int fastEffWant = (!upstreamProcessing && nrStackLayers == 1 && layer0PassesMode == 1u && fastCfg.enabled)
+                ? FastPasses::EffectiveMethod(fastCfg, W.vel != nullptr) : -1;
             const bool fastWantActive = fastEffWant >= 0;
-            const unsigned wantSlots = (fastEffWant == FastPasses::kInterleaved)
-                                           ? (unsigned)std::clamp(fastCfg.ilPasses, 2, 8)
-                                           : 1u;
+            const unsigned wantSlots = nativeNv
+                ? std::clamp(
+                      (std::max)({nvTotalLegacySlots, unsigned(nrStackLayers),
+                                  (fastEffWant == FastPasses::kInterleaved)
+                                      ? unsigned(std::clamp(fastCfg.ilPasses, 2, 8)) : 1u}),
+                      1u, 32u)
+                : ((nrStackLayers > 1)
+                       ? unsigned(nrStackLayers)
+                       : ((fastEffWant == FastPasses::kInterleaved)
+                              ? (unsigned)std::clamp(fastCfg.ilPasses, 2, 8)
+                              : 1u));
             const bool usePqNgx = bPrep && bUsePqNgx && upstreamProcessing;
             const DXGI_FORMAT wantNgxFmt = usePqNgx ? DXGI_FORMAT_R10G10B10A2_UNORM
                 : ((useFp16Ngx || fastWantActive) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
-            bool canEnsure = !holdNoNew;
+            bool canEnsure = !holdNoNew && !nrBypass;
             if (canEnsure && NgxBackendActive() && NgxBackendFormat() != wantNgxFmt) {
                 const UINT64 lastUse = (std::max)(W.ngx[NgxReadback].lastFv, W.ngx[NgxCompose].lastFv);
                 canEnsure = WaitWFence(lastUse, kWorkerWaitMs);
             }
+            if (nativeNv) NgxNvNativeSize(g_outW,g_outH);
             const bool ensureOk = canEnsure && NgxBackendEnsure(W.cl.Get(), kNetW, kNetH, wantNgxFmt, wantSlots);
             if (W.ngxMvDimW != kNetW || W.ngxMvDimH != kNetH) {
                 W.ngxMvDimW = kNetW; W.ngxMvDimH = kNetH;
@@ -2590,7 +2809,7 @@ static void WorkerMain() {
                 }
             }
             AdapterFloat2 guideMvScale;
-            if (bPrep && bMvOk && decSlot >= 0 && decSlot < K) {
+            if ((bPrep || nrBypass) && bMvOk && decSlot >= 0 && decSlot < K) {
                 guideMvScale = r28Live ? g_r28[decSlot].guideMvScale
                                        : g_bLegacyGuideMvScale[decSlot].load(std::memory_order_relaxed);
             }
@@ -2616,7 +2835,12 @@ static void WorkerMain() {
             }
             const bool missingRequiredBMotion = bPrep && !bMvOk &&
                 (renoDx ? presentGuides == 1 : g_nrRequireBMotion.load(std::memory_order_relaxed));
-            const bool skipEval = holdNoNew || !bPrep || missingRequiredBMotion;
+            const bool skipEval = nrBypass || holdNoNew || !bPrep || missingRequiredBMotion;
+            if(NrR3::enabled()){
+                static thread_local int prevMask=-1;
+                int mask=(holdNoNew?1:0)|(!bPrep?2:0)|(missingRequiredBMotion?4:0);
+                if(mask!=prevMask){NrR3::log("worker.gate hold=%d prep=%d missingMotion=%d",int(holdNoNew),int(bPrep),int(missingRequiredBMotion));prevMask=mask;}
+            }
             static bool s_ppInit = false, s_prevPpMod = false;
             static int s_prevPpCurve = 0, s_prevPpExp = 0;
             static int s_prevHdrMode = -1, s_prevHdrCurve = -1, s_prevHdrExpSrc = -1, s_prevHistogram = -1;
@@ -2757,15 +2981,15 @@ static void WorkerMain() {
                                                        captureStart, captureNow);
                 }
             }
-            if (NrBackend::nvidia() && !skipEval && ensureOk) {
+            if ((NrBackend::nvidia() || NgxBackendWorkerDirect()) && !skipEval && ensureOk) {
                 // Native NR consumes shader-readable inputs, including the output of FastPre.
                 const auto srv=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 const auto colorState=ngxFeedIn!=ngxColorIn ? D3D12_RESOURCE_STATE_COMMON :
-                    (useFp16Ngx ? W.ngxColFp16State : W.ngxColState);
+                    (usePqNgx ? W.ngxColPqState : useFp16Ngx ? W.ngxColFp16State : W.ngxColState);
                 Barrier(W.cl.Get(),ngxFeedIn,colorState,srv);
                 if (ngxMvIn) Barrier(W.cl.Get(),ngxMvIn,W.ngxMvState,srv);
                 if (evalDepth) Barrier(W.cl.Get(),evalDepth,W.ngxDepState,srv);
-                NgxNativeControls(g_nrCtrlOn ? float(g_nrIntensity) : 1.f,
+                if (NrBackend::nvidia()) NgxNativeControls(g_nrCtrlOn ? float(g_nrIntensity) : 1.f,
                     g_nrCtrlOn ? unsigned(g_nrStyle) : 0u,g_nrCtrlOn ? float(g_nrTone) : 1.f,
                     g_nrCtrlOn ? float(g_nrStruct) : 1.f,g_nrCtrlOn ? float(g_nrSkin) : -1.f,g_nrCtrlOn && g_nrAutoMask);
             }
@@ -2788,11 +3012,273 @@ static void WorkerMain() {
                     if(!warned){Log("NR-GPU timestamps unavailable, continuing without timing");warned=true;}
                 }
             }
-            const bool evalOk = !skipEval && !g_diagSkipNgxEval && ensureOk && NgxBackendEval(
-                W.cl.Get(), ngxFeedIn, ngxMvIn, evalDepth, kNetW, kNetH, doNgxReset, depInv,
-                W.ngxMvX, W.ngxMvY, evalSlot, upstreamProcessing ? &processingFrame : nullptr,
-                useHdrPayload ? &hdrPayload : nullptr);
-            const bool produced = evalOk && NgxBackendProducedOutput();
+            bool evalOk = false;
+            bool produced = false;
+            if (!skipEval && !g_diagSkipNgxEval && ensureOk) {
+                std::array<NrMultiLayer::LayerConfig, kMaxNrStackLayers> chainSnap{};
+                NrMultiLayer::InspectConfig inspectSnap{};
+                {
+                    std::lock_guard<std::mutex> lk(NrMultiLayer::g_chain.mu);
+                    chainSnap = NrMultiLayer::g_chain.layers;
+                    inspectSnap = NrMultiLayer::g_chain.inspect;
+                }
+                // Keep Layer 0 synced with global controls in case legacy callers updated them
+                chainSnap[0].ctrl = {
+                    g_nrCtrlOn ? float(g_nrIntensity) : 1.0f,
+                    g_nrCtrlOn ? unsigned(std::clamp(int(g_nrStyle), 0, 2)) : 0u,
+                    g_nrCtrlOn ? float(g_nrTone) : 1.0f,
+                    g_nrCtrlOn ? float(g_nrStruct) : 1.0f,
+                    g_nrCtrlOn ? float(g_nrSkin) : -1.0f,
+                    (g_nrCtrlOn && g_nrAutoMask) ? 1u : 0u
+                };
+                chainSnap[0].preHistory = g_nrPreHistory.load(std::memory_order_relaxed);
+                chainSnap[0].postHistory = g_nrPostHistory.load(std::memory_order_relaxed);
+                chainSnap[0].newNoise = g_nrNewNoise.load(std::memory_order_relaxed);
+                chainSnap[0].processing = processing;
+
+                int activeLayers[kMaxNrStackLayers]{};
+                int activeCount = 0;
+                std::array<NrMultiLayer::LayerLiveStatus, kMaxNrStackLayers> liveSnap{};
+                for (int i = 0; i < kMaxNrStackLayers; ++i) {
+                    liveSnap[i].configured = (i < nrStackLayers);
+                    liveSnap[i].enabled = chainSnap[i].enabled;
+                    liveSnap[i].flipped = NrMultiLayer::IsLayerFlipped(i);
+                    liveSnap[i].processingMode = int(chainSnap[i].processing.mode);
+                    liveSnap[i].gpuMs = layerTimer.emaMs[i];
+                    if (i < nrStackLayers && NrMultiLayer::IsLayerEffectivelyEnabled(chainSnap[i], i)) {
+                        activeLayers[activeCount++] = i;
+                    }
+                }
+
+                const auto rawFeedColorState = ngxFeedIn != ngxColorIn ? D3D12_RESOURCE_STATE_COMMON :
+                    (usePqNgx ? W.ngxColPqState : useFp16Ngx ? W.ngxColFp16State : W.ngxColState);
+                const D3D12_RESOURCE_STATES feedInState = (NrBackend::nvidia() || NgxBackendWorkerDirect())
+                    ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    : rawFeedColorState;
+                const D3D12_RESOURCE_STATES outRestState = (NrBackend::nvidia() || NgxBackendWorkerDirect())
+                    ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    : D3D12_RESOURCE_STATE_COMMON;
+
+                if (activeCount == 0) {
+                    // All layers toggled off: passthrough input directly to output texture A so overlay stays live.
+                    ID3D12Resource* outA = NgxBackendPrimaryOutput();
+                    if (outA && ngxFeedIn) {
+                        NrMultiLayer::InspectGpu::Transition(W.cl.Get(), ngxFeedIn, feedInState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        NrMultiLayer::InspectGpu::Transition(W.cl.Get(), outA, outRestState, D3D12_RESOURCE_STATE_COPY_DEST);
+                        W.cl->CopyResource(outA, ngxFeedIn);
+                        NrMultiLayer::InspectGpu::Transition(W.cl.Get(), outA, D3D12_RESOURCE_STATE_COPY_DEST, outRestState);
+                        NrMultiLayer::InspectGpu::Transition(W.cl.Get(), ngxFeedIn, D3D12_RESOURCE_STATE_COPY_SOURCE, feedInState);
+                        NgxBackendSetLastOutput(outA);
+                        evalOk = true;
+                        produced = true;
+                    }
+                } else {
+                    // Exact upstream inspect_span (nr_asi_main.cpp:1000-1011)
+                    int inspectFirst = -1, inspectLast = -1;
+                    if (inspectSnap.compare != 0u || !inspectSnap.applyModel) {
+                        if (inspectSnap.layer == 0) {
+                            inspectFirst = 0;
+                            inspectLast = activeCount - 1;
+                        } else {
+                            for (int p = 0; p < activeCount; ++p) {
+                                if (activeLayers[p] + 1 == inspectSnap.layer) {
+                                    inspectFirst = inspectLast = p;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    ID3D12Resource* outA = NgxBackendPrimaryOutput();
+                    const bool needPingPong = (activeCount > 1) || (nativeNv && wantSlots > 1u);
+                    ID3D12Resource* outB = needPingPong ? NgxBackendEnsureAltOutput() : nullptr;
+                    ID3D12Resource* prevOut = nullptr;
+                    unsigned nvSlotCursor = 0u;
+                    bool chainOk = true;
+                    bool chainProduced = true;
+
+                    for (int pos = 0; pos < activeCount; ++pos) {
+                        const int li = activeLayers[pos];
+                        const auto& lc = chainSnap[li];
+                        ID3D12Resource* curIn = (pos == 0) ? ngxFeedIn : prevOut;
+                        const D3D12_RESOURCE_STATES curInState = (pos == 0) ? feedInState : outRestState;
+                        ID3D12Resource* nextOut = (curIn == outA && outB) ? outB : outA;
+                        if (!curIn || !nextOut) { chainOk = false; chainProduced = false; break; }
+
+                        // Exact upstream hold_frame (nr_asi_main.cpp:1066-1103)
+                        bool layerReset = doNgxReset;
+                        const bool holdTargeted = (inspectSnap.layer == 0 && pos == 0) ||
+                                                  (inspectSnap.layer > 0 && (li + 1) == inspectSnap.layer);
+                        if (holdTargeted) {
+                            if (inspectGpu.ApplyHold(W.dev.Get(), W.cl.Get(), inspectSnap, li + 1, curIn, curInState))
+                                layerReset = true;
+                        } else if (!inspectSnap.hold && inspectGpu.held) {
+                            if (inspectGpu.ApplyHold(W.dev.Get(), W.cl.Get(), inspectSnap, 0, curIn, curInState))
+                                layerReset = true;
+                        }
+
+                        // Before-snapshot for [Inspect] Compare / ApplyModel=0
+                        if (pos == inspectFirst) {
+                            inspectGpu.CopySnapshot(W.dev.Get(), W.cl.Get(),
+                                                    inspectGpu.offTex, inspectGpu.offState, curIn, curInState);
+                        }
+
+                        const unsigned nvPassCount = (nativeNv && lc.passesMode == 0u)
+                            ? std::clamp(lc.legacyPasses, 1u, lc.unlockPasses ? 30u : 4u)
+                            : 1u;
+                        const NrProcessing::LayerExtra layerExtra = NrMultiLayer::BuildLayerExtra(lc, li, inspectSnap);
+                        bool layerOk = true;
+                        bool layerProduced = true;
+                        ID3D12Resource* layerFinalOut = nextOut;
+
+                        if (nativeNv && nvPassCount > 1u) {
+                            // Upstream wilsjo2/RenoDX Legacy Passes loop for NVIDIA backend:
+                            // each pass owns an independent nvSlots[k] instance and alternates outA / outB.
+                            ID3D12Resource* passIn = curIn;
+                            bool passInIsOutTex = (pos > 0);
+                            layerTimer.BeginLayer(W.cl.Get(), li);
+                            for (unsigned p = 0; p < nvPassCount; ++p) {
+                                ID3D12Resource* passOut = (passIn == outA && outB) ? outB : outA;
+                                TwoRadeonNrLayerControls passCtrl = lc.ctrl;
+                                if (p > 0u) {
+                                    const unsigned idx = (p <= 3u) ? (p - 1u) : 2u;
+                                    if (lc.passFollow[idx]) {
+                                        passCtrl = lc.ctrl;
+                                        passCtrl.localTone = 0.0f; // upstream PassTuning: avoid repeated local tone washout
+                                    } else {
+                                        passCtrl = lc.passCtrl[idx];
+                                    }
+                                }
+                                if (passInIsOutTex) {
+                                    Barrier(W.cl.Get(), passIn, outRestState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                }
+                                const unsigned passSlot = (nvSlotCursor < 32u) ? nvSlotCursor : 31u;
+                                if (nvSlotCursor < 32u) ++nvSlotCursor;
+                                NgxBackendSetLayerOverride(&passCtrl, passOut, &layerExtra, lc.network);
+                                const bool pOk = NgxBackendEval(
+                                    W.cl.Get(), passIn, ngxMvIn, evalDepth, kNetW, kNetH, layerReset, depInv,
+                                    W.ngxMvX, W.ngxMvY, passSlot, nullptr, nullptr);
+                                const bool pProd = pOk && NgxBackendProducedOutput();
+                                if (passInIsOutTex) {
+                                    Barrier(W.cl.Get(), passIn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, outRestState);
+                                }
+                                if (!pOk || !pProd) {
+                                    layerOk = pOk;
+                                    layerProduced = false;
+                                    break;
+                                }
+                                passIn = passOut;
+                                passInIsOutTex = true;
+                                layerFinalOut = passOut;
+                            }
+                            layerTimer.EndLayer(W.cl.Get(), li);
+                        } else {
+                            // Transition previous layer output to SRV for this layer's shader read
+                            if (pos > 0) {
+                                Barrier(W.cl.Get(), prevOut, outRestState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            }
+
+                            // Build per-layer processing frame (Item 4 + Item 5)
+                            const auto layerProcMode = ((curHdrMode == 0 && NgxBackendHasProcessing()) || hdrUpstreamAllowed)
+                                ? lc.processing.mode : NrProcessing::Current;
+                            const bool useLayerUpstream = (layerProcMode != NrProcessing::Current);
+                            NrProcessing::Frame layerProcFrame{};
+                            if (useLayerUpstream) {
+                                layerProcFrame.size = sizeof(layerProcFrame);
+                                layerProcFrame.mode = static_cast<std::uint32_t>(layerProcMode);
+                                layerProcFrame.flags = bPrep ? NrProcessing::kFormB : 0u;
+                                layerProcFrame.values = lc.processing.values;
+                                if (lc.passesMode == 1u) {
+                                    FastPasses::Settings lfs{};
+                                    if (li == 0) {
+                                        lfs = fastCfg;
+                                    } else {
+                                        lfs.enabled = lc.fastEnabled;
+                                        lfs.method = lc.fastMethod;
+                                        lfs.ilPasses = lc.fastIlPasses;
+                                        lfs.ilPreset = lc.fastIlPreset;
+                                        lfs.ilDepthDisocclusion = lc.fastIlDepthDisocclusion;
+                                        lfs.editStrength = lc.fastEditStrength;
+                                        if (lc.fastMethod >= 1 && lc.fastMethod <= 3) {
+                                            const int m = lc.fastMethod - 1;
+                                            lfs.passes = lc.fastPasses[m];
+                                            lfs.haloLimit = lc.fastHaloLimit[m];
+                                            lfs.fine = lc.fastFine[m];
+                                        }
+                                    }
+                                    const int lFastEff = lfs.enabled ? FastPasses::EffectiveMethod(lfs, W.vel != nullptr) : -1;
+                                    if (lFastEff >= 0) {
+                                        layerProcFrame.fast.method = lFastEff;
+                                        layerProcFrame.fast.ilPasses = uint32_t(std::clamp(lfs.ilPasses, 2, 8));
+                                        layerProcFrame.fast.ilPreset = uint32_t(std::clamp(lfs.ilPreset, 1, 2));
+                                        layerProcFrame.fast.ilDepthDisocclusion = lfs.ilDepthDisocclusion ? 1u : 0u;
+                                        layerProcFrame.fast.editStrength = std::clamp(lfs.editStrength, 0.0f, 4.0f);
+                                        if (lFastEff >= 1 && lFastEff <= 3) {
+                                            layerProcFrame.fast.passes = std::clamp(lfs.passes, 1.0f, 8.0f);
+                                            layerProcFrame.fast.haloLimit = lfs.haloLimit ? 1u : 0u;
+                                            layerProcFrame.fast.fine = std::clamp(lfs.fine, 0.0f, 2.0f);
+                                        }
+                                    }
+                                }
+                            }
+
+                            NgxBackendSetTemporalControls(lc.preHistory, lc.postHistory, lc.newNoise);
+                            NgxBackendSetLayerOverride(&lc.ctrl, nextOut, &layerExtra,
+                                                       nativeNv ? lc.network : -1);
+
+                            unsigned useSlot = (nrStackLayers == 1 && !useLayerUpstream && fastWantActive)
+                                ? evalSlot : unsigned(li);
+                            if (nativeNv && !(nrStackLayers == 1 && fastWantActive)) {
+                                useSlot = (nvSlotCursor < 32u) ? nvSlotCursor : 31u;
+                                if (nvSlotCursor < 32u) ++nvSlotCursor;
+                            }
+                            layerTimer.BeginLayer(W.cl.Get(), li);
+                            layerOk = NgxBackendEval(
+                                W.cl.Get(), curIn, ngxMvIn, evalDepth, kNetW, kNetH, layerReset, depInv,
+                                W.ngxMvX, W.ngxMvY, useSlot, useLayerUpstream ? &layerProcFrame : nullptr,
+                                useHdrPayload ? &hdrPayload : nullptr);
+                            layerTimer.EndLayer(W.cl.Get(), li);
+                            layerProduced = layerOk && NgxBackendProducedOutput();
+
+                            if (pos > 0) {
+                                Barrier(W.cl.Get(), prevOut, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, outRestState);
+                            }
+                        }
+
+                        liveSnap[li].ran = true;
+                        liveSnap[li].produced = layerProduced;
+                        NgxBackendGetLastLayerNet(liveSnap[li].runningNet, sizeof(liveSnap[li].runningNet));
+
+                        if (!layerOk || !layerProduced) {
+                            chainOk = layerOk;
+                            chainProduced = false;
+                            break;
+                        }
+
+                        if (pos == inspectLast) {
+                            inspectGpu.Show(W.dev.Get(), W.cl.Get(), inspectSnap, layerFinalOut, outRestState);
+                        }
+                        prevOut = layerFinalOut;
+                    }
+                    evalOk = chainOk;
+                    produced = chainProduced;
+                    layerTimer.Resolve(W.cl.Get());
+                }
+
+                {
+                    std::lock_guard<std::mutex> slk(NrMultiLayer::g_chain.statusMu);
+                    NrMultiLayer::g_chain.live = liveSnap;
+                }
+            }
+            BformUpdateWarmupProgress(produced, false);
+            if(NrR3::enabled()){
+                static thread_local int prevStatus=-1,prevGen=-1;
+                int status=(evalOk?1:0)|(produced?2:0);
+                if(status!=prevStatus || frameId%300==0 || prevGen!=NrR3::gen.load()){
+                    prevStatus=status;prevGen=NrR3::gen.load();
+                    NrR3::log("worker.eval ok=%d produced=%d net=%ux%u cl=%p queue=%p fence=%llu/%llu",int(evalOk),int(produced),kNetW,kNetH,W.cl.Get(),W.q.Get(),W.fe?W.fe->GetCompletedValue():0,W.fv);
+                }
+            }
             const bool timedEval = gpuTimer.resolve(W.cl.Get(),produced);
             if (missingRequiredBMotion || (bPrep && evalOk && !produced)) {
                 if (!g_bOutputBypassed.exchange(true, std::memory_order_acq_rel)) {
@@ -2802,7 +3288,7 @@ static void WorkerMain() {
                 BformPresentShow(false);
             }
             // Native input barriers were recorded even if Feature creation failed.
-            if (evalOk || (nativeNv && !skipEval && ensureOk)) {
+            if (evalOk || ((nativeNv || NgxBackendWorkerDirect()) && !skipEval && ensureOk)) {
                 if (ngxFeedIn == ngxColorIn) {
                     if (usePqNgx)        W.ngxColPqState   = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                     else if (useFp16Ngx) W.ngxColFp16State = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -2810,8 +3296,8 @@ static void WorkerMain() {
                 } else {
                     g_fastEngine.NotifyEvalFedFastIn(true);
                 }
-                W.ngxMvState  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                if (ngxDepIn) W.ngxDepState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if (!NgxBackendWorkerDirect() || ngxMvIn) W.ngxMvState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if (ngxDepIn && (!NgxBackendWorkerDirect() || evalDepth)) W.ngxDepState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 if (useHdrPayload && hdrPayload.exposureResource) W.ngxExpState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             }
             BtTrace("BPREP_END", frameId, "prep",
@@ -2888,7 +3374,9 @@ static void WorkerMain() {
             }
             const bool wantFastPost = po && fastPreDone && g_fastEngine.DidPreThisFrame();
             bool fastPostOk = false;
-            if (!po) {
+            if (nrBypass) {
+                W.lastEvalDoneTick = GetTickCount64();
+            } else if (!po) {
                 if (fastPreDone) g_fastEngine.InvalidateHistory();
                 static int nb = 0;
                 if ((nb++ % 120) == 0) Log("NGX: no answer this frame (ensure=%d eval=%d)", (int)ensureOk, (int)evalOk);
@@ -2908,7 +3396,7 @@ static void WorkerMain() {
                     }
                 }
             }
-            const bool composeAllowed = po && decOk && g_bformOn && g_bformReady && g_bformStage >= 4 &&
+            const bool composeAllowed = (nrBypass || po != nullptr) && decOk && g_bformOn && g_bformReady && g_bformStage >= 4 &&
                 !g_bCompFailNgx && UiGateAllowsNr() && modeEpoch == InterlockedCompareExchange(&g_r28Epoch, 0, 0) &&
                 uiEpoch == BformUiEpoch();
             if (composeAllowed) {
@@ -2942,19 +3430,35 @@ static void WorkerMain() {
                         W.cl->Close();
                         break;
                     }
-                    ID3D12Resource* bAnsTex = fastPostOk ? g_fastEngine.FastOutTex() : po;
-                    const D3D12_RESOURCE_STATES bAnsRestState = fastPostOk ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    Barrier(W.cl.Get(), bAnsTex, bAnsRestState, D3D12_RESOURCE_STATE_COMMON);
-                    const bool recorded = BformBCompose(W.cl.Get(), bAnsTex, slot, bRawUpstreamHdr && upstreamProcessing);
+                    bool recorded = false;
+                    if (nrBypass) {
+                        recorded = BformBDirectCopyToComp(W.cl.Get(), slot);
+                    } else {
+                        ID3D12Resource* bAnsTex = fastPostOk ? g_fastEngine.FastOutTex() : po;
+                        const D3D12_RESOURCE_STATES bAnsRestState = fastPostOk ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        Barrier(W.cl.Get(), bAnsTex, bAnsRestState, D3D12_RESOURCE_STATE_COMMON);
+                        recorded = BformBCompose(W.cl.Get(), bAnsTex, slot, bRawUpstreamHdr && upstreamProcessing);
+                        if (recorded) BformDiagEnqueue(W, bAnsTex, slot, false);
+                        Barrier(W.cl.Get(), bAnsTex, D3D12_RESOURCE_STATE_COMMON, bAnsRestState);
+                    }
                     const bool upRecorded = recorded && upscale && BformBUpscale(W.cl.Get(), slot);
-                    if (recorded) BformDiagEnqueue(W, bAnsTex, slot, upRecorded);
+                    if (recorded && (direct4k || upRecorded)) {
+                        if (ID3D12Resource* cfTarget = BformPresentSrc(slot, direct4k)) {
+                            const int bOutHdr = g_bOutHdrMode.load(std::memory_order_relaxed);
+                            const float cfPeakNits = 1000.0f;
+                            ID3D12Resource* cfDepth = (bDepOk && g_bTexD[slot]) ? g_bTexD[slot].Get() : nullptr;
+                            cameraFilter.Apply(W.dev.Get(), W.q.Get(), W.cl.Get(), cfTarget,
+                                               D3D12_RESOURCE_STATE_COMMON, slot,
+                                               (int)g_bHdrMode, bOutHdr, cfPeakNits, true,
+                                               cfDepth, D3D12_RESOURCE_STATE_COMMON, -1);
+                        }
+                    }
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
                     guideSamples.ReadCompleted();
                     const bool capturedGuides = recorded && (direct4k || upRecorded) && bMvOk && bDepOk && guideSamples.Record(
                         W.dev.Get(), W.cl.Get(), bRealFrameId, BformPresentSrc(slot, direct4k),
                         g_bTexM[slot].Get(), g_bTexD[slot].Get());
 #endif
-                    Barrier(W.cl.Get(), bAnsTex, D3D12_RESOURCE_STATE_COMMON, bAnsRestState);
                     g_tlCloseHr = W.cl->Close();
                     if (FAILED(g_tlCloseHr)) { NrHardFail("B1: NGX compose command list close failed"); break; }
                     if (recorded) {
@@ -3005,8 +3509,7 @@ static void WorkerMain() {
                             if (xefgMult >= 2 && BformEnsureOfficialXeFg(xefgMult)) {
                                 stamp.hadValidPresent = BformBpThreadEnqueue(slot, composeFv, xefgMult);
                             } else {
-                                BformBpThreadDrain();
-                                stamp.hadValidPresent = BformPresentFrame(slot, composeFv);
+                                stamp.hadValidPresent = BformBpThreadDrain() && BformPresentFrame(slot, composeFv);
                             }
                         }
                     }
@@ -3022,8 +3525,7 @@ static void WorkerMain() {
                     static unsigned holds = 0;
                     if ((holds++ % 300) == 0)
                         Log("BFORM-B: 解码失败，保持本代已完成上一帧（slot=%d，累计 %u）", slot, holds);
-                    BformBpThreadDrain();
-                    BformPresentFrame(slot, g_bCompStamp[slot].composeFv, true);
+                    if (BformBpThreadDrain()) BformPresentFrame(slot, g_bCompStamp[slot].composeFv, true);
                 }
             }
         }
@@ -3076,7 +3578,7 @@ static ComPtr<ID3D12Resource> g_resSmooth; // 残差时域状态
 static ComPtr<ID3D12Resource> g_resUp, g_rb;   // 上传/回读缓冲
 static D3D12_PLACED_SUBRESOURCE_FOOTPRINT g_fpRes{}, g_fpRb{};
 static UINT64 g_bytesRes = 0, g_bytesRb = 0;
-static UINT g_cw = 0, g_ch = 0, g_outW = 0, g_outH = 0;
+static UINT g_cw = 0, g_ch = 0;
 static DXGI_FORMAT g_cfmt = DXGI_FORMAT_UNKNOWN;
 static int g_frame = 0;
 static int g_fedIdx = 0;         // 已喂出的作业序号
@@ -3147,6 +3649,18 @@ struct Params {
     NrProcessing::Profile processing;
     bool keepBOverlayUnfocused = false;
     int xefgMult = 0;        // 0=关(1x), 2..6=XeFG 多倍帧生成
+    bool nrBypass = false;   // true=NR 环节直通（副卡跳过网络计算，可开 XeFG）
+    int nrStackCount = 1;    // 1..4 真实叠加多层 NR 层数
+    std::array<TwoRadeonNrLayerControls, kMaxNrStackLayers> nrStackLayers = {{
+        { 1.0f, 0u, 1.0f, 1.0f, -1.0f, 0u },
+        { 1.0f, 0u, 0.0f, 1.0f, -1.0f, 0u },
+        { 1.0f, 0u, 0.0f, 1.0f, -1.0f, 0u },
+        { 1.0f, 0u, 0.0f, 1.0f, -1.0f, 0u },
+    }};
+    std::array<NrMultiLayer::LayerConfig, kMaxNrStackLayers> nrChainLayers{};
+    std::array<int, kMaxNrStackLayers> nrLayerToggleVk{};
+    NrMultiLayer::InspectConfig inspect{};
+    bool hasChainLayers = false;
     int xefgLastMult = 2;    // 最近一次非 1x 倍率（2..6，供快捷键切换）
     int xefgWaveMatrices = (int)Plugin::WaveMatrices::Auto;
     bool xefgNetworkPort = true;
@@ -3212,6 +3726,18 @@ static Params CaptureParams() {
     p.processing = CurrentProcessing();
     p.keepBOverlayUnfocused = g_keepBOverlayUnfocused.load(std::memory_order_relaxed);
     p.xefgMult = BformNormalizeXeFgMult(g_xefgMult.load(std::memory_order_relaxed));
+    p.nrBypass = g_nrBypass.load(std::memory_order_relaxed);
+    p.nrStackCount = std::clamp(g_nrStackCount.load(std::memory_order_relaxed), 1, kMaxNrStackLayers);
+    SyncGlobalsToLayer0();
+    p.nrStackLayers = SnapshotNrStackLayers();
+    {
+        std::lock_guard<std::mutex> lk(NrMultiLayer::g_chain.mu);
+        p.nrChainLayers = NrMultiLayer::g_chain.layers;
+        p.inspect = NrMultiLayer::g_chain.inspect;
+        p.hasChainLayers = true;
+    }
+    for (int i = 0; i < kMaxNrStackLayers; ++i)
+        p.nrLayerToggleVk[i] = NrMultiLayer::g_chain.toggleVk[i].load(std::memory_order_relaxed);
     p.xefgLastMult = std::max(2, BformNormalizeXeFgMult(g_xefgLastMult.load(std::memory_order_relaxed)));
     p.xefgWaveMatrices = (int)Plugin::options.waveMatrices.load(std::memory_order_relaxed);
     p.xefgNetworkPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
@@ -3275,6 +3801,25 @@ static void ApplyParams(const Params& p) {
     BformPresentRetarget();
     const int normMult = BformNormalizeXeFgMult(p.xefgMult);
     g_xefgMult.store(normMult, std::memory_order_relaxed);
+    g_nrBypass.store(p.nrBypass, std::memory_order_relaxed);
+    g_nrStackCount.store(std::clamp(p.nrStackCount, 1, kMaxNrStackLayers), std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(NrMultiLayer::g_chain.mu);
+        NrMultiLayer::g_chain.count = std::clamp(p.nrStackCount, 1, kMaxNrStackLayers);
+        if (p.hasChainLayers) {
+            NrMultiLayer::g_chain.layers = p.nrChainLayers;
+            NrMultiLayer::g_chain.inspect = p.inspect;
+        } else {
+            for (int i = 1; i < kMaxNrStackLayers; ++i)
+                NrMultiLayer::g_chain.layers[i].ctrl = p.nrStackLayers[i];
+        }
+    }
+    for (int i = 0; i < kMaxNrStackLayers; ++i) {
+        NrMultiLayer::g_chain.toggleVk[i].store(TwoRadeonNrNormalizeHotkey(p.nrLayerToggleVk[i]), std::memory_order_release);
+        NrMultiLayer::g_chain.flipped[i].store(false, std::memory_order_relaxed);
+    }
+    SyncGlobalsToLayer0();
+    NrR3::log("xefg.request mult=%d",int(g_xefgMult.load()));
     int lastMult = BformNormalizeXeFgMult(p.xefgLastMult);
     if (normMult >= 2) lastMult = normMult;
     else if (lastMult < 2) lastMult = 2;
@@ -3350,6 +3895,8 @@ static Params FactoryParams() {
     p.fastOn = false; p.fastMethod = 0;
     p.fastIlPasses = 3; p.fastEditStrength = 2.0f;
     p.xefgMult = 0;
+    p.nrBypass = false;
+    p.nrStackCount = 1;
     p.xefgLastMult = 2;
     p.xefgWaveMatrices = (int)Plugin::WaveMatrices::Auto;
     p.xefgNetworkPort = true;
@@ -3471,10 +4018,43 @@ static bool SaveParamsToFile(const Params& p) {
     fprintf(f, "nr_mv_multiplier_x=%.6f\nnr_mv_multiplier_y=%.6f\nnr_depth_mode=%d\nnr_require_b_motion=%d\n",
             p.nrMvMultiplierX, p.nrMvMultiplierY, p.nrDepthMode, (int)p.nrRequireBMotion);
     fprintf(f, "keep_b_overlay_unfocused=%d\n", (int)p.keepBOverlayUnfocused);
-    fprintf(f, "xefg_mult=%d\nxefg_last_mult=%d\nxefg_wave_matrices=%d\nxefg_network_port=%d\nxefg_fps_cap_mode=%d\nxefg_fps_cap_manual=%d\n",
-            BformNormalizeXeFgMult(p.xefgMult), std::max(2, BformNormalizeXeFgMult(p.xefgLastMult)),
+    fprintf(f, "xefg_mult=%d\nnr_bypass=%d\nnr_stack_count=%d\nxefg_last_mult=%d\nxefg_wave_matrices=%d\nxefg_network_port=%d\nxefg_fps_cap_mode=%d\nxefg_fps_cap_manual=%d\n",
+            BformNormalizeXeFgMult(p.xefgMult), (int)p.nrBypass, std::clamp(p.nrStackCount, 1, kMaxNrStackLayers),
+            std::max(2, BformNormalizeXeFgMult(p.xefgLastMult)),
             std::clamp(p.xefgWaveMatrices, 0, 3), (int)p.xefgNetworkPort,
             std::clamp(p.xefgFpsCapMode, 0, 2), std::clamp(p.xefgFpsCapManual, 20, 120));
+    for (int li = 1; li < kMaxNrStackLayers; ++li) {
+        const auto& lc = p.nrStackLayers[li];
+        fprintf(f, "nr_stack_layer_%d=%.4f,%u,%.4f,%.4f,%.4f,%u\n", li + 1,
+                lc.intensity, lc.style, lc.localTone, lc.localStruct, lc.skinStruct, lc.useAutoMask);
+    }
+    for (int li = 0; li < kMaxNrStackLayers; ++li) {
+        const auto& L = p.nrChainLayers[li];
+        fprintf(f, "nr_chain_%d_cfg=%d,%d,%u,%d,%.3f,%d,%u,%u,%d,%d,%d,%d,%.3f\n", li + 1,
+                int(L.enabled), L.network, unsigned(L.processing.mode),
+                int(L.preHistory), L.postHistory, int(L.newNoise),
+                L.passesMode, L.legacyPasses, int(L.unlockPasses),
+                TwoRadeonNrNormalizeHotkey(p.nrLayerToggleVk[li]),
+                int(L.fastEnabled), L.fastMethod, L.fastEditStrength);
+        fprintf(f, "nr_chain_%d_ctrl=%.4f,%u,%.4f,%.4f,%.4f,%u\n", li + 1,
+                L.ctrl.intensity, L.ctrl.style, L.ctrl.localTone, L.ctrl.localStruct, L.ctrl.skinStruct, L.ctrl.useAutoMask);
+        for (int pk = 0; pk < 3; ++pk) {
+            const auto& pc = L.passCtrl[pk];
+            fprintf(f, "nr_chain_%d_pass_%d=%d,%.4f,%u,%.4f,%.4f,%.4f,%u\n", li + 1, pk + 2,
+                    int(L.passFollow[pk]), pc.intensity, pc.style, pc.localTone, pc.localStruct, pc.skinStruct, pc.useAutoMask);
+        }
+        if (li > 0) {
+            for (std::size_t ki = 0; ki < std::size(NrProcessing::keys); ++ki) {
+                const auto& key = NrProcessing::keys[ki];
+                if (std::fabs(L.processing.values[ki] - key.def) > 1e-4f) {
+                    fprintf(f, "nr_chain_%d_proc.%s=%.4f\n", li + 1, key.name, L.processing.values[ki]);
+                }
+            }
+        }
+    }
+    fprintf(f, "inspect_cfg=%u,%.4f,%.4f,%d,%d,%u,%d,%d\n",
+            p.inspect.compare, p.inspect.split, p.inspect.zoom, int(p.inspect.swap),
+            p.inspect.layer, p.inspect.debugView, int(p.inspect.applyModel), int(p.inspect.skinMask));
     fprintf(f, "hud_on=%d\nhud_detail=%d\nhud_corner=%d\nhud_scale=%.3f\n",
             (int)p.hudOn, (int)p.hudDetail, std::clamp(p.hudCorner, 0, 3), std::clamp(p.hudScale, 0.6f, 2.0f));
     fprintf(f, "hotkey_menu=%d\nhotkey_nr=%d\nhotkey_hud=%d\nhotkey_hud_detail=%d\nhotkey_xefg=%d\n",
@@ -3564,6 +4144,97 @@ static bool LoadParamsFromFile(Params& p) {   // 只覆盖文件里出现的键
         else if (!strcmp(k, "nr_require_b_motion")) p.nrRequireBMotion = iv != 0;
         else if (!strcmp(k, "keep_b_overlay_unfocused")) p.keepBOverlayUnfocused = iv != 0;
         else if (!strcmp(k, "xefg_mult")) p.xefgMult = BformNormalizeXeFgMult(iv);
+        else if (!strcmp(k, "nr_bypass")) p.nrBypass = (iv != 0);
+        else if (!strcmp(k, "nr_stack_count")) p.nrStackCount = std::clamp(iv, 1, kMaxNrStackLayers);
+        else if (!strncmp(k, "nr_stack_layer_", 15)) {
+            const int lnum = atoi(k + 15);
+            if (lnum >= 2 && lnum <= kMaxNrStackLayers) {
+                float inten = 1.0f, tone = 0.0f, st = 1.0f, skin = -1.0f;
+                unsigned sty = 0u, mask = 0u;
+                if (sscanf_s(v, "%f,%u,%f,%f,%f,%u", &inten, &sty, &tone, &st, &skin, &mask) >= 5) {
+                    auto& dst = p.nrStackLayers[lnum - 1];
+                    dst.intensity = std::clamp(inten, 0.0f, 2.0f);
+                    dst.style = (sty <= 2u) ? sty : 0u;
+                    dst.localTone = std::clamp(tone, 0.0f, 2.0f);
+                    dst.localStruct = std::clamp(st, 0.0f, 2.0f);
+                    dst.skinStruct = std::clamp(skin, -1.0f, 1.0f);
+                    dst.useAutoMask = mask ? 1u : 0u;
+                    p.nrChainLayers[lnum - 1].ctrl = dst;
+                }
+            }
+        }
+        else if (!strncmp(k, "nr_chain_", 9)) {
+            int lnum = 0;
+            const char* rest = strchr(k + 9, '_');
+            if (rest) lnum = atoi(k + 9);
+            if (lnum >= 1 && lnum <= kMaxNrStackLayers && rest) {
+                p.hasChainLayers = true;
+                auto& L = p.nrChainLayers[lnum - 1];
+                if (!strcmp(rest, "_cfg")) {
+                    int en = 1, net = -1, preH = 1, newN = 1, unl = 0, tvk = 0, fOn = 0, fM = 4;
+                    unsigned pMode = 2u, passesM = 1u, legP = 1u;
+                    float postH = 1.0f, fEdit = 2.0f;
+                    if (sscanf_s(v, "%d,%d,%u,%d,%f,%d,%u,%u,%d,%d,%d,%d,%f",
+                                 &en, &net, &pMode, &preH, &postH, &newN, &passesM, &legP, &unl, &tvk, &fOn, &fM, &fEdit) >= 10) {
+                        L.enabled = (en != 0);
+                        L.network = std::clamp(net, -1, 8);
+                        L.processing.mode = (pMode <= 2u) ? static_cast<NrProcessing::Mode>(pMode) : NrProcessing::RenoDx;
+                        L.preHistory = (preH != 0);
+                        L.postHistory = std::clamp(postH, 0.0f, 1.0f);
+                        L.newNoise = (newN != 0);
+                        L.passesMode = (passesM == 0u) ? 0u : 1u;
+                        L.unlockPasses = (unl != 0);
+                        L.legacyPasses = std::clamp(legP, 1u, L.unlockPasses ? 30u : 4u);
+                        p.nrLayerToggleVk[lnum - 1] = TwoRadeonNrNormalizeHotkey(tvk);
+                        L.fastEnabled = (fOn != 0);
+                        L.fastMethod = std::clamp(fM, 0, 4);
+                        L.fastEditStrength = std::clamp(fEdit, 0.0f, 4.0f);
+                    }
+                } else if (!strcmp(rest, "_ctrl")) {
+                    float inten = 1.0f, tone = 0.0f, st = 1.0f, skin = -1.0f;
+                    unsigned sty = 0u, mask = 0u;
+                    if (sscanf_s(v, "%f,%u,%f,%f,%f,%u", &inten, &sty, &tone, &st, &skin, &mask) >= 5) {
+                        L.ctrl = {std::clamp(inten, 0.0f, 2.0f), (sty <= 2u) ? sty : 0u,
+                                  std::clamp(tone, 0.0f, 2.0f), std::clamp(st, 0.0f, 2.0f),
+                                  std::clamp(skin, -1.0f, 1.0f), mask ? 1u : 0u};
+                        p.nrStackLayers[lnum - 1] = L.ctrl;
+                    }
+                } else if (!strncmp(rest, "_pass_", 6)) {
+                    const int pnum = atoi(rest + 6);
+                    if (pnum >= 2 && pnum <= 4) {
+                        int fol = 1; float inten = 1.0f, tone = 0.0f, st = 1.0f, skin = -1.0f;
+                        unsigned sty = 0u, mask = 0u;
+                        if (sscanf_s(v, "%d,%f,%u,%f,%f,%f,%u", &fol, &inten, &sty, &tone, &st, &skin, &mask) >= 6) {
+                            L.passFollow[pnum - 2] = (fol != 0);
+                            L.passCtrl[pnum - 2] = {std::clamp(inten, 0.0f, 2.0f), (sty <= 2u) ? sty : 0u,
+                                                    std::clamp(tone, 0.0f, 2.0f), std::clamp(st, 0.0f, 2.0f),
+                                                    std::clamp(skin, -1.0f, 1.0f), mask ? 1u : 0u};
+                        }
+                    }
+                } else if (!strncmp(rest, "_proc.", 6)) {
+                    const std::size_t ki = NrProcessing::Index(rest + 6);
+                    if (ki < std::size(NrProcessing::keys))
+                        L.processing.values[ki] = NrProcessing::Clamp(NrProcessing::keys[ki], fv);
+                }
+            }
+        }
+        else if (!strcmp(k, "inspect_cfg")) {
+            unsigned cmp = 0u, dbg = 0u;
+            float sp = 0.5f, zm = 1.0f;
+            int sw = 0, ly = 0, ap = 1, sm = 0;
+            if (sscanf_s(v, "%u,%f,%f,%d,%d,%u,%d,%d", &cmp, &sp, &zm, &sw, &ly, &dbg, &ap, &sm) >= 7) {
+                p.hasChainLayers = true;
+                p.inspect.compare = std::min(cmp, 2u);
+                p.inspect.split = std::clamp(sp, 0.0f, 1.0f);
+                p.inspect.zoom = std::clamp(zm, 1.0f, 2.0f);
+                p.inspect.swap = (sw != 0);
+                p.inspect.layer = std::clamp(ly, 0, kMaxNrStackLayers);
+                p.inspect.debugView = std::min(dbg, 3u);
+                p.inspect.applyModel = (ap != 0);
+                p.inspect.skinMask = (sm != 0);
+                p.inspect.hold = false; // never persist frozen frame across restarts
+            }
+        }
         else if (!strcmp(k, "xefg_last_mult")) { const int lm = BformNormalizeXeFgMult(iv); if (lm >= 2) p.xefgLastMult = lm; }
         else if (!strcmp(k, "xefg_wave_matrices")) p.xefgWaveMatrices = std::clamp(iv, 0, 3);
         else if (!strcmp(k, "xefg_network_port")) p.xefgNetworkPort = (iv != 0);
@@ -5342,6 +6013,47 @@ static HRESULT STDMETHODCALLTYPE RrListReset(ID3D12GraphicsCommandList* list, ID
     return result;
 }
 
+// The 0.1.1 direct backend asks the owner of a wrapped list method for
+// its predecessor. Never claim another slot, class, or wrapping layer.
+// Returning an address does not install a hook or change Reset dispatch.
+// The core still validates both Close and the returned method's module.
+#if defined(TWO_RADEON_NR_ASI_BUILD) && !defined(TWO_RADEON_NR_VULKAN_WORKER)
+extern "C" __declspec(dllexport) void* CUX_OrigD3D12ListMethod(void** vt, unsigned index) {
+    if (!vt || index != kRrListResetSlot) return nullptr;
+    auto** slot = vt + index;
+    void* const ours = reinterpret_cast<void*>(&RrListReset);
+    void* original = nullptr;
+    void* current = nullptr;
+    AcquireSRWLockShared(&g_rrResetLock);
+    for (const auto& hook : g_rrResetHooks) {
+        if (hook.slot != slot) continue;
+        original = hook.original;
+        current = *slot;
+        break;
+    }
+    ReleaseSRWLockShared(&g_rrResetLock);
+    if (!original || original == ours || !current) return nullptr;
+
+    // After a bridge cut the core may own the outer Reset. Verify the
+    // underlying method using its split-table query, never a peer recursion.
+    if (current != ours) {
+        HMODULE owner = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(current), &owner) ||
+            owner != GetModuleHandleW(L"dlssnr_core.dll")) return nullptr;
+        using Query = void* (*)(void**, unsigned);
+        const auto underlying = reinterpret_cast<Query>(GetProcAddress(owner, "NR_OrigD3D12ListMethod"));
+        if (!underlying || underlying(vt, index) != ours || *slot != current) return nullptr;
+    }
+    if (NrR3::enabled()) {
+        NrR3::log("reset.peer vt=%p split=%d hook=%p original=%p", vt, int(current != ours), ours, original);
+        NrR3::owner("reset.peer", "Reset", original);
+    }
+    return original;
+}
+#endif
+
 static ComPtr<ID3D12CommandAllocator> RrRecordingAllocator(ID3D12GraphicsCommandList* list) {
     auto* native = static_cast<ID3D12GraphicsCommandList*>(const_cast<void*>(MvPairCanon(list)));
     if (!native || !RrInstallReset(native, kRrListResetSlot, reinterpret_cast<void*>(&RrListReset))) return {};
@@ -5706,6 +6418,8 @@ static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot) {
     if (!g_bformOn || !g_bformReady || !cl || !g_upBufW || bSlot < 0 || bSlot >= kBCompSlots) return false;
     // 消费端令牌三字段校验（epoch + attempt + frame 下限），不匹配则本槽不消费。
     if (!UiTokenValid(slot)) {
+        static thread_local unsigned rejects=0;
+        if(rejects++%60==0) NrR3::log("present.skip token slot=%d ready=%llu",slot,g_slotReadyFv[slot]);
         static int tv = 0;
         if ((tv++ % 60) == 0) LogWarn("TOKEN: 槽 %d 令牌不匹配（epoch/attempt/frame）→ 本轮跳过解码，累计 %d", slot, tv);
         return false;
@@ -6491,6 +7205,61 @@ static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex,
     return true;
 }
 
+// NR 环节直通：跳过副卡网络推理，直接把解码后的原画 g_bTexC 拷贝/转换到 g_bComp[slot] 供后续 XeFG/Present 使用。
+static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot) {
+    if (!g_bCompReady || !g_bTexC || slot < 0 || slot >= kBCompSlots || !g_bComp[slot]) return false;
+    const DXGI_FORMAT compFmt = BformCompFormat();
+    if (g_upFmtC == compFmt) {
+        Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->CopyResource(g_bComp[slot].Get(), g_bTexC.Get());
+        Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        return true;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE c = g_bHeap->GetCPUDescriptorHandleForHeapStart();
+    auto cpu = [&](int i) { D3D12_CPU_DESCRIPTOR_HANDLE h = c; h.ptr += (SIZE_T)i * g_bInc; return h; };
+    auto mksrv = [&](ID3D12Resource* r, DXGI_FORMAT f, int i) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = f;
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2D.MipLevels = 1;
+        g_worker.dev->CreateShaderResourceView(r, &sd, cpu(i));
+    };
+    mksrv(g_bTexC.Get(), g_upFmtC, 0);
+    mksrv(g_bTexC.Get(), g_upFmtC, 1);
+    mksrv(g_bTexM[slot] ? g_bTexM[slot].Get() : g_bTexC.Get(), g_bTexM[slot] ? g_upFmtM : g_upFmtC, 2);
+    mksrv(g_bTexC.Get(), g_upFmtC, 3);
+    mksrv(g_bTexC.Get(), g_upFmtC, 4);
+    mksrv(g_bTexC.Get(), g_upFmtC, 5);
+    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    Barrier(cl, g_bState.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* hs[] = { g_bHeap.Get() };
+    cl->SetDescriptorHeaps(1, hs);
+    cl->SetComputeRootSignature(g_bRs.Get());
+    cl->SetPipelineState(g_bPso.Get());
+    auto gpu = [&](int i) { D3D12_GPU_DESCRIPTOR_HANDLE h = g_bHeap->GetGPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * g_bInc; return h; };
+    for (UINT i = 0; i < 5; ++i) cl->SetComputeRootDescriptorTable(i, gpu(int(i)));
+    cl->SetComputeRootDescriptorTable(5, gpu(9 + slot));
+    cl->SetComputeRootDescriptorTable(6, gpu(7));
+    const float inHdr = (g_bHdrMode != 0) ? ((g_bform4k || g_bHdrMode == 2) ? 2.0f : 1.0f) : 0.0f;
+    int outHdrI = 0;
+    if (g_bHdrMode != 0) {
+        outHdrI = g_bOutHdrMode.load(std::memory_order_relaxed);
+        if (outHdrI == 0) outHdrI = (compFmt == DXGI_FORMAT_R10G10B10A2_UNORM) ? 2 : 1;
+    }
+    float k[20] = { 0.0f, inHdr, 0.0f, (float)outHdrI, (float)g_hdrCurve, g_hdrChromaClamp, 0.0f, g_hdrPqWhiteNits,
+                    0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+    cl->SetComputeRoot32BitConstants(7, 20, k, 0);
+    cl->Dispatch((g_upW + 7) / 8, (g_upH + 7) / 8, 1);
+    Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, g_bState.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    return true;
+}
+
 // ---- B 形态 步骤5a：B 侧上采样（Catmull-Rom 空间放大）----
 static const char* kBformUp = R"(
 Texture2D<float4>   gS : register(t0);
@@ -7035,7 +7804,7 @@ static bool BformCurrentDepInv() {
     const int depthMode = g_nrDepthMode.load(std::memory_order_relaxed);
     return (depthMode == 0) ? g_depthInverted.load(std::memory_order_relaxed) : (depthMode == 2);
 }
-static void BformXeFgShutdown() { g_xefgSc.Shutdown(); }
+static void BformXeFgShutdown() { g_xefgSc.Shutdown(g_worker.dev.Get()); }
 static constexpr int kBpRingSlots = 8;
 static ComPtr<ID3D12CommandAllocator> g_bpAl[kBpRingSlots];
 static int g_bpAi = 0;
@@ -7191,6 +7960,7 @@ static bool BformPresentInit() {
                 if (fscanf_s(f, "%d", &mv) == 1) {
                     const int norm = BformNormalizeXeFgMult(mv);
                     g_xefgMult.store(norm, std::memory_order_relaxed);
+                    NrR3::log("xefg.request mult=%d",int(g_xefgMult.load()));
                     Log("XeFG: 从 xess_proxy.xefg.txt 载入初始倍率 %d", norm);
                 }
                 fclose(f);
@@ -7555,6 +8325,7 @@ struct BformXeFgTagInfo {
     ID3D12Resource* mv = nullptr;
     float mvScaleX = 1.0f;
     float mvScaleY = 1.0f;
+    int64_t presentStartQpc = 0;
     float outMedianMs = 16.667f;
     uint32_t outFramesPresented = 1;
     int32_t outFgResult = 0;
@@ -7668,7 +8439,7 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
     const bool hasUiOverlay = (menuSlot >= 0);
 #endif
     bool hudDrawn = false;
-    if (g_hudOn.load(std::memory_order_relaxed)) {
+    if (BformShouldDrawHud()) {
         const TwoRadeonHud::HudPayload hudPayload = BformBuildHudPayload(true, g_bOutHdrMode.load(std::memory_order_relaxed));
         hudDrawn = g_bHudOverlay.Draw(g_worker.dev.Get(), cl, bb.Get(), D3D12_RESOURCE_STATE_COMMON, batch, hudPayload);
     }
@@ -7744,6 +8515,7 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
                                   1.0f, 1.0f, dummyMs);
         }
     }
+    if (officialFgOn) fgTag->presentStartQpc = TwoRadeonXeFg::NowQpc();
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     // The copy can already be in flight. Its fence still protects the source
     // even if focus changes or DXGI declines this presentation.
@@ -7933,10 +8705,13 @@ static TwoRadeonHud::HudPayload BformBuildHudPayload(bool bFormActive, int hdrMo
     const double outMs  = bFormActive ? g_hudOutFps.FrameMs() : g_hudInFps.FrameMs();
     const double inMs   = (inFps > 0.5) ? (1000.0 / inFps) : g_hudInFps.FrameMs();
     const double addLat = bFormActive ? g_hudAddLat.Ms() : 0.0;
-    const double estPcl = (inMs > 0.1) ? (inMs * 1.25 + addLat) : addLat;
+
 
     const TwoRadeonXeFg::StatusCode fgSt = g_xefgSc.GetStatus();
     const bool fgActive = (bFormActive && mult >= 2 && fgSt == TwoRadeonXeFg::StatusCode::Active);
+    bool estimatedWait = false;
+    const double fgWait = fgActive ? g_hudFgWait.Ms(mult, estimatedWait) : 0.0;
+    const double estPcl = (inMs > 0.1 ? inMs * 1.25 : 0.0) + addLat + fgWait;
     p.accentRgba = bFormActive ? (fgActive ? 0xFF5CE67Au : 0xFFE6C832u) : 0xFF8899AAu;
 
     auto addLine = [&](uint32_t col, const char* fmt, ...) {
@@ -7949,6 +8724,31 @@ static TwoRadeonHud::HudPayload BformBuildHudPayload(bool bFormActive, int hdrMo
         ++p.lineCount;
     };
 
+    const bool warmupOnly = BformWarmupHudVisible();
+    if (warmupOnly) {
+        TwoRadeonNrBuildProgress snap{};
+        {
+            std::lock_guard<std::mutex> lk(g_warmupHudMutex);
+            snap = g_warmupSnap;
+        }
+        const float frac = std::clamp(snap.progress, 0.0f, 1.0f);
+        const int pct = std::clamp(int(frac * 100.0f + 0.5f), 0, 100);
+        char bar[17]{};
+        const int filled = std::clamp(int(frac * 16.0f + 0.5f), 0, 16);
+        for (int i = 0; i < 16; ++i) bar[i] = (i < filled) ? '#' : '.';
+        bar[16] = '\0';
+        const char* netName = snap.network[0] ? snap.network : "the network";
+        const char* phaseText = snap.phase[0] ? snap.phase : "starting";
+        if (!g_hudOn.load(std::memory_order_relaxed)) {
+            p.accentRgba = 0xFF40D8FFu; // warm amber/gold accent
+            addLine(0xFF70E8FFu, "NR WARMUP %3d%% [%s]", pct, bar);
+            addLine(0xFFE8F0F8u, "Model: %.48s", netName);
+            addLine(0xFFD0DCE8u, "%.58s", phaseText);
+            return p;
+        }
+        addLine(0xFF70E8FFu, "NR WARMUP %3d%% | %.36s", pct, phaseText);
+    }
+
     const char* fgShort = "OFF";
     char fgTag[32] = "OFF";
     if (mult >= 2) {
@@ -7958,21 +8758,34 @@ static TwoRadeonHud::HudPayload BformBuildHudPayload(bool bFormActive, int hdrMo
         else { snprintf(fgTag, sizeof(fgTag), "%dx(Wait)", mult); fgShort = fgTag; }
     }
 
-    const auto measured=bFormActive ? NrGpuTiming::eval.snapshot() : NrGpuTiming::Stats{};
+    const bool nrBypassNow = g_nrBypass.load(std::memory_order_relaxed);
+    const int stackLayersNow = std::clamp(g_nrStackCount.load(std::memory_order_relaxed), 1, kMaxNrStackLayers);
+    char nrTag[16] = "B";
+    if (!bFormActive) snprintf(nrTag, sizeof(nrTag), "OFF");
+    else if (nrBypassNow) snprintf(nrTag, sizeof(nrTag), "BYPASS");
+    else if (stackLayersNow > 1) snprintf(nrTag, sizeof(nrTag), "Bx%d", stackLayersNow);
+    const char* nrShort = nrTag;
+    const auto measured=(bFormActive && !nrBypassNow) ? NrGpuTiming::eval.snapshot() : NrGpuTiming::Stats{};
     char timing[48]="NR GPU --";
-    if(measured.count)
+    if(nrBypassNow && bFormActive)
+        snprintf(timing,sizeof(timing),"NR: BYPASS (0ms)");
+    else if(measured.count)
         snprintf(timing,sizeof(timing),"NR GPU %s %.2fms",NrGpuTiming::label(measured.key),measured.avg);
     if (!detail) {
         if (bFormActive && mult >= 2) {
             addLine(0xFF78FF96u, "FPS %.0f -> %.0f (XeFG %s)", inFps, outFps, fgShort);
         } else {
-            addLine(0xFFFFFFFFu, "FPS %.0f | NR %s", outFps, bFormActive ? "ON" : "OFF");
+            addLine(0xFFFFFFFFu, "FPS %.0f | NR %s", outFps, nrShort);
         }
-        addLine(0xFFD0DCE8u, "PCL ~%.1fms | NR:%s FG:%s", estPcl, bFormActive ? "B" : "OFF", fgShort);
+        addLine(0xFFD0DCE8u, "PCL ~%.1fms | NR:%s FG:%s", estPcl, nrShort, fgShort);
         if(bFormActive) addLine(0xFFE8F0F8u,"%s",timing);
     } else {
         addLine(0xFF78FF96u, "OUT %.1f FPS (%.1fms) | IN %.1f FPS", outFps, outMs, inFps);
-        addLine(0xFFFFD878u, "PCL ~%.1fms (B+FG +%.1fms)", estPcl, addLat);
+        if (fgActive && (fgWait > 0.0 || estimatedWait))
+            addLine(0xFFFFD878u, "PCL ~%.1fms | B+FG +%.1fms | FG Wait %s%.1fms",
+                    estPcl, addLat, estimatedWait ? "~" : "+", fgWait);
+        else
+            addLine(0xFFFFD878u, "PCL ~%.1fms (B+FG +%.1fms)", estPcl, addLat);
         addLine(0xFFE8F0F8u, "%s | XeFG: %s", bFormActive ? timing : "NR: OFF", fgShort);
         if(bFormActive && measured.count)
             addLine(0xFFB8C8D8u,"P50 %.2f P95 %.2f P99 %.2f ms n=%u",
@@ -8046,8 +8859,7 @@ static bool BformEnsureOfficialXeFg(int mult) {
         return false;
     }
 
-    BformBpThreadDrain();
-    if (!BformDrainPresentForResize()) {
+    if (!BformBpThreadDrain() || !BformDrainPresentForResize()) {
         LogWarn("XeFG: 升级官方交换链前排空呈现队列失败");
         return false;
     }
@@ -8066,7 +8878,7 @@ static bool BformEnsureOfficialXeFg(int mult) {
     }
     // Release external proxy swapchain BEFORE destroying xefgSwapChain context
     g_bpSc.Reset();
-    g_xefgSc.Shutdown();
+    g_xefgSc.Shutdown(g_worker.dev.Get());
 
     g_bpUseHwndOverlay = true;
     if (!BformOverlayEnsureWindow()) {
@@ -8212,6 +9024,8 @@ static void BformPresProcessJob(const BformPresJob& job) {
     }
 
     const int mult = BformNormalizeXeFgMult(job.mult);
+    static thread_local int prevMult=-1;
+    if(prevMult!=mult){prevMult=mult;NrR3::log("xefg.present mult=%d",mult);}
     const bool debugLines = Plugin::options.debugLines.load(std::memory_order_relaxed);
     g_xefgSc.ApplyRuntimeOptions(mult, debugLines);
 
@@ -8255,8 +9069,19 @@ static void BformPresProcessJob(const BformPresJob& job) {
     const bool ok = BformPresentTexture(curColor, D3D12_RESOURCE_STATE_COMMON, job.composeFv, curSlot, false,
                                         nullptr, &fgTag);
     if (ok) {
-        if (cur.hudStartQpc > 0) {
-            g_hudAddLat.RecordQpcDelta(cur.hudStartQpc, TwoRadeonXeFg::NowQpc());
+        const auto end = TwoRadeonXeFg::NowQpc();
+        if (cur.hudStartQpc > 0) g_hudAddLat.RecordQpcDelta(cur.hudStartQpc, end);
+        if (fgTag.enabled && fgTag.outFgResult == 0 && fgTag.outFramesPresented == (uint32_t)mult) {
+            static const double ticksPerMs = [] {
+                LARGE_INTEGER hz{};
+                QueryPerformanceFrequency(&hz);
+                return hz.QuadPart / 1000.0;
+            }();
+            const auto submit = XeFGPacing::g_originalSubmitQpc.load(std::memory_order_acquire);
+            g_hudFgWait.Record(mult, fgTag.outMedianMs, fgTag.presentStartQpc, end,
+                submit, ticksPerMs, resetHistory, submit != XeFGPacing::t_originalSubmitQpc);
+        } else {
+            g_hudFgWait.Reset();
         }
         if (fgTag.outFgResult < 0) {
             g_bpStatFgErr.fetch_add(1, std::memory_order_relaxed);
@@ -8285,6 +9110,9 @@ static void BformPresProcessJob(const BformPresJob& job) {
             const uint32_t presSkip = g_bpStatPresSkip.exchange(0, std::memory_order_relaxed);
             g_bpStatFedOk.store(0, std::memory_order_relaxed);
             const auto tm = Timing::Get();
+            const auto wait = g_hudFgWait.TakeStats();
+            Log("XeFG FG Wait: 实测=%u (含跨调用=%u) 估算[重启=%u 无新时间戳=%u 配对不明=%u] 参数无效=%u",
+                wait.measured, wait.overlap, wait.restart, wait.missing, wait.ambiguous, wait.invalid);
             Log("XeFG 官方链(近%u实帧): mult=%dx out=%u | 掉帧=%u 假不连续=%u 队列挤出=%u 错误=%u 跳过=%u | 源周期中位=%.2fms 自动锁帧=%.0fFPS | 官方发牌器=%lld(拒=%lld) | 副卡FG=%.2fms/实帧",
                 fedCnt, g_xefgSc.ActiveMult(), fgTag.outFramesPresented,
                 realDrop, fakeDisc, qDrop, fgErr, presSkip,
@@ -8296,6 +9124,7 @@ static void BformPresProcessJob(const BformPresJob& job) {
         return;
     }
 
+    g_hudFgWait.Reset();
     releaseCurrentSlot();
 }
 
@@ -8328,6 +9157,7 @@ static void BformBpPresThreadMain() {
 static bool BformBpThreadEnqueue(int slot, UINT64 composeFv, int mult) {
     if (slot < 0 || slot >= kBCompSlots) return false;
     std::lock_guard<std::mutex> lk(g_presMtx);
+    if (g_netRebuilding.load() || g_hardFail) return false;
     if (!g_presRunning) {
         g_presStopFlag = false;
         g_presHead = g_presTail = g_presCount = 0;
@@ -8359,7 +9189,7 @@ static bool BformBpThreadEnqueue(int slot, UINT64 composeFv, int mult) {
     return true;
 }
 
-static void BformBpThreadDrain() {
+static bool BformBpThreadDrain() {
     g_bpAbort.store(true, std::memory_order_release);
     std::unique_lock<std::mutex> lk(g_presMtx);
     if (g_presRunning) {
@@ -8372,13 +9202,17 @@ static void BformBpThreadDrain() {
             --g_presCount;
         }
         g_presCv.notify_all();
-        g_presDoneCv.wait_for(lk, std::chrono::milliseconds(500), [] { return !g_presBusy && g_presCount == 0; });
+        const bool drained=g_presDoneCv.wait_for(lk, std::chrono::milliseconds(500), [] { return !g_presBusy && g_presCount == 0; });
+        NrR3::log("present.drain done=%d busy=%d count=%d",int(drained),int(g_presBusy),int(g_presCount));
+        if (!drained) return false;
     }
     if (g_presHeldSlot >= 0 && g_presHeldSlot < kBCompSlots) {
         g_bSlotPin[g_presHeldSlot].fetch_sub(1, std::memory_order_release);
         g_presHeldSlot = -1;
     }
     g_fgPrevValid = false;
+    if (!g_presBusy) g_hudFgWait.Reset();
+    return true;
 }
 
 static void BformBpThreadStop() {
@@ -8405,6 +9239,7 @@ static void BformBpThreadStop() {
     for (int i = 0; i < kBCompSlots; ++i) g_bSlotPin[i].store(0, std::memory_order_relaxed);
     g_presHeldSlot = -1;
     g_fgPrevValid = false;
+    g_hudFgWait.Reset();
 }
 
 // ---------- D0-OBS (observability only): MV identity probes ----------
@@ -8526,7 +9361,7 @@ static bool BuildResources(ID3D12Device* dev, ID3D12Resource* color,
     rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &sm;
     ComPtr<ID3DBlob> sig, err;
     if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) { Log("根签名失败"); return false; }
-    if (FAILED(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(g_rs.GetAddressOf())))) return false;
+    if (FAILED(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(g_rs.ReleaseAndGetAddressOf())))) return false;
 
     struct { const char* n; ID3D12PipelineState** p; } ps[] = {
         { "DownCS", &g_psoDown }, { "ResidCS", &g_psoResid }, { "MarkCS", &g_psoMark },
@@ -8591,7 +9426,7 @@ static bool BuildResources(ID3D12Device* dev, ID3D12Resource* color,
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.NumDescriptors = kSrvRrGuides + 3u * 4u;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(g_heap.GetAddressOf())))) return false;
+    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(g_heap.ReleaseAndGetAddressOf())))) return false;
     g_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_CPU_DESCRIPTOR_HANDLE c = g_heap->GetCPUDescriptorHandleForHeapStart();
     auto mkSrv = [&](ID3D12Resource* r, DXGI_FORMAT f, UINT slot) {
@@ -8802,6 +9637,76 @@ static void PatchInputIAT() {
 // 说明：ExecuteCommandLists 在 ID3D12CommandQueue 的虚表里位置固定（COM 接口顺序），
 //       用我们自己创建的 DIRECT 队列即可拿到同一张虚表，不需要扫内存找地址。
 // =====================================================================================
+// DX12 resize. A game list may still be open when the next evaluate arrives.
+// Record before writing it, acknowledge only after ExecuteCommandLists returns.
+// Keep queue references, not a shared cross-queue fence whose value can overtake
+// earlier submissions. Fresh markers are issued only at a rebuild boundary.
+namespace ResizeR1 {
+struct Recording { const void* raw; const void* canonical; UINT64 serial; };
+static Recording pending[64]{};
+static ComPtr<ID3D12CommandQueue> submitted[16];
+static ComPtr<ID3D12Fence> gameMarker; // retain the last marker on timeout
+static SRWLOCK lock = SRWLOCK_INIT;
+static std::atomic<UINT64> serial{0};
+static std::atomic<unsigned> outstanding{0};
+static std::atomic<bool> lost{false};
+static std::atomic<unsigned> captures{0};
+static std::atomic<UINT64> epoch{0};
+static std::atomic_flag evaluating = ATOMIC_FLAG_INIT;
+struct Evaluation {
+    bool acquired = !evaluating.test_and_set();
+    ~Evaluation() { if (acquired) evaluating.clear(); }
+};
+struct Capture {
+    bool active = false;
+    explicit Capture(UINT64 ticket) {
+        captures.fetch_add(1);
+        active = !g_netRebuilding.load() && ticket == epoch.load() && !g_hardFail;
+        if (!active) captures.fetch_sub(1);
+    }
+    ~Capture() { if (active) captures.fetch_sub(1); }
+};
+static void record(ID3D12GraphicsCommandList* list) {
+    if (!list || lost.load()) return;
+    const void* canonical = MvPairCanon(list);
+    AcquireSRWLockExclusive(&lock);
+    Recording* dest = nullptr;
+    for (auto& e : pending) {
+        if (!e.raw) { if (!dest) dest = &e; continue; }
+        if (e.raw == list || (canonical && e.canonical == canonical)) { dest = &e; break; }
+    }
+    if (!dest) lost.store(true);
+    else {
+        if (!dest->raw) outstanding.fetch_add(1);
+        *dest = {list, canonical, ++serial};
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+static void after(UINT64 before, ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
+    if (!before || !outstanding.load() || !q || !lists) return;
+    // A wrapper can submit the unwrapped pointer. Do not call into the runtime
+    // while holding the tracking lock. Both queue hooks can see the same batch.
+    ComPtr<ID3D12CommandQueue> hold(q);
+    AcquireSRWLockExclusive(&lock);
+    for (UINT i=0; i<n && outstanding.load(); ++i) {
+        const void* list = lists[i];
+        if (!list) continue;
+        for (auto& e : pending) {
+            if (!e.raw || e.serial > before || (list != e.raw && list != e.canonical)) continue;
+            bool found = false;
+            for (auto& queue : submitted) {
+                if (queue.Get() == q) { found = true; break; }
+                if (!queue) { queue.Attach(hold.Detach()); found = true; break; }
+            }
+            if (!found) lost.store(true);
+            e = {};
+            outstanding.fetch_sub(1);
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+}
+
 typedef void (*PFN_ECL)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 static PFN_ECL        g_origECL      = nullptr;
 static volatile LONG  g_eclCalls     = 0;
@@ -8813,12 +9718,14 @@ static void XferMaybeKick(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* cons
 
 static void HookPresentECL(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 static void HookECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
+    const auto recordedBefore = ResizeR1::serial.load();
     MvPairHit hits[8];
     const int nhit = (q != g_worker.q.Get() && q != g_bpQ.Get() && q != g_xqQ.Get())
         ? MvPairConsume(n, lists, hits) : 0;
     const F9Id::AHits f9Hits = F9Id::ExecuteOriginal(q, n, lists, g_origECL, g_origECL == &HookPresentECL);
     F9Id::ForwardScope f9IndependentPost;       // 旧 MV/Xfer 及派生提交不继承本次转发上下文
     for (int i = 0; i < nhit; ++i) MvPairSignal(q, hits[i]);
+    ResizeR1::after(recordedBefore,q,n,lists);
     XferMaybeKick(q, n, lists);                  // 旧颜色路径的提交记号，与 MV 独立
     F9Id::AfterExecute(f9Hits);
     LONG c = InterlockedIncrement(&g_eclCalls);
@@ -9119,6 +10026,7 @@ static void ClearC4State() {
 // 设计原意：打固定围栏等所有 GPU 任务落地。本链路不改 g_worker.fv（那是 worker 自己记账的），
 // 只等"当前已登记的信号值"被 GPU 追平，有界 3 秒；超时只告警不硬错（不把慢机器判死）。
 static bool CaptureStopBoundary() {
+    NrR3::log("capture.stop.begin");
     ClearC4State();
     if (!g_worker.q || !g_worker.fe) { LogInfo("Stop boundary: worker 围栏未就绪，跳过等待"); return true; }
     const UINT64 need = g_worker.fv;
@@ -9193,6 +10101,7 @@ static void UiOpenDetected() {
     const UINT ep = g_uiState.epoch;
     ReleaseSRWLockExclusive(&g_uiStateLock);
     InterlockedExchange(&g_c4Enabled, 0);               // P13：停止期间关 C4（BbHandoff / C4Kick 双重闸门）
+    NrR3::log("ui.stopping");
     LogInfo("UI opened, state %s -> STOPPING, epoch=%u",
             prevSt == UIG_STARTING ? "STARTING" : "RUNNING", ep);
     // ★ P0② 修复（v4fix1）：原版只置 STOPPING 不 HideOverlay，导致 UI 已打开但旧 B 画面仍盖住菜单。
@@ -9258,6 +10167,7 @@ static void CheckDrained() {
     g_uiState.timestamp = GetTickCount64();
     ReleaseSRWLockExclusive(&g_uiStateLock);
     const bool boundaryOk = CaptureStopBoundary();      // 清 C4 + 等 GPU 排空（P10）
+    NrR3::log("capture.stop.end ok=%d",int(boundaryOk));
     InterlockedExchange(&g_c4Enabled, 1);               // 开关回 1；STOPPED 状态本身仍拦住 C4
     // ★ P0② 修复（v4fix1）：原版在 STOPPED 后调 ShowOverlay()，这是照抄设计 §5.2 L313-323 的错误。
     //   覆盖层内容是 B 的实时画面；NR 已停时贴上去只会是冻结旧画面盖住游戏菜单（P0② 主因）。
@@ -9314,6 +10224,7 @@ static void UiCloseDetected() {
     InterlockedExchange(&g_uiPrimeLastSeq, -1);
     InterlockedExchange(&g_ovGateShownEpoch, -1);
     HideOverlay();
+    NrR3::log("ui.starting epoch=%u attempt=%u",ep,at);
     LogInfo("UI closed, state STOPPED -> STARTING, epoch=%u, attempt=%u", ep, at);
 }
 
@@ -9422,6 +10333,7 @@ static void UiPrimeStep(bool fromB) {
             g_uiState.timestamp = GetTickCount64();
             const UINT ep2 = g_uiState.epoch;
             ReleaseSRWLockExclusive(&g_uiStateLock);
+            NrR3::log("ui.running epoch=%u",ep2);
             LogInfo("Priming done（%d 帧有效新帧）, state STARTING -> RUNNING, epoch=%u", (int)g_uiPrimeFrames, ep2);
             OverlayGateArm(ep2);
         } else {
@@ -9690,8 +10602,11 @@ static void UiGateHotkeyToggle() {
 static void C4Kick(ID3D12CommandQueue* q);          // 前向声明（定义在 XferKickColor 之后）
 
 static void HookPresentECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
+    const auto captureTicket = ResizeR1::epoch.load();
+    const auto recordedBefore = ResizeR1::serial.load();
     const F9Id::AHits f9Hits = F9Id::ExecuteOriginal(q, n, lists, g_origPresentECL, g_origPresentECL == &HookECL);
     F9Id::ForwardScope f9IndependentPost;              // C4 派生提交拥有自己的调用链
+    ResizeR1::after(recordedBefore,q,n,lists);
     if (g_hotDiagOn) {
         const LONG c = InterlockedIncrement(&g_presentEclCalls);
         if (c == 1 || (c % 3000) == 0)
@@ -9699,8 +10614,10 @@ static void HookPresentECL(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
     }
     // C4-S3：present 队列 flush 后，若有 pending 的 T_src，提交 compute 转换 + 落槽（每帧只处理一次）
     // ★ v4 P13：取 pending 改到 g_c4Lock 独占下做（原来裸 CAS，与 BbHandoff/ClearC4State 有竞态）
-    if (q == (ID3D12CommandQueue*)g_presentQueue && C4TakePending())
-        C4Kick(q);
+    if (q == (ID3D12CommandQueue*)g_presentQueue) {
+        ResizeR1::Capture lease(captureTicket);
+        if (lease.active && C4TakePending()) C4Kick(q);
+    }
     F9Id::AfterExecute(f9Hits);
 }
 
@@ -10536,6 +11453,8 @@ extern "C" __declspec(dllexport) int AmdNrNeedFinal() {
     return 1;
 }
 extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigned frameTag) {
+    ResizeR1::Capture lease(ResizeR1::epoch.load());
+    if (!lease.active) return 1;
     g_c4HandoffSeen.store(true, std::memory_order_release);
     // ★ v4 P13：BbHandoff 闸门（第一道）。UI 停止期间不再登记 pending，并清掉可能残留的旧 pending。
     //   返回 1 而不是 0：addon 侧把返回值当"交接是否被接受"，这里拒收只在内部生效，
@@ -10690,68 +11609,179 @@ static void LoadResolvedNetworkSettings() {
         ApplyParams(live);
     });
 }
-static bool RebuildNetResolution(UINT wantW, UINT wantH, ID3D12Resource* color,
-                                 ID3D12Resource* mvRes, ID3D12Resource* depRes, ID3D12Resource* outp) {
-    Log("★ NR Scale 变化: %ux%u → %ux%u (mode=%d)，暂停 worker 并安全重建跨卡与 B 形态资源",
-        kNetW, kNetH, wantW, wantH, (int)g_nrScaleMode);
-    g_netRebuilding.store(true, std::memory_order_release);
-    bool paused = false;
+namespace ResizeR1 {
+static bool waitGpu(const char* name, ID3D12Fence* fence, UINT64 need, ULONGLONG deadline) {
+    const auto now = GetTickCount64();
+    const bool ok = WaitFenceBounded(fence, need, now < deadline ? DWORD(deadline-now) : 0);
+    const UINT64 done = fence ? fence->GetCompletedValue() : 0;
+    NrR3::log("r1.fence queue=%s done=%llu need=%llu ok=%d", name, done, need, int(ok && done!=UINT64_MAX));
+    return ok && done != UINT64_MAX && done >= need;
+}
+
+// This function is called with admission closed and both producer threads idle.
+// Outstanding game submissions must still be observable from the queue hooks.
+static const char* drainGpu() {
+    if (g_bpSyncBroken || g_bbSigOwed || g_hardFail) return "broken queue";
+    const auto deadline = GetTickCount64() + 1500;
+    while (outstanding.load()) {
+        if (GetTickCount64() >= deadline) return "unsubmitted game list";
+        Sleep(1);
+    }
+    if (lost.load()) return "game queue tracking overflow";
+    // No recording can be added here. The lock pairs with the last after().
+    AcquireSRWLockShared(&lock);
+    unsigned count=0;
+    while (count < _countof(submitted) && submitted[count]) ++count;
+    ReleaseSRWLockShared(&lock);
+    for (unsigned i=0;i<count;++i) {
+        auto* q = submitted[i].Get();
+        ComPtr<ID3D12Device> dev;
+        auto& marker = gameMarker;
+        if (FAILED(q->GetDevice(IID_PPV_ARGS(&dev))) ||
+            FAILED(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&marker))) ||
+            FAILED(q->Signal(marker.Get(),1))) return "game queue marker";
+        if (!waitGpu("game",marker.Get(),1,deadline)) return "game queue";
+        marker.Reset();
+    }
+    if (!waitGpu("worker",g_worker.fe.Get(),g_worker.fv,deadline)) return "worker fence";
+    // Native presentation can happen after the last copy fence. Include
+    // the actual flip, just as the swap-chain resize path does.
+    if (!BformDrainPresentForResize()) return "post-present fence";
+    if (!waitGpu("present",g_bpFe.Get(),g_bpFv,deadline)) return "present fence";
+    const auto capture = (std::max)({g_bbFvUsed[0],g_bbFvUsed[1],g_bbFvUsed[2]});
+    if (!waitGpu("capture",g_bbFe.Get(),capture,deadline)) return "capture fence";
+    if (!waitGpu("cross",g_xqFe2.Get(),g_xqFv2,deadline)) return "cross fence";
+    for (unsigned i=0;i<count;++i) submitted[i].Reset();
+    return nullptr;
+}
+
+static const char* stop() {
+    g_netRebuilding.store(true);
+    epoch.fetch_add(1);
+    const auto deadline=GetTickCount64()+1000;
+    while (captures.load()) {
+        if (GetTickCount64() >= deadline) return "capture busy";
+        Sleep(1);
+    }
+    ClearC4State();
     {
         std::unique_lock<std::mutex> lk(g_worker.m);
-        g_worker.pauseReq = true;
+        g_worker.pauseReq=true;
+        g_worker.hasIn=false;
         g_worker.cv.notify_all();
-        paused = g_worker.pausedCv.wait_for(lk, std::chrono::milliseconds(2000),
-            [&] { return g_worker.pausedAck || g_worker.exited || g_worker.quit; }) &&
-            g_worker.pausedAck && !g_worker.exited && !g_worker.quit;
+        if (!g_worker.pausedCv.wait_for(lk,std::chrono::milliseconds(2000), []{
+            return g_worker.pausedAck || g_worker.quit || g_worker.exited;
+        }) || !g_worker.pausedAck || g_worker.quit || g_worker.exited) return "worker pause";
     }
-    const UINT64 captureFv = (std::max)({g_bbFvUsed[0], g_bbFvUsed[1], g_bbFvUsed[2]});
-    if (!paused || g_bpSyncBroken ||
-        !WaitFenceBounded(g_worker.fe.Get(), g_worker.fv, kWorkerWaitMs) ||
-        !WaitFenceBounded(g_bpFe.Get(), g_bpFv, kWorkerWaitMs) ||
-        !WaitFenceBounded(g_bbFe.Get(), captureFv, kWorkerWaitMs) ||
-        !WaitFenceBounded(g_xqFe2.Get(), g_xqFv2, kWorkerWaitMs)) {
-        {
-            std::lock_guard<std::mutex> lk(g_worker.m);
-            g_worker.pauseReq = false;
-        }
-        g_worker.cv.notify_all();
-        g_netRebuilding.store(false, std::memory_order_release);
-        NrHardFail("NR Scale rebuild: old GPU resources are still in use");
-        return false;
-    }
-    for (auto& mh : g_mvHist) mh.Reset();
-    for (auto& dh : g_depthHist) dh.Reset();
-    g_depthPacked.Reset(); g_depthPackReady = false;
-    BformBpThreadDrain();
-    g_bformReady = false; g_bTexReady = false;
-    g_bTexC.Reset();
-    for (int i = 0; i < kBCompSlots; ++i) { g_bTexM[i].Reset(); g_bTexD[i].Reset(); }
-    g_upBuf.Reset(); g_upBufW.Reset(); g_upHeap.Reset(); g_upHeapW.Reset();
-    g_bDsReady = false; g_bDs1080.Reset(); g_bDs1080Pq.Reset();
-    g_bCompReady = false; g_bState.Reset(); g_bStateCleared = false;
-    g_worker.color.Reset(); g_worker.colorFp16.Reset(); g_worker.vel.Reset(); g_worker.depth.Reset();
-    g_worker.up.Reset(); g_worker.upPtr = nullptr;
-    g_worker.detHist[0].Reset(); g_worker.detHist[1].Reset(); g_worker.detOut.Reset();
-    g_worker.detHistValid = false;
-    g_worker.bMvZeroUp.Reset(); g_worker.rbPriv.Reset(); g_worker.bytesPriv = 0;
-    g_fastEngine.Reset();
+    if (!BformBpThreadDrain()) return "present thread busy";
+    return drainGpu();
+}
 
-    kNetW = wantW; kNetH = wantH;
-    ++g_buildGen;
-    bool ok = WorkerAllocNetResources() && BuildResources(g_dev.Get(), color, mvRes, depRes, outp);
-    for (int i = 0; i < K; ++i) {
-        g_slots[i].hasAnswer = false; g_slots[i].answerFrame = -1; g_slots[i].frame = -1; g_slots[i].captured = false;
+static void invalidate() {
+    R28BumpEpoch("resize");
+    const auto ep=uint16_t(InterlockedCompareExchange(&g_r28Epoch,0,0));
+    for (int i=0;i<K;++i) {
+        auto& slot=g_r28[i];
+        slot.T.store(-1); slot.fvColor.store(0); slot.leaseRv.store(0);
+        slot.bvProducer=0; slot.mvOk=slot.depOk=0; slot.pubQpc.store(0);
+        InterlockedExchange(&slot.gate,R28MakeGate(ep,0,R_FREE));
+        InterlockedExchange(&g_slotTag[i].valid,0);
+        g_slotTag[i].outputTex=nullptr;
+        g_slotReadyFv[i]=0;
+        g_slots[i].hasAnswer=false; g_slots[i].answerFrame=-1;
+        g_slots[i].frame=-1; g_slots[i].captured=false;
     }
-    g_dumpPhase = 0;
+    for (auto& stamp:g_bCompStamp) stamp={};
+    for (auto& p:g_pend) p.valid=false;
+    g_xferPendValid=false;
+    g_pendValid=false;
+    for (auto& heap:g_bbLastHeap) heap=nullptr;
+    for (auto& tex:g_bbLastTex) tex=nullptr;
+    AcquireSRWLockExclusive(&g_mvPairLock);
+    for (auto& p:g_mvPairPend) p={};
+    for (auto& f:g_fvMv) f={};
+    for (auto& c:g_rrCaptures) c={};
+    for (auto& t:g_mvHistT) t=-1;
+    MvPairRecountLocked();
+    ReleaseSRWLockExclusive(&g_mvPairLock);
+    // The guide slots own allocator/source references and their capture
+    // records were just invalidated. Retire both halves together.
+    {
+        std::lock_guard<std::mutex> guard(g_rrGuideMutex);
+        for (auto& guide:g_rrGuides) guide=RrGuideFrame{};
+    }
+    g_worker.detHistValid=false;
+    g_bStateCleared=false;
+    g_dumpPhase=0;
+    InterlockedExchange(&g_bDecFrame,-1);
+    InterlockedExchange(&g_uiPrimeLastSeq,-1);
+    InterlockedExchange(&g_ovGateShownEpoch,-1);
+}
+
+static void resume() {
+    AcquireSRWLockExclusive(&g_uiStateLock);
+    if (g_uiFeatureOn && (g_uiState.state==UIG_RUNNING || g_uiState.state==UIG_STARTING)) {
+        g_uiState.state=UIG_STARTING;
+        ++g_uiState.epoch; ++g_uiState.attempt;
+        g_uiState.minFrame=UINT(g_frame);
+        g_uiState.primeLeft=g_uiPrimeFrames;
+        g_uiState.timestamp=GetTickCount64();
+    }
+    ReleaseSRWLockExclusive(&g_uiStateLock);
     {
         std::lock_guard<std::mutex> lk(g_worker.m);
-        g_worker.forceHistoryReset = true;
-        g_worker.pauseReq = false;
-        g_worker.cv.notify_all();
+        g_worker.forceHistoryReset=true;
+        g_worker.pauseReq=false;
     }
-    g_netRebuilding.store(false, std::memory_order_release);
-    Log("★ NR Scale 重建%s：%ux%u", ok ? "完成" : "失败", kNetW, kNetH);
-    return ok;
+    g_worker.cv.notify_all();
+    epoch.fetch_add(1);
+    g_netRebuilding.store(false);
+}
+}
+
+static bool RebuildNetResolution(UINT wantW, UINT wantH, ID3D12Resource* color,
+                                 ID3D12Resource* mvRes, ID3D12Resource* depRes, ID3D12Resource* outp) {
+    UiGateBusyGuard busy;
+    const bool net = wantW!=kNetW || wantH!=kNetH;
+    NrR3::log("r1.begin render=%llux%u oldNet=%ux%u newNet=%ux%u",color->GetDesc().Width,color->GetDesc().Height,kNetW,kNetH,wantW,wantH);
+    OverlayGateCancel("resize");
+    HideOverlay();
+    if (const char* why=ResizeR1::stop()) {
+        // Keep the gate shut until shutdown. No old resource may be recycled.
+        NrR3::log("r1.abort reason=%s pending=%u",why,ResizeR1::outstanding.load());
+        NrHardFail(why);
+        return false;
+    }
+    NrR3::log("r1.drained release.begin rs=%p heap=%p",g_rs.Get(),g_heap.Get());
+    ResizeR1::invalidate();
+    if (net) {
+        for (auto& mh : g_mvHist) mh.Reset();
+        for (auto& dh : g_depthHist) dh.Reset();
+        g_depthPacked.Reset(); g_depthPackReady = false;
+        g_bformReady = false; g_bTexReady = false;
+        g_bTexC.Reset();
+        for (int i = 0; i < kBCompSlots; ++i) { g_bTexM[i].Reset(); g_bTexD[i].Reset(); }
+        g_upBuf.Reset(); g_upBufW.Reset(); g_upHeap.Reset(); g_upHeapW.Reset();
+        g_bDsReady = false; g_bDs1080.Reset(); g_bDs1080Pq.Reset();
+        g_bCompReady = false; g_bState.Reset(); g_bStateCleared = false;
+        g_worker.color.Reset(); g_worker.colorFp16.Reset(); g_worker.vel.Reset(); g_worker.depth.Reset();
+        g_worker.up.Reset(); g_worker.upPtr = nullptr;
+        g_worker.detHist[0].Reset(); g_worker.detHist[1].Reset(); g_worker.detOut.Reset();
+        g_worker.detHistValid = false;
+        g_worker.bMvZeroUp.Reset(); g_worker.rbPriv.Reset(); g_worker.bytesPriv = 0;
+        g_fastEngine.Reset();
+
+        kNetW = wantW; kNetH = wantH;
+    }
+    ++g_buildGen;
+    NrR3::gen.store(g_buildGen);
+    if ((net && !WorkerAllocNetResources()) || !BuildResources(g_dev.Get(),color,mvRes,depRes,outp)) {
+        NrHardFail("resize allocation");
+        return false;
+    }
+    ResizeR1::resume();
+    NrR3::log("r1.resume render=%ux%u net=%ux%u rs=%p heap=%p",g_cw,g_ch,kNetW,kNetH,g_rs.Get(),g_heap.Get());
+    return true;
 }
 
 namespace renodx {
@@ -10807,6 +11837,11 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     const int okRc = adapterDesc ? adapterDesc->okCode : 0;
     const int errRc = adapterDesc ? adapterDesc->errCode : -1;
     const bool rr = adapterDesc && adapterDesc->rayReconstruction;
+    ResizeR1::Evaluation evaluation;
+    if (!evaluation.acquired || g_netRebuilding.load() || g_hardFail) {
+        auto forward = (Fn)g_realDispatchFn;
+        return forward ? forward(ctx,cmdList,params) : errRc;
+    }
     AcquireSRWLockExclusive(&g_c4Lock);
     const bool sourceChanged = g_rrActive != rr;
     if (sourceChanged) {
@@ -11085,45 +12120,19 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             g_worker.forceHistoryReset = true;
         }
         if (chg) {
+            NrR3::log("resize.begin old=%ux%u new=%llux%u out=%llux%u fmt=%u net=%ux%u color=%p mv=%p depth=%p output=%p",lw,lh,dc2.Width,dc2.Height,do2.Width,do2.Height,unsigned(dc2.Format),kNetW,kNetH,color,mvRes,depRes,outp);
             Log("★ 目标变化: 尺寸 %ux%u fmt=%d / 输出 %ux%u → %ux%u fmt=%d / %ux%u，开始重建尺寸相关资源",
                 lw, lh, (int)lf, low, loh, (unsigned)dc2.Width, dc2.Height, (int)dc2.Format,
                 (unsigned)do2.Width, do2.Height);
-            Sleep(80);   // 给 GPU 一点时间排空上一帧的引用（务实做法）
-            // 2026-11-14 c4outp3：等待所有 C4 提交完成，确保堆重建前无 C4Kick 在飞
-            if (g_bbFe) {
-                UINT64 maxUsed = 0;
-                for (int i = 0; i < 3; ++i) if (g_bbFvUsed[i] > maxUsed) maxUsed = g_bbFvUsed[i];
-                if (!WaitFenceBounded(g_bbFe.Get(), maxUsed, kWorkerWaitMs)) {
-                    NrHardFail("DX12 resize: C4 capture still in flight");
-                    return real ? real(ctx, cmdList, params) : errRc;
-                }
-            }
-            ++g_buildGen;   // D0-OBS: BuildResources generation on the size-change rebuild path
-            Log("D0-OBS BUILDGEN: gen=%d mv=%p dep=%p",
-                g_buildGen, (const void*)mvRes, (const void*)depRes);
-            if (!BuildResources(g_dev.Get(), color, mvRes, depRes, outp)) {
-                Log("!! 重建失败 → 永久放弃 NR（游戏继续用自己的上采样）");
-                gaveUp = true; return real ? real(ctx, cmdList, params) : errRc;
-            }
-            for (int i = 0; i < K; ++i) {
-                g_slots[i].hasAnswer = false; g_slots[i].answerFrame = -1; g_slots[i].frame = -1; g_slots[i].captured = false;
-            }
-            {
-                std::lock_guard<std::mutex> lk(g_worker.m);
-                g_worker.forceHistoryReset = true;
-            }
-            Log("重建完成：%ux%u fmt=%d（网络输入为 %ux%u）", g_cw, g_ch, (int)g_cfmt, kNetW, kNetH);
         }
-    }
-    // ★ Stage 3 NR Scale：菜单切换倍率或相对倍率下主渲染尺寸变动 → 暂停 worker 后安全重建
-    if (inited && color && outp) {
-        UINT wantW = 1920, wantH = 1080;
-        ComputeNetDims((int)g_nrScaleMode, g_cw, g_ch, wantW, wantH);
-        if (wantW != kNetW || wantH != kNetH) {
-            if (!RebuildNetResolution(wantW, wantH, color, mvRes, depRes, outp)) {
-                Log("!! NR Scale 重建失败 → 永久放弃 NR");
-                gaveUp = true; return real ? real(ctx, cmdList, params) : errRc;
+        UINT wantW=0,wantH=0;
+        ComputeNetDims(int(g_nrScaleMode),UINT(dc2.Width),dc2.Height,wantW,wantH);
+        if (chg || wantW!=kNetW || wantH!=kNetH) {
+            if (!RebuildNetResolution(wantW,wantH,color,mvRes,depRes,outp)) {
+                gaveUp=true;
+                return real ? real(ctx,cmdList,params) : errRc;
             }
+            if (chg) NrR3::log("resize.done render=%ux%u net=%ux%u",g_cw,g_ch,kNetW,kNetH);
         }
     }
 
@@ -11146,6 +12155,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             if (g_bbFe) {
                 UINT64 maxUsed = 0;
                 for (int bi = 0; bi < 3; ++bi) if (g_bbFvUsed[bi] > maxUsed) maxUsed = g_bbFvUsed[bi];
+                if(NrR3::enabled())NrR3::log("resize.wait capture=%llu/%llu",g_bbFe->GetCompletedValue(),maxUsed);
                 if (!WaitFenceBounded(g_bbFe.Get(), maxUsed, kWorkerWaitMs)) {
                     NrHardFail("DX12 HDR change: C4 capture still in flight");
                     return real ? real(ctx, cmdList, params) : errRc;
@@ -11180,7 +12190,10 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         }
     }
     ID3D12DescriptorHeap* heaps[] = { g_heap.Get() };
-    if (!rr) cl->SetDescriptorHeaps(1, heaps);
+    if (!rr) {
+        ResizeR1::record(cl);
+        cl->SetDescriptorHeaps(1, heaps);
+    }
 
     if (BtIsEnabled()) {   // ★ D5 增强：派发间隔（纯观测）——游戏停帧 / 切 UI 时这里会出现 >200ms 的空档
         static ULONGLONG prevDispatch = 0, lastGapLog = 0;
@@ -11197,6 +12210,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     }
     const int N = g_frame++;
     g_frameNow = (int)N;   // Present 钩子用它给画面副本编号
+    if(NrR3::enabled()) NrR3::game.store(int(N));
     if (rr) {
         static bool rrAutoConfigured = false;
         if (!rrAutoConfigured) {
@@ -11207,6 +12221,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         if (directStateReady && g_c4On && g_bformOn && g_bformReady &&
             mvRes && depRes && g_mvPackReady && g_psoMvPack &&
             g_r28Mode_live() && InterlockedCompareExchange(&g_r28MvEn, 0, 0)) {
+            ResizeR1::record(cl);
             static bool s_loggedDirectUnified = false;
             if (!s_loggedDirectUnified) {
                 s_loggedDirectUnified = true;
@@ -11324,6 +12339,7 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         const bool captured = g_c4On && C4GateAllows() && g_r28Mode_live() &&
             InterlockedCompareExchange(&g_r28MvEn, 0, 0) &&
             RrCaptureGuides(N, cl, *adapterDesc);
+        if (captured) ResizeR1::record(cl);
         const int rc = real ? real(ctx, cmdList, params) : errRc;
         if (captured && rc == okRc) {
             AcquireSRWLockExclusive(&g_c4Lock);
@@ -11352,7 +12368,9 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
             //   Mirrors the A-form rebuild (the `static ID3D12Resource* lastMv` block) into B form.
             {
                 static ID3D12Resource* lastMvB = nullptr;
-                if (lastMvB != mvRes) {
+                static int lastMvGen = -1;
+                if (lastMvB != mvRes || lastMvGen != g_buildGen) {
+                    lastMvGen = g_buildGen;
                     lastMvB = mvRes;
                     D3D12_RESOURCE_DESC md1 = mvRes->GetDesc();
                     D3D12_SHADER_RESOURCE_VIEW_DESC sd1{};
@@ -12490,6 +13508,12 @@ static const OptiPluginApi kLegacyMenuApi = [] {
     api.Combo = [](const char* label, int32_t* value, const char* const* items, int32_t count, const bool*) {
         return ImGui::Combo(label, value, items, count);
     };
+    api.InputText = [](const char* label, char* buffer, size_t bufferSize) {
+        return ImGui::InputText(label, buffer, bufferSize);
+    };
+    api.ColorEdit = [](const char* label, float* rgba, bool withAlpha) {
+        return withAlpha ? ImGui::ColorEdit4(label, rgba) : ImGui::ColorEdit3(label, rgba);
+    };
     return api;
 }();
 
@@ -12497,7 +13521,9 @@ static void DrawDx12DispatchHud(ID3D12GraphicsCommandList* cl, ID3D12Resource* r
                                 D3D12_RESOURCE_STATES outputState) {
     if (InterlockedCompareExchange(&g_overlayApplied, 0, 0)) return;
     g_hudInFps.Tick();
-    if (g_hudOn.load(std::memory_order_relaxed) && cl && rt && g_dev) {
+    if (g_nrOn && !g_firstWarmupDone.load(std::memory_order_acquire))
+        BformUpdateWarmupProgress(false, false);
+    if (BformShouldDrawHud() && cl && rt && g_dev) {
         static int hudRing = 0;
         const TwoRadeonHud::HudPayload payload = BformBuildHudPayload(false, 0);
         g_aHudOverlay.Draw(g_dev.Get(), cl, rt, outputState, (hudRing++) & 7, payload);
@@ -12816,8 +13842,10 @@ bool AmdNrSubmitGameMenu(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, 
 }
 
 void AmdNrDrawHudOnPresent(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuffer) {
-    if (!g_rrActive || !cl || !backbuffer || !g_dev ||
-        !g_hudOn.load(std::memory_order_relaxed)) return;
+    if (!g_rrActive || !cl || !backbuffer || !g_dev) return;
+    if (g_nrOn && !g_firstWarmupDone.load(std::memory_order_acquire))
+        BformUpdateWarmupProgress(false, false);
+    if (!BformShouldDrawHud()) return;
     ComPtr<ID3D12Device> dev;
     if (SUCCEEDED(backbuffer->GetDevice(IID_PPV_ARGS(&dev))) && MenuSameObject(dev.Get(), g_dev.Get()))
         DrawDx12DispatchHud(cl, backbuffer, D3D12_RESOURCE_STATE_PRESENT);
@@ -12857,6 +13885,10 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
     int prevHudVk  = g_hotkeys.hudVk.load(std::memory_order_relaxed);
     int prevHudDetVk = g_hotkeys.hudDetailVk.load(std::memory_order_relaxed);
     int prevXefgVk = g_hotkeys.xefgVk.load(std::memory_order_relaxed);
+    int prevLayerVk[kMaxNrStackLayers]{};
+    bool pLayer[kMaxNrStackLayers]{};
+    for (int i = 0; i < kMaxNrStackLayers; ++i)
+        prevLayerVk[i] = NrMultiLayer::g_chain.toggleVk[i].load(std::memory_order_relaxed);
     bool pDel = false;
     bool pHud = false;
     bool pHudDet = false;
@@ -12912,6 +13944,21 @@ static DWORD WINAPI HotkeyThread(LPVOID) {
         }
         pXefg = dXefg;
         prevXefgVk = xefgVk;
+
+        for (int li = 0; li < kMaxNrStackLayers; ++li) {
+            const int lvk = NrMultiLayer::g_chain.toggleVk[li].load(std::memory_order_relaxed);
+            const bool dl = (lvk > 0) && ((GetAsyncKeyState(lvk) & 0x8000) != 0);
+            if (captureBusy || lvk != prevLayerVk[li]) {
+                pLayer[li] = dl;
+            } else if (dl && !pLayer[li]) {
+                const bool nextFlip = !NrMultiLayer::g_chain.flipped[li].load(std::memory_order_relaxed);
+                NrMultiLayer::g_chain.flipped[li].store(nextFlip, std::memory_order_relaxed);
+                Log("*** %s: 第 %d 层 NR 运行时翻转 (%s) ***", TwoRadeonNrKeyName(lvk).c_str(), li + 1,
+                    nextFlip ? "已翻转" : "恢复原状");
+            }
+            pLayer[li] = dl;
+            prevLayerVk[li] = lvk;
+        }
 
         const bool dHud = (hudVk > 0) && ((GetAsyncKeyState(hudVk) & 0x8000) != 0);
         if (captureBusy || hudVk != prevHudVk) {

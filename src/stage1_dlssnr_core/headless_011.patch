@@ -1,0 +1,1558 @@
+file stub/nr_clean_ngx_stubs.cpp 201ca08d84f465b79636155576d7adc89cc2011af6ef1b99c5c3fc995463e39d
+@@ -58,12 +58,13 @@
+ const char* canary_name(Canary) { return "disabled"; }
+ void start() {}
+ bool enabled() { return false; }
++bool fell_back_recently() { return false; }
+ void on_device(ID3D12Device*) {}
+ Canary canary() { return Canary::kNotRun; }
+ nr::arch::GpuArch arch() { return nr::arch::GpuArch::unknown; }
+ uint32_t gfx11_mach() { return 0; }
+ void set_gfx11_mach(uint32_t) {}
+-void set_enabled(bool) {}
++uint32_t set_enabled(bool) { return ERROR_NOT_SUPPORTED; }
+ std::wstring aco_folder() { return {}; }
+ Status status() { return {}; }
+ void note_backend(const char*, bool, bool) {}
+file core/nr_control_shared.hpp 51965b79a32b25e2692e709667f23ec57daaddfefa438df5164920301425ea95
+file pe/nr_dlssnr_model.cpp cbb5ae86d3eb708aaac8b64c95c1a8b20441922bbd175358e548b48b7a174824
+@@ -26,6 +26,12 @@
+ 
+ #include "nr_path_win.hpp"
+ #include "nr_dlssnr_model.hpp"
++#include "nr_core_extensions.h"
++#include <cstdio>
++#include <cwctype>
++#include <tlhelp32.h>
++namespace nr::pe::bridge { void two_radeon_nr_shutdown_all(); }
++namespace nr::pe::split { void two_radeon_nr_shutdown_all(); }
+ #include "nr_pe_config.hpp"
+ #include "nr_pe_interop.hpp"
+ #include "nr_pe_log.hpp"
+@@ -59,6 +65,14 @@
+ using nr::pe::log;
+ 
+ namespace nr::dlssnr {
++
++static thread_local int two_radeon_nr_pre_history = -1, two_radeon_nr_new_noise = -1;
++static thread_local float two_radeon_nr_post_history = -1.0f;
++void two_radeon_nr_temporal(int pre, float post, int noise) {
++    two_radeon_nr_pre_history = pre;
++    two_radeon_nr_post_history = post;
++    two_radeon_nr_new_noise = noise;
++}
+ 
+ // The per-feature staging buffers of the NR_DEBUG_READBACK=1 instrumentation, defined below with the
+ // rest of it. Null in every build and every run where the variable is not set.
+@@ -152,6 +166,7 @@
+ // in one process would be two networks and twice the weights. A process that loads both DLLs is
+ // handled on top of that, in nr_ngx_core.cpp, which delegates to the forwarder's exports when the
+ // forwarder module is already there.
++[[maybe_unused]] auto& two_radeon_nr_stats_lifetime = nr::pe::stats::store();
+ std::unique_ptr<nr::pe::Session> g_d3d12_session;
+ std::unique_ptr<nr::pe::Session> g_vk_session;
+ // A nonterminal delayed network keeps its intermediate activations until the
+@@ -626,6 +641,12 @@
+     c.noise_every_frame = in.noise_every_frame != 0;
+     c.reversible_mode = in.proxy_curve;
+     c.model_capture_allowed = in.model_capture_allowed;
++    if (two_radeon_nr_pre_history >= 0) c.pre_history = two_radeon_nr_pre_history != 0;
++    if (two_radeon_nr_post_history >= 0.0f) c.history_strength = two_radeon_nr_post_history;
++    if (two_radeon_nr_new_noise >= 0) {
++        c.noise_every_frame = two_radeon_nr_new_noise != 0;
++        c.seed_fixed = !c.noise_every_frame;
++    }
+     return c;
+ }
+ 
+@@ -1402,6 +1423,37 @@
+ // vectors arrive already scaled by the working/active ratio the caller computed
+ // (DlssNr_Dx12.cpp: guideMvScaleX * workWidth/width). The reference forwarder computes no ratio of its
+ // own -- it writes the number it is given straight into DLSSNR.MVecScaleX -- and neither does this.
++
++#include "nr_processing_core.inl"
++
++static thread_local bool two_radeon_nr_produced_d3d12 = false;
++extern "C" __declspec(dllexport) unsigned TwoRadeonNrProducedOutputV1() noexcept {
++    return two_radeon_nr_produced_d3d12 ? 1u : 0u;
++}
++
++extern "C" __declspec(dllexport) int TwoRadeonNrGetStatusV1(TwoRadeonNrStatus* out) {
++    if (!out || out->size != sizeof(*out)) return 0;
++    std::unique_lock<std::recursive_mutex> lock(g_lock, std::try_to_lock);
++    if (!lock.owns_lock()) return 0;
++    *out = {};
++    out->size = sizeof(*out);
++    if (!g_d3d12_session) return 1;
++    const auto s = g_d3d12_session->state();
++    if (s.aco_rdna3) out->flags |= kTwoRadeonNrRdn3;
++    if (s.aco != 0 && !s.aco_rdna3) out->flags |= kTwoRadeonNrRdn4;
++    if (s.building) out->flags |= kTwoRadeonNrBuilding;
++    for (int i = 0; i < nr::kNetworkChoices; ++i)
++        if (!s.unavailable[i].empty()) out->unavailableModels |= 1u << i;
++    if (s.running_net >= 0)
++        std::snprintf(out->running, sizeof(out->running), "%s", nr::network_label(s.running_net));
++    if (s.want_net >= 0)
++        std::snprintf(out->requested, sizeof(out->requested), "%s", nr::network_label(s.want_net));
++    const std::string reason = !s.status.empty() ? s.status
++        : (s.want_net >= 0 && s.want_net < nr::kNetworkChoices ? s.unavailable[s.want_net] : std::string());
++    std::snprintf(out->reason, sizeof(out->reason), "%s", reason.c_str());
++    return 1;
++}
++
+ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3D12Resource* color,
+                    ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* output,
+                    unsigned int width, unsigned int height, const Rect& depth_rect,
+@@ -1409,6 +1461,7 @@
+                    float mv_scale_x, float mv_scale_y) {
+     std::lock_guard<std::recursive_mutex> guard(g_lock);
+     g_last_error.clear();
++    two_radeon_nr_produced_d3d12 = false;
+ 
+     if (!f || !cmd || !color || !output) {
+         g_last_error = "invalid model feature or resources";
+@@ -1567,6 +1620,7 @@
+             frame.renodx_settings = nullptr;
+         }
+         if (backend(frame)) {
++            two_radeon_nr_produced_d3d12 = nr::pe::d3d12_passthrough::backend_produced();
+             count_passthrough(nr::pe::d3d12_passthrough::backend_produced() ? 0 : 1);
+             {
+                 const auto ns = nr::pe::d3d12_passthrough::backend_net_status();
+@@ -1765,6 +1819,7 @@
+                            panel_guides_d3d12(color, motion, depth, motion_rect, resources.reset, mv_scale_x, mv_scale_y), ran);
+         }
+         device->Release();
++        two_radeon_nr_produced_d3d12 = ran;
+         if (!ran && session.failed()) return static_cast<int>(NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
+         return static_cast<int>(NVSDK_NGX_Result_Success);
+     }
+@@ -1796,10 +1851,109 @@
+         report_control(session, f, 1, width, height, &rf.settings, g_live_d3d12.size(), render_w, render_h,
+                        panel_guides_d3d12(color, motion, depth, motion_rect, resources.reset, mv_scale_x, mv_scale_y), ran);
+         device->Release();
++        two_radeon_nr_produced_d3d12 = ran;
+         if (!ran && session.failed()) return static_cast<int>(NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
+         return static_cast<int>(NVSDK_NGX_Result_Success);
+     }
+-    if (!skipped && !seed_always) {
++    if (two_radeon_nr_processing) {
++        if (!skipped) {
++            // Flush vkd3d-proton transfer batches before the upstream stages record raw Vulkan.
++            D3D12_RESOURCE_BARRIER uav{};
++            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++            cmd->ResourceBarrier(1, &uav);
++            if (two_radeon_nr_processing->mode == NrProcessing::Wilsjo2) {
++                seed();
++                auto settings = two_radeon_nr_processing_settings().wilsjo2;
++                two_radeon_nr_processing_fast(settings, two_radeon_nr_processing->fast);
++                settings.style = f->controls.style;
++                settings.intensity = f->controls.intensity;
++                settings.local_structure = f->controls.local_structure;
++                settings.local_tone = f->controls.local_tone;
++                settings.skin_structure = f->controls.skin_structure;
++                settings.auto_mask = f->controls.automatic_mask;
++                settings.pre_history = two_radeon_nr_pre_history != 0;
++                settings.history_strength = two_radeon_nr_post_history < 0.0f ? 1.0f : two_radeon_nr_post_history;
++                settings.noise_every_frame = two_radeon_nr_new_noise != 0;
++                nr::pe::Session::Wilsjo2Frame wf;
++                wf.settings = &settings;
++                wf.preprocess = f->controls.preprocess;
++                wf.at_present = (two_radeon_nr_processing->flags & NrProcessing::kFormB) != 0;
++                wf.before_upscale = !wf.at_present;
++                wf.fast_motion = resources.motion != nullptr;
++                if (two_radeon_nr_hdr) {
++                    if (wf.at_present) {
++                        uint32_t w2e = two_radeon_nr_w2_present_encoding(
++                            two_radeon_nr_hdr->colorSpace, (two_radeon_nr_hdr->flags & NrProcessing::kHdrColorSpaceKnown) != 0,
++                            DXGI_FORMAT(two_radeon_nr_hdr->dxgiFormat));
++                        if (!w2e) w2e = two_radeon_nr_hdr->presentEncoding;
++                        wf.hdr = (w2e != 1u && w2e != 0u);
++                        wf.pq = (w2e == 2u);
++                        wf.pre_exposure = 1.0f;
++                        if (wf.hdr) {
++                            settings.white_point_scale = 203.0f / 80.0f;
++                            settings.white_point_source = 0;
++                        }
++                    } else {
++                        wf.hdr = (two_radeon_nr_hdr->flags & NrProcessing::kHdrIsHdr) != 0;
++                        wf.pq = (two_radeon_nr_hdr->flags & NrProcessing::kHdrPqConvert) != 0;
++                        wf.pre_exposure = two_radeon_nr_hdr->preExposure > 0.0f ? two_radeon_nr_hdr->preExposure : 1.0f;
++                        wf.exposure = static_cast<ID3D12Resource*>(two_radeon_nr_hdr->exposureResource);
++                        wf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(two_radeon_nr_hdr->exposureState);
++                    }
++                }
++                resources.wilsjo2 = &wf;
++                ran = session.run_after(device, cmd, output, kOutputState, resources, f->controls);
++                resources.wilsjo2 = nullptr;
++            } else {
++                nr::pe::Session::RenoDXFrame rf;
++                rf.settings = two_radeon_nr_processing_settings().renodx.values;
++                two_radeon_nr_processing_fast(rf.settings, two_radeon_nr_processing->fast);
++                rf.settings.style = f->controls.style;
++                rf.settings.intensity = f->controls.intensity;
++                rf.settings.local_structure = f->controls.local_structure;
++                rf.settings.local_tone = f->controls.local_tone;
++                rf.settings.skin_structure = f->controls.skin_structure;
++                rf.settings.auto_mask = f->controls.automatic_mask;
++                rf.settings.noise_every_frame = two_radeon_nr_new_noise != 0;
++                rf.settings.pre_history = two_radeon_nr_pre_history != 0;
++                rf.settings.post_history = two_radeon_nr_post_history < 0.0f ? 1.0f : two_radeon_nr_post_history;
++                rf.preprocess = f->controls.preprocess;
++                rf.after_upscale = (two_radeon_nr_processing->flags & NrProcessing::kFormB) != 0;
++                rf.fast_motion_available = resources.motion != nullptr;
++                if (two_radeon_nr_hdr) {
++                    if (rf.after_upscale) {
++                        uint32_t enc = two_radeon_nr_present_encoding(
++                            rf.settings, two_radeon_nr_hdr->colorSpace,
++                            (two_radeon_nr_hdr->flags & NrProcessing::kHdrColorSpaceKnown) != 0,
++                            DXGI_FORMAT(two_radeon_nr_hdr->dxgiFormat));
++                        if (!enc) enc = two_radeon_nr_hdr->presentEncoding;
++                        rf.present = enc ? enc : 1u;
++                        rf.present_white_nits = two_radeon_nr_present_white_of(rf.settings, two_radeon_nr_hdr->windowsWhiteNits);
++                        rf.hdr_flag = (rf.present == 3u);
++                        rf.create_flags_known = false;
++                    } else {
++                        rf.present = 0u;
++                        rf.hdr_flag = (two_radeon_nr_hdr->flags & NrProcessing::kHdrIsHdr) != 0;
++                        rf.exposure = static_cast<ID3D12Resource*>(two_radeon_nr_hdr->exposureResource);
++                        rf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(two_radeon_nr_hdr->exposureState);
++                        rf.pre_exposure = two_radeon_nr_hdr->preExposure > 0.0f ? two_radeon_nr_hdr->preExposure : 1.0f;
++                        rf.exposure_scale = two_radeon_nr_hdr->exposureScale;
++                        rf.auto_exposure = (two_radeon_nr_hdr->flags & NrProcessing::kHdrAutoExposure) != 0;
++                        rf.create_flags_known = (two_radeon_nr_hdr->flags & NrProcessing::kHdrCreateFlagsKnown) != 0;
++                    }
++                } else {
++                    // 2RadeonNR supplies an SDR editing proxy even when its storage is FP16.
++                    rf.present = 1;
++                    if (!rf.after_upscale) rf.settings.present_guides = 0;
++                }
++                ran = session.run_renodx(device, cmd, output, kOutputState, resources,
++                                         f->controls, color, kColorState, rf);
++                if (!ran) seed();
++            }
++        } else {
++            seed();
++        }
++    } else if (!skipped && !seed_always) {
+         // the seed copy's D3D12 transitions were also what made vkd3d-proton
+         // flush transfer work it batches on the CPU (a caller's CopyTextureRegion into the colour)
+         // into the command buffer before our raw Vulkan commands. A global UAV barrier - a real
+@@ -1810,7 +1964,7 @@
+         cmd->ResourceBarrier(1, &uav);
+         ran = session.run_after(device, cmd, output, kOutputState, resources, f->controls, color, kColorState);
+     }
+-    if (!ran) {
++    if (!two_radeon_nr_processing && !ran) {
+         seed();
+         ran = skipped ? false : session.run_after(device, cmd, output, kOutputState, resources, f->controls);
+     }
+@@ -1833,6 +1987,7 @@
+     // unenhanced frame: that is a Success with a passthrough in the log, exactly as the reference
+     // behaves while NGX is still initialising. Only Session::failed() - a hard, latched fault - is
+     // worth telling the host about, because only that one will not fix itself.
++    two_radeon_nr_produced_d3d12 = ran;
+     const char* why = ran ? nullptr
+                       : skipped ? "skipped(NR_DEBUG_SKIP_PASS)"
+                       : session.failed() ? "failed"
+@@ -1955,6 +2110,19 @@
+     g_split_lock=lock; g_split_unlock=unlock;
+     if (g_split_vk) g_split_vk->set_queue_lock(lock,unlock);
+     vk_session().set_queue_lock(lock, unlock);
++}
++
++
++void shutdown_d3d12() {
++    {
++        std::lock_guard<std::recursive_mutex> lock(g_lock);
++        if (g_d3d12_session) g_d3d12_session->log_totals();
++        g_split_d3d12.reset();
++        g_d3d12_session.reset();
++        g_last_error.clear();
++    }
++    nr::pe::split::two_radeon_nr_shutdown_all();
++    nr::pe::bridge::two_radeon_nr_shutdown_all();
+ }
+ 
+ void abandon_at_exit() {
+file core/nr_graph.cpp 3fb7c1373375c7f4f1d7a917359d5860f9e23cb9b891471b64b5233eee7b269e
+@@ -173,8 +173,8 @@
+     if (!NR_TCHAIN_TILES || g_chain_epoch_word == 0xFFFFFFFFu) return false;
+     const char* e = std::getenv("NR_TCHAIN");
+     if (rdna3) {
+-        // RDNA3 initial default: explicit barriers. Chaining is opt-in via NR_TCHAIN=1.
+-        return e && *e && std::atoi(e) != 0;
++        // 2RadeonNR: RDNA3 defaults NR_TCHAIN on cleanly (matching 20261204-ultra-new benchmarks); NR_TCHAIN=0 opts out.
++        return !(e && *e && std::atoi(e) == 0);
+     } else {
+         return !(e && *e && std::atoi(e) == 0);
+     }
+@@ -1629,6 +1629,8 @@
+     // room to get back (reload_network).
+     std::vector<uint8_t> host_weights;
+     size_t act_want{};
++    std::vector<uint16_t> student_weights;
++    VkDeviceSize student_wgt_off{};
+     ~GraphArenas() {
+         if (noise.device) noise.destroy();
+         if (wgt.mapped) vkUnmapMemory(device, wgt.memory);
+@@ -2617,8 +2619,12 @@
+                     size_t(C), size_t(Hg)), 256))
+                 : 0u;
+             {
+-                const std::vector<float> raw = load_f16(std::string(base) + ".attn_pos_bias.bin");
+-                need_values(raw, size_t(heads) * 4096, std::string(base) + ".attn_pos_bias.bin");
++                std::string bias_path = std::string(base) + ".attn_pos_bias.bin";
++                if (const char* ov = nr::build_cfg("NR_RDNA3_ATTN_DIR"); ov && *ov && !pre && !post && s.layer == 0 && (s.block == 62 || s.block == 63)) {
++                    const std::string cand = std::string(ov) + "/block" + std::to_string(s.block) + ".layer0.layer.attn_pos_bias.bin";
++                    if (std::filesystem::is_regular_file(nr::u8::path(cand))) bias_path = cand;
++                }
++                const std::vector<float> raw = load_f16(bias_path);
+                 std::vector<float> bias(size_t(heads) * 4096);
+                 for (int h = 0; h < heads; ++h) {
+                     const std::vector<float> one(raw.begin() + size_t(h) * 4096,
+@@ -2633,12 +2639,13 @@
+                 g_audit_bias = (math_profile == 2 || math_profile == 3) ? bias : std::vector<float>();
+                 // Recovered position bias is already FP16. Widen only when
+                 // adding it to FP32 logits; no new numerical rounding.
+-                if (fixed_attention && !swin_bias_f16 && heads == 1 && C == 32) {
+-                    // the fixed probability table right after the bias: [query][key] = e4m3(f16(baked bias)), the
++                if (fixed_attention && !swin_bias_f16 && ((heads == 1 && C == 32) ||
++                    (nr::build_cfg("NR_RDNA3_ATTN_DIR") && *nr::build_cfg("NR_RDNA3_ATTN_DIR") && !pre && !post && s.layer == 0 && (s.block == 62 || s.block == 63)))) {
++                    // the fixed probability table right after the bias: [head][query][key] = e4m3(f16(baked bias)), the
+                     // trained probabilities (attn_pos_bias.bin carries them as bias = (P - 1.30078125) / 0.044921875)
+-                    std::vector<uint8_t> blob(bias.size() * 4 + 4096);
++                    std::vector<uint8_t> blob(bias.size() * 4 + bias.size());
+                     std::memcpy(blob.data(), bias.data(), bias.size() * 4);
+-                    for (size_t i = 0; i < 4096; ++i) blob[bias.size() * 4 + i] = tin::f_to_e4m3(tin::round_f16(bias[i]));
++                    for (size_t i = 0; i < bias.size(); ++i) blob[bias.size() * 4 + i] = tin::f_to_e4m3(tin::round_f16(bias[i]));
+                     p.b_off = uint32_t(put(blob, 16) / 4);
+                 } else
+                 p.b_off = swin_bias_f16 ? uint32_t(put_f16(bias) / 2)
+file core/nr_ini_int4.hpp e94409529986bf918225f05fb40255982f4daaffbad6d734938086583a75882d
+@@ -17,6 +17,7 @@
+     if (v == "1" || v == "balanced") return 1;
+     if (v == "2" || v == "performance") return 2;
+     if (v == "3" || v == "ultra performance" || v == "ultraperformance" || v == "ultra") return 3;
++    if (v == "4" || v == "experimental" || v == "experimental ultra" || v == "experimental ultra performance" || v == "ultra-new") return 4;
+     return -1;
+ }
+ // section: the network's codename, lower case ("cc_silver_aardwold_optimized", "cc_small_fp8_optimized")
+file core/nr_ini_network.hpp 511143fb83491d4d3bf79fd811dfa97dcea71ce2743dd17aa83510c3a5fec374
+@@ -1,3 +1,5 @@
++#ifndef NR_INI_NETWORK_HPP_GUARD
++#define NR_INI_NETWORK_HPP_GUARD
+ #pragma once
+ // [Network] in dlssnr-amd.ini: Model (which model the network runs) and Motion Without Depth (where the pre block
+ // reads the motion vectors), read by the runtime when it builds the network. ini_network: -1 for no file, no
+@@ -31,20 +33,23 @@
+ enum NetworkChoice : int {
+     kSmallFp8 = 0, kSilverAardwold = 1, kSilverAardwoldOptimized = 2, kSmallFp8Optimized = 3,
+     kSilverAardwoldOptimizedFp8 = 4, kSilverAardwoldOptimizedPerformance = 5, kSilverAardwoldOptimizedUltra = 6,
+-    kSmallFp8OptimizedPerformance = 7, kSmallFp8OptimizedUltra = 8, kNetworkChoices = 9
++    kSmallFp8OptimizedPerformance = 7, kSmallFp8OptimizedUltra = 8,
++    kSilverAardwoldOptimizedExperimental = 9, kSmallFp8OptimizedExperimental = 10, kNetworkChoices = 11
+ };
+ // [CC_SILVER_AARDWOLD_OPTIMIZED] Layers: 0 Quality, 1 Balanced, 2 Performance, 3 Ultra Performance (the default).
+ // [CC_SMALL_FP8_OPTIMIZED] Layers (its own level, the same values): Quality the default.
+ inline constexpr int kLayersQuality = 0, kLayersBalanced = 1, kLayersPerformance = 2, kLayersUltra = 3,
+-                     kLayersDefault = kLayersUltra, kSmallFp8LayersDefault = kLayersQuality, kLayersCount = 4;
++                     kLayersExperimentalUltra = 4,
++                     kLayersDefault = kLayersUltra, kSmallFp8LayersDefault = kLayersQuality, kLayersCount = 5;
+ // CC_SILVER_AARDWOLD_OPTIMIZED at any of its levels
+ inline bool network_silver_aardwold_optimized(int n) {
+     return n == kSilverAardwoldOptimized || n == kSilverAardwoldOptimizedFp8 || n == kSilverAardwoldOptimizedPerformance ||
+-           n == kSilverAardwoldOptimizedUltra;
++           n == kSilverAardwoldOptimizedUltra || n == kSilverAardwoldOptimizedExperimental;
+ }
+ // CC_SMALL_FP8_OPTIMIZED at any of its levels
+ inline bool network_small_fp8_optimized(int n) {
+-    return n == kSmallFp8Optimized || n == kSmallFp8OptimizedPerformance || n == kSmallFp8OptimizedUltra;
++    return n == kSmallFp8Optimized || n == kSmallFp8OptimizedPerformance || n == kSmallFp8OptimizedUltra ||
++           n == kSmallFp8OptimizedExperimental;
+ }
+ // a network whose level its Layers key picks
+ inline bool network_levelled(int n) { return network_silver_aardwold_optimized(n) || network_small_fp8_optimized(n); }
+@@ -52,11 +57,13 @@
+ // CC_SMALL_FP8_OPTIMIZED has three: Balanced runs Quality.
+ inline int network_with_layers(int n, int level) {
+     if (network_small_fp8_optimized(n))
+-        return level == kLayersUltra ? kSmallFp8OptimizedUltra
++        return level == kLayersExperimentalUltra ? kSmallFp8OptimizedExperimental
++             : level == kLayersUltra ? kSmallFp8OptimizedUltra
+              : level == kLayersPerformance ? kSmallFp8OptimizedPerformance : kSmallFp8Optimized;
+     return !network_silver_aardwold_optimized(n) ? n : level == kLayersQuality ? kSilverAardwoldOptimizedFp8
+          : level == kLayersPerformance ? kSilverAardwoldOptimizedPerformance
+-         : level == kLayersUltra ? kSilverAardwoldOptimizedUltra : kSilverAardwoldOptimized;
++         : level == kLayersUltra ? kSilverAardwoldOptimizedUltra
++         : level == kLayersExperimentalUltra ? kSilverAardwoldOptimizedExperimental : kSilverAardwoldOptimized;
+ }
+ // The same with each optimized network's own level ([CC_SILVER_AARDWOLD_OPTIMIZED] Layers, [CC_SMALL_FP8_OPTIMIZED]
+ // Layers).
+@@ -65,15 +72,17 @@
+ }
+ inline int network_layers(int n) {
+     if (network_small_fp8_optimized(n))
+-        return n == kSmallFp8OptimizedUltra ? kLayersUltra : n == kSmallFp8OptimizedPerformance ? kLayersPerformance
+-             : kLayersQuality;
++        return n == kSmallFp8OptimizedExperimental ? kLayersExperimentalUltra : n == kSmallFp8OptimizedUltra ? kLayersUltra
++             : n == kSmallFp8OptimizedPerformance ? kLayersPerformance : kLayersQuality;
+     return n == kSilverAardwoldOptimizedFp8 ? kLayersQuality : n == kSilverAardwoldOptimizedPerformance ? kLayersPerformance
+-         : n == kSilverAardwoldOptimizedUltra ? kLayersUltra : kLayersBalanced;
++         : n == kSilverAardwoldOptimizedUltra ? kLayersUltra
++         : n == kSilverAardwoldOptimizedExperimental ? kLayersExperimentalUltra : kLayersBalanced;
+ }
+ // A level's word (the Layers keys also take these; the logs and the OSD show them).
+ inline const char* layers_word(int level) {
+     return level == kLayersQuality ? "quality" : level == kLayersPerformance ? "performance"
+-         : level == kLayersUltra ? "ultra performance" : "balanced";
++         : level == kLayersUltra ? "ultra performance"
++         : level == kLayersExperimentalUltra ? "experimental ultra performance" : "balanced";
+ }
+ // The order the networks are listed in (CC_SMALL_FP8's two together, then CC_SILVER_AARDWOLD's; each optimized network
+ // once, as its Layers key picks its level) and the hotkey cycles them in. kNetworkOrder: every network, for the
+@@ -82,8 +91,9 @@
+ inline constexpr int kNetworkList[kNetworkListed] = {kSmallFp8, kSmallFp8Optimized, kSilverAardwold,
+                                                      kSilverAardwoldOptimized};
+ inline constexpr int kNetworkOrder[kNetworkChoices] = {kSmallFp8, kSmallFp8Optimized, kSmallFp8OptimizedPerformance,
+-    kSmallFp8OptimizedUltra, kSilverAardwold, kSilverAardwoldOptimizedFp8, kSilverAardwoldOptimized, kSilverAardwoldOptimizedPerformance,
+-    kSilverAardwoldOptimizedUltra};
++    kSmallFp8OptimizedUltra, kSmallFp8OptimizedExperimental, kSilverAardwold, kSilverAardwoldOptimizedFp8,
++    kSilverAardwoldOptimized, kSilverAardwoldOptimizedPerformance, kSilverAardwoldOptimizedUltra,
++    kSilverAardwoldOptimizedExperimental};
+ // The list's entry of a network (an optimized network's levels: its own entry).
+ inline int network_listed(int n) {
+     return network_silver_aardwold_optimized(n) ? kSilverAardwoldOptimized : network_small_fp8_optimized(n) ? kSmallFp8Optimized : n;
+@@ -108,7 +118,9 @@
+          : n == kSilverAardwoldOptimizedUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: ultra performance)"
+          : n == kSmallFp8Optimized ? "CC_SMALL_FP8_OPTIMIZED (layers: quality)"
+          : n == kSmallFp8OptimizedPerformance ? "CC_SMALL_FP8_OPTIMIZED (layers: performance)"
++         : n == kSilverAardwoldOptimizedExperimental ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: experimental ultra performance)"
+          : n == kSmallFp8OptimizedUltra ? "CC_SMALL_FP8_OPTIMIZED (layers: ultra performance)"
++         : n == kSmallFp8OptimizedExperimental ? "CC_SMALL_FP8_OPTIMIZED (layers: experimental ultra performance)"
+          : network_codename(n);
+ }
+ // A codename; -1 for anything else (case-insensitive). CC_SILVER_AARDWOLD_OPTIMIZED: kSilverAardwoldOptimized,
+@@ -178,3 +190,5 @@
+     return r;
+ }
+ }  // namespace nr
++
++#endif
+file pe/nr_ngx_core.cpp 0d68e7a72681f071e3c87f664a206d31e1bff781b1e42a235867cac26a6ca674
+@@ -44,6 +44,11 @@
+ 
+ #include "nr_path_win.hpp"
+ #include "nr_dlssnr_model.hpp"
++#include "nr_pe_bridge.hpp"
++#include <cmath>
++#include <vector>
++namespace nr::dlssnr { void shutdown_d3d12(); void two_radeon_nr_temporal(int, float, int); }
++namespace nr::pe::split { void abandon_at_exit(); }
+ #include "nr_ngx_abi.hpp"
+ #include "nr_pe_config.hpp"
+ #include "nr_pe_crash.hpp"
+@@ -594,8 +599,23 @@
+ }
+ 
+ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown(void) {
+-    std::lock_guard<std::mutex> guard(g_lock);
+-    g_d3d12_inited = false;
++    {
++        std::lock_guard<std::mutex> guard(g_feature_lock);
++        std::vector<NgxFeature*> frames;
++        for (auto* f : g_features)
++            if (f->api == NgxFeature::Api::D3D12) frames.push_back(f);
++        for (auto* f : frames) {
++            g_features.erase(f);
++            if (f->foreign) forwarder().release(f->foreign);
++            else if (f->model) nr::dlssnr::release_d3d12(f->model);
++            delete f;
++        }
++    }
++    {
++        std::lock_guard<std::mutex> guard(g_lock);
++        g_d3d12_inited = false;
++    }
++    nr::dlssnr::shutdown_d3d12();
+     return NVSDK_NGX_Result_Success;
+ }
+ 
+@@ -784,6 +804,17 @@
+     void* foreign = f->foreign;
+     guard.unlock();   // the model has its own lock, and evaluate records a whole frame under it
+ 
++
++    unsigned int on = 0;
++    float strength = -1.0f, value = 0.0f;
++    const int pre = r.uint("DLSSNR.2RadeonNR.PreHistory", &on) ? int(on != 0) : -1;
++    const int noise = r.uint("DLSSNR.2RadeonNR.NewNoiseEveryFrame", &on) ? int(on != 0) : -1;
++    if (r.real("DLSSNR.2RadeonNR.PostHistory", &value) && std::isfinite(value))
++        strength = value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
++    struct ResetTemporal {
++        ~ResetTemporal() { nr::dlssnr::two_radeon_nr_temporal(-1, -1.0f, -1); }
++    } clear_temporal;
++    nr::dlssnr::two_radeon_nr_temporal(pre, strength, noise);
+     const int result =
+         foreign ? forwarder().evaluate(cmd, foreign, const_cast<NVSDK_NGX_Parameter*>(params), color,
+                                        depth, motion, output, width, height, depth_rect.width,
+@@ -1172,6 +1203,10 @@
+         // OptiScaler loads this module during its own initialisation, before any Vulkan device
+         // exists: the one moment its device hook can still be corrected. See nr_pe_optifix.hpp.
+         nr::pe::fix_optiscaler();
++    } else if (reason == DLL_PROCESS_DETACH && reserved) {
++        nr::pe::split::abandon_at_exit();
++        nr::dlssnr::abandon_at_exit();
++        nr::pe::bridge::Device::abandon_at_exit();
+     }
+     return TRUE;
+ }
+file pe/nr_pe_bridge.cpp e28c0725ed0aceadb1503f98013f4d358723ecd6b6a05077f14cf2fa89c906dc
+@@ -153,6 +153,12 @@
+ 
+ bool creating_device() { return tl_creating; }
+ bool is_own_device(VkDevice device) { return device && device == g_own_device.load(); }
++
++void two_radeon_nr_shutdown_all() {
++    std::lock_guard<std::mutex> lock(g_device_mutex);
++    g_own_device.store(VK_NULL_HANDLE);
++    g_adapters.clear();
++}
+ 
+ void Device::abandon_at_exit() {
+     std::lock_guard<std::mutex> guard(g_device_mutex);
+@@ -417,10 +423,46 @@
+     return true;
+ }
+ 
++struct Device::HeapPool {
++    struct Block { uint64_t offset; uint64_t size; };
++    ID3D12Device* d3d_device{};
++    ID3D12Heap* d3d_heap{};
++    VkDeviceMemory vk_memory{};
++    uint64_t size_bytes{};
++    uint32_t vk_memory_type{};
++    uint32_t live_allocs{};
++    std::vector<Block> free_blocks;
++
++    bool alloc_block(uint64_t size, uint64_t align, uint64_t* out_off) {
++        for (size_t i = 0; i < free_blocks.size(); ++i) {
++            const Block blk = free_blocks[i];
++            const uint64_t aligned = ((blk.offset + align - 1) / align) * align;
++            if (aligned < blk.offset || aligned + size > blk.offset + blk.size) continue;
++            const uint64_t tail_off = aligned + size;
++            const uint64_t tail_sz = (blk.offset + blk.size) - tail_off;
++            free_blocks.erase(free_blocks.begin() + long(i));
++            if (tail_sz > 0) free_blocks.insert(free_blocks.begin() + long(i), {tail_off, tail_sz});
++            if (aligned > blk.offset) free_blocks.insert(free_blocks.begin() + long(i), {blk.offset, aligned - blk.offset});
++            *out_off = aligned;
++            return true;
++        }
++        return false;
++    }
++};
++
+ Device::~Device() {
+     // Process exit: the driver may already be gone; only what is certainly safe.
+     if (device_) {
+         vkDeviceWaitIdle(device_);
++        for (auto& b : buried_) {
++            if (b.d3d) b.d3d->Release();
++        }
++        buried_.clear();
++        for (auto& p : pools_) {
++            if (p->vk_memory) vkFreeMemory(device_, p->vk_memory, nullptr);
++            if (p->d3d_heap) p->d3d_heap->Release();
++        }
++        pools_.clear();
+         for (auto& j : jobs_) if (j->fence) vkDestroyFence(device_, j->fence, nullptr);
+         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
+         if (layout_pool_) vkDestroyCommandPool(device_, layout_pool_, nullptr);
+@@ -593,6 +635,13 @@
+         *why = "the driver cannot import a D3D12 texture of VkFormat " + std::to_string(unsigned(vk));
+         return false;
+     }
++    std::string pool_why;
++    if (create_d3d12_pooled(device, width, height, format, vk, storage, out, &pool_why)) return true;
++    static bool noted_pool_fallback = false;
++    if (!noted_pool_fallback && !pool_why.empty()) {
++        noted_pool_fallback = true;
++        log("[nr] bridge: shared heap pool unavailable (%s); using per-resource shared handle", pool_why.c_str());
++    }
+     D3D12_HEAP_PROPERTIES heap{};
+     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+     D3D12_RESOURCE_DESC desc{};
+@@ -613,8 +662,15 @@
+     HANDLE handle = nullptr;
+     hr = device->CreateSharedHandle(resource, nullptr, GENERIC_ALL, nullptr, &handle);
+     if (FAILED(hr) || !handle) {
++        const DWORD gle = GetLastError();
++        const HRESULT rem = device->GetDeviceRemovedReason();
+         resource->Release();
+-        *why = "could not share the D3D12 texture";
++        char text[192];
++        std::snprintf(text, sizeof text,
++                      "could not share the D3D12 texture (hr=0x%08lX handle=%p gle=%lu rem=0x%08lX dev=%p %ux%u fmt=%u flags=0x%x)",
++                      (unsigned long)hr, handle, (unsigned long)gle, (unsigned long)rem, (void*)device,
++                      width, height, unsigned(format), unsigned(desc.Flags));
++        *why = text;
+         return false;
+     }
+     const bool ok = import_image(handle, type, width, height, vk, storage, out, why);
+@@ -863,6 +919,231 @@
+     return r == VK_SUCCESS;
+ }
+ 
++void Device::release_pool_region(HeapPool* pool, uint64_t offset, uint64_t size) {
++    if (!pool || !size) return;
++    std::lock_guard<std::mutex> guard(pool_mutex_);
++    for (size_t idx = 0; idx < pools_.size(); ++idx) {
++        if (pools_[idx].get() != pool) continue;
++        if (pool->live_allocs > 0) --pool->live_allocs;
++        auto& blocks = pool->free_blocks;
++        auto it = blocks.begin();
++        while (it != blocks.end() && it->offset < offset) ++it;
++        it = blocks.insert(it, {offset, size});
++        if (it + 1 != blocks.end() && it->offset + it->size == (it + 1)->offset) {
++            it->size += (it + 1)->size;
++            blocks.erase(it + 1);
++        }
++        if (it != blocks.begin() && (it - 1)->offset + (it - 1)->size == it->offset) {
++            (it - 1)->size += it->size;
++            blocks.erase(it);
++        }
++        if (pool->live_allocs == 0 && pools_.size() > 1) {
++            if (pool->vk_memory && device_) vkFreeMemory(device_, pool->vk_memory, nullptr);
++            if (pool->d3d_heap) pool->d3d_heap->Release();
++            pools_.erase(pools_.begin() + long(idx));
++        }
++        return;
++    }
++}
++
++void Device::sweep_buried() {
++    std::lock_guard<std::mutex> guard(sync_mutex_);
++    sweep_buried_locked();
++}
++
++bool Device::create_d3d12_pooled(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
++                                 VkFormat vk, bool storage, Image* out, std::string* why) {
++    static const bool enabled = [] {
++        char value[2]{};
++        const DWORD n = GetEnvironmentVariableA("NR_D3D12_HEAP_POOL", value, sizeof value);
++        return !(n == 1 && value[0] == '0');
++    }();
++    if (!enabled) { *why = "disabled by NR_D3D12_HEAP_POOL=0"; return false; }
++
++    sweep_buried();
++
++    VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT;
++    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ci.pNext = &ext;
++    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = vk; ci.extent = {width, height, 1};
++    ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
++    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
++    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++               (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
++    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    VkImage vk_img = VK_NULL_HANDLE;
++    if (vkCreateImage(device_, &ci, nullptr, &vk_img) != VK_SUCCESS) {
++        *why = "vkCreateImage(D3D12_HEAP_BIT) failed";
++        return false;
++    }
++    VkMemoryRequirements req{};
++    vkGetImageMemoryRequirements(device_, vk_img, &req);
++
++    D3D12_RESOURCE_DESC desc{};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = width; desc.Height = height; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
++    desc.Format = format; desc.SampleDesc.Count = 1;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    desc.Flags = storage ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
++    const D3D12_RESOURCE_ALLOCATION_INFO rai = device->GetResourceAllocationInfo(0, 1, &desc);
++    if (rai.SizeInBytes == 0 || rai.SizeInBytes == UINT64_MAX) {
++        vkDestroyImage(device_, vk_img, nullptr);
++        *why = "GetResourceAllocationInfo failed";
++        return false;
++    }
++    const uint64_t alloc_size = std::max<uint64_t>(rai.SizeInBytes, req.size);
++    const uint64_t alloc_align = std::max<uint64_t>({
++        rai.Alignment ? rai.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
++        req.alignment ? req.alignment : 1ULL,
++        uint64_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
++    });
++
++    HeapPool* chosen_pool = nullptr;
++    uint64_t alloc_offset = 0;
++    {
++        std::lock_guard<std::mutex> guard(pool_mutex_);
++        for (auto& p : pools_) {
++            if (p->d3d_device != device) continue;
++            if (((1u << p->vk_memory_type) & req.memoryTypeBits) == 0) continue;
++            if (p->alloc_block(alloc_size, alloc_align, &alloc_offset)) {
++                ++p->live_allocs;
++                chosen_pool = p.get();
++                break;
++            }
++        }
++        if (!chosen_pool) {
++            const uint64_t min_mb = ((alloc_size + (1ULL << 20) - 1) / (1ULL << 20)) * (1ULL << 20);
++            const uint64_t cands[] = {
++                std::max<uint64_t>(256ULL << 20, min_mb),
++                std::max<uint64_t>(128ULL << 20, min_mb),
++                std::max<uint64_t>(64ULL << 20, min_mb),
++            };
++            for (size_t ci_sz = 0; ci_sz < 3 && !chosen_pool; ++ci_sz) {
++                if (ci_sz > 0 && cands[ci_sz] == cands[ci_sz - 1]) continue;
++                D3D12_HEAP_DESC hd{};
++                hd.SizeInBytes = cands[ci_sz];
++                hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++                hd.Flags = D3D12_HEAP_FLAG_SHARED;
++                ID3D12Heap* d3d_heap = nullptr;
++                HRESULT hhr = device->CreateHeap(&hd, IID_PPV_ARGS(&d3d_heap));
++                if (FAILED(hhr) || !d3d_heap) {
++                    char msg[96];
++                    std::snprintf(msg, sizeof msg, "CreateHeap(%lluMB)=0x%08lX",
++                                  (unsigned long long)(hd.SizeInBytes >> 20), (unsigned long)hhr);
++                    *why = msg;
++                    continue;
++                }
++                HANDLE sh = nullptr;
++                HRESULT shr = device->CreateSharedHandle(d3d_heap, nullptr, GENERIC_ALL, nullptr, &sh);
++                if (FAILED(shr) || !sh) {
++                    d3d_heap->Release();
++                    char msg[96];
++                    std::snprintf(msg, sizeof msg, "CreateSharedHandle(heap)=0x%08lX", (unsigned long)shr);
++                    *why = msg;
++                    break;
++                }
++                VkMemoryWin32HandlePropertiesKHR hp{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
++                const VkResult pr = get_handle_properties_(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT, sh, &hp);
++                if (pr != VK_SUCCESS || !hp.memoryTypeBits) {
++                    CloseHandle(sh);
++                    d3d_heap->Release();
++                    *why = "vkGetMemoryWin32HandlePropertiesKHR(D3D12_HEAP_BIT) failed (" + std::to_string(int(pr)) + ")";
++                    break;
++                }
++                const uint32_t bits = req.memoryTypeBits & hp.memoryTypeBits;
++                uint32_t type_index = memory_.memoryTypeCount;
++                for (uint32_t i = 0; i < memory_.memoryTypeCount && type_index == memory_.memoryTypeCount; ++i)
++                    if ((bits & (1u << i)) && (memory_.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++                        type_index = i;
++                for (uint32_t i = 0; i < memory_.memoryTypeCount && type_index == memory_.memoryTypeCount; ++i)
++                    if (bits & (1u << i)) type_index = i;
++                if (type_index == memory_.memoryTypeCount) {
++                    CloseHandle(sh);
++                    d3d_heap->Release();
++                    *why = "no compatible Vulkan memory type for D3D12_HEAP_BIT";
++                    break;
++                }
++                VkImportMemoryWin32HandleInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
++                imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT;
++                imp.handle = sh;
++                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++                mai.pNext = &imp;
++                mai.allocationSize = hd.SizeInBytes;
++                mai.memoryTypeIndex = type_index;
++                VkDeviceMemory vk_mem = VK_NULL_HANDLE;
++                const VkResult ar = vkAllocateMemory(device_, &mai, nullptr, &vk_mem);
++                CloseHandle(sh);
++                if (ar != VK_SUCCESS || !vk_mem) {
++                    d3d_heap->Release();
++                    *why = "vkAllocateMemory(D3D12_HEAP_BIT) failed (" + std::to_string(int(ar)) + ")";
++                    break;
++                }
++                auto np = std::make_unique<HeapPool>();
++                np->d3d_device = device;
++                np->d3d_heap = d3d_heap;
++                np->vk_memory = vk_mem;
++                np->size_bytes = hd.SizeInBytes;
++                np->vk_memory_type = type_index;
++                np->free_blocks.push_back({0, hd.SizeInBytes});
++                np->alloc_block(alloc_size, alloc_align, &alloc_offset);
++                np->live_allocs = 1;
++                chosen_pool = np.get();
++                pools_.push_back(std::move(np));
++                log("[nr] bridge: shared D3D12 heap pool %llu MB ready (dev=%p memType=%u pools=%zu)",
++                    (unsigned long long)(hd.SizeInBytes >> 20), (void*)device, type_index, pools_.size());
++            }
++        }
++    }
++
++    if (!chosen_pool) {
++        vkDestroyImage(device_, vk_img, nullptr);
++        if (why->empty()) *why = "shared heap pool exhausted";
++        return false;
++    }
++
++    ID3D12Resource* resource = nullptr;
++    const HRESULT phr = device->CreatePlacedResource(chosen_pool->d3d_heap, alloc_offset, &desc,
++                                                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
++    if (FAILED(phr) || !resource) {
++        release_pool_region(chosen_pool, alloc_offset, alloc_size);
++        vkDestroyImage(device_, vk_img, nullptr);
++        char msg[96];
++        std::snprintf(msg, sizeof msg, "CreatePlacedResource=0x%08lX", (unsigned long)phr);
++        *why = msg;
++        return false;
++    }
++    const VkResult br = vkBindImageMemory(device_, vk_img, chosen_pool->vk_memory, alloc_offset);
++    if (br != VK_SUCCESS) {
++        resource->Release();
++        release_pool_region(chosen_pool, alloc_offset, alloc_size);
++        vkDestroyImage(device_, vk_img, nullptr);
++        *why = "vkBindImageMemory(pool) failed (" + std::to_string(int(br)) + ")";
++        return false;
++    }
++    if (!initial_layout(vk_img, why)) {
++        resource->Release();
++        release_pool_region(chosen_pool, alloc_offset, alloc_size);
++        vkDestroyImage(device_, vk_img, nullptr);
++        return false;
++    }
++    out->d3d = resource;
++    out->dxgi = format;
++    out->image = vk_img;
++    out->memory = VK_NULL_HANDLE;
++    out->format = vk;
++    out->usage = ci.usage;
++    out->width = width;
++    out->height = height;
++    out->storage = storage;
++    out->device = device;
++    out->heap_pool = chosen_pool;
++    out->heap_offset = alloc_offset;
++    out->heap_size = alloc_size;
++    return true;
++}
++
+ void Device::bury(Image& image) {
+     if (image.image) vkDestroyImage(device_, image.image, nullptr);
+     if (image.memory) vkFreeMemory(device_, image.memory, nullptr);
+@@ -876,7 +1157,10 @@
+         std::lock_guard<std::mutex> guard(sync_mutex_);
+         uint64_t mark = 0;
+         for (auto& t : timelines_) if (t.owner == hand_over_queue_ && t.semaphore) mark = t.value;
+-        buried_.push_back({image.d3d, mark, hand_over_queue_});
++        buried_.push_back({image.d3d, mark, hand_over_queue_,
++                           static_cast<HeapPool*>(image.heap_pool), image.heap_offset, image.heap_size});
++    } else if (image.heap_pool) {
++        release_pool_region(static_cast<HeapPool*>(image.heap_pool), image.heap_offset, image.heap_size);
+     }
+     image = Image{};
+ }
+@@ -888,6 +1172,9 @@
+         const uint64_t completed = completed_locked(buried_[i].queue ? buried_[i].queue : hand_over_queue_, &known);
+         if (known && (completed == UINT64_MAX || completed > buried_[i].mark)) {
+             buried_[i].d3d->Release();
++            if (buried_[i].heap_pool) {
++                release_pool_region(buried_[i].heap_pool, buried_[i].heap_offset, buried_[i].heap_size);
++            }
+             buried_.erase(buried_.begin() + long(i));
+         }
+     }
+@@ -921,6 +1208,7 @@
+     if (image.image) vkDestroyImage(device_, image.image, nullptr);
+     if (image.memory) vkFreeMemory(device_, image.memory, nullptr);
+     if (image.d3d) image.d3d->Release();
++    if (image.heap_pool) release_pool_region(static_cast<HeapPool*>(image.heap_pool), image.heap_offset, image.heap_size);
+     image = Image{};
+ }
+ 
+file pe/nr_pe_bridge.hpp 18e4f393f8f8fa8c99a387fb8ed8a5a5b650a9a4305ea7a7775221e2ba73abff
+@@ -45,6 +45,9 @@
+     bool storage{};   // created with unordered access / STORAGE (the format allows it)
+     bool keyed{};   // created with SHARED_KEYEDMUTEX (requires DXGI 1.1+)
+     const void* device{};   // the D3D device that created the D3D side (its resources are not another's)
++    void* heap_pool{};      // non-null when placed inside a Device shared heap pool
++    uint64_t heap_offset{};
++    uint64_t heap_size{};
+     explicit operator bool() const { return image != VK_NULL_HANDLE; }
+     bool matches(uint32_t w, uint32_t h, DXGI_FORMAT f, const void* d) const {
+         return image && width == w && height == h && dxgi == f && device == d;
+@@ -183,7 +186,15 @@
+     LUID luid_{};
+     nr::arch::GpuArch arch_{nr::arch::GpuArch::unknown};
+     bool unidentified_ = false;   // refused only because AMD's driver could not be asked yet (Device::get asks again)
+-    struct Buried { IUnknown* d3d; uint64_t mark; IUnknown* queue; };   // `mark` on `queue`'s shared fence
++    struct HeapPool;
++    struct Buried {
++        IUnknown* d3d;
++        uint64_t mark;
++        IUnknown* queue;
++        HeapPool* heap_pool{};
++        uint64_t heap_offset{};
++        uint64_t heap_size{};
++    };   // `mark` on `queue`'s shared fence
+     std::vector<Buried> buried_;   // under sync_mutex_
+     void sweep_buried_locked();
+     IUnknown* hand_over_queue_{};   // the one D3D12 queue (or D3D11 context) the hand-overs run on now
+@@ -195,6 +206,12 @@
+     void bind_hand_over_locked(IUnknown* queue);
+     uint64_t completed_locked(IUnknown* queue, bool* known);   // its shared fence's completed value (UINT64_MAX: gone)
+     bool lost_{};
++    std::mutex pool_mutex_;
++    std::vector<std::unique_ptr<HeapPool>> pools_;
++    bool create_d3d12_pooled(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
++                             VkFormat vk, bool storage, Image* out, std::string* why);
++    void release_pool_region(HeapPool* pool, uint64_t offset, uint64_t size);
++    void sweep_buried();
+     bool import_image(HANDLE handle, VkExternalMemoryHandleTypeFlagBits type, uint32_t width, uint32_t height,
+                       VkFormat format, bool storage, Image* out, std::string* why);
+     bool external_ok(VkFormat format, VkImageUsageFlags usage, VkExternalMemoryHandleTypeFlagBits type,
+file pe/nr_pe_config.cpp f33e9a2b7383ea6bfa6920f46213a6674cf85514630c25f94554a7363001d03e
+@@ -2109,7 +2109,9 @@
+         {nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold, nr::kSmallFp8},   // kSilverAardwoldOptimizedPerformance
+         {nr::kSilverAardwoldOptimizedPerformance, nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold},  // kSilverAardwoldOptimizedUltra
+         {nr::kSmallFp8Optimized, nr::kSmallFp8, nr::kSilverAardwold, nr::kSilverAardwoldOptimizedFp8},        // kSmallFp8OptimizedPerformance
+-        {nr::kSmallFp8OptimizedPerformance, nr::kSmallFp8Optimized, nr::kSmallFp8, nr::kSilverAardwold}};     // kSmallFp8OptimizedUltra
++        {nr::kSmallFp8OptimizedPerformance, nr::kSmallFp8Optimized, nr::kSmallFp8, nr::kSilverAardwold},     // kSmallFp8OptimizedUltra
++        {nr::kSilverAardwoldOptimizedUltra, nr::kSilverAardwoldOptimizedPerformance, nr::kSilverAardwoldOptimized, nr::kSilverAardwold},   // kSilverAardwoldOptimizedExperimental
++        {nr::kSmallFp8OptimizedUltra, nr::kSmallFp8OptimizedPerformance, nr::kSmallFp8Optimized, nr::kSmallFp8}};                         // kSmallFp8OptimizedExperimental
+     for (int c : order[n]) if (available(c)) return c;
+     return n;
+ }
+@@ -2118,8 +2120,10 @@
+ // run here).
+ int NetworkSwitch::listed(int c) const {
+     int n = nr::network_with_levels(c, file_.silver_aardwold_layers, file_.small_fp8_layers);
++    if (n == nr::kSmallFp8OptimizedExperimental && !available(n)) n = nr::kSmallFp8OptimizedUltra;
+     if (n == nr::kSmallFp8OptimizedUltra && !available(n)) n = nr::kSmallFp8OptimizedPerformance;
+     if (n == nr::kSmallFp8OptimizedPerformance && !available(n)) return nr::kSmallFp8Optimized;
++    if (n == nr::kSilverAardwoldOptimizedExperimental && !available(n)) n = nr::kSilverAardwoldOptimizedUltra;
+     if (n == nr::kSilverAardwoldOptimizedUltra && !available(n)) n = nr::kSilverAardwoldOptimizedPerformance;
+     if (n == nr::kSilverAardwoldOptimizedPerformance && !available(n)) n = nr::kSilverAardwoldOptimized;
+     return n == nr::kSilverAardwoldOptimized && !available(n) ? nr::kSilverAardwoldOptimizedFp8 : n;
+file pe/nr_pe_crash.cpp d53c7f73bdaa3ee02e774952b07d98fe4c598892905999458337b92a42647279
+@@ -191,6 +191,13 @@
+ 
+ LONG CALLBACK on_exception(EXCEPTION_POINTERS* ep) {
+     LastErrorGuard guard;
++    static thread_local bool inside = false;
++    if (inside) return EXCEPTION_CONTINUE_SEARCH;
++    struct ReentryGuard {
++        bool& active;
++        explicit ReentryGuard(bool& value) : active(value) { active = true; }
++        ~ReentryGuard() { active = false; }
++    } reentry(inside);
+     const EXCEPTION_RECORD* rec = ep ? ep->ExceptionRecord : nullptr;
+     if (!rec) return EXCEPTION_CONTINUE_SEARCH;
+     if (!is_our_context(rec, ep->ContextRecord)) return EXCEPTION_CONTINUE_SEARCH;
+@@ -224,6 +231,8 @@
+ 
+ void install_crash_watch(void* host_addr) {
+     if (handler) return;
++    char skip[8]{};
++    if (GetEnvironmentVariableA("NR_NO_CRASH_WATCH", skip, sizeof skip) && skip[0] == '1') return;
+     HMODULE self_mod = nullptr;
+     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&install_crash_watch), &self_mod))
+file pe/nr_pe_d3d12split.cpp 98bf51cf5db97081c945a4438e712a5340855662734e102ff286bba04c37906f
+@@ -478,6 +478,7 @@
+ // copy in and the continuation's copy out give the frame back as it came).
+ std::unordered_map<void*, std::vector<Cont*>> g_held;
+ std::atomic<int> g_held_count{0};
++std::atomic<bool> g_exiting{false};
+ // Continuations of a list that was reset or released: finished once their last execution is.
+ void unhold(void* self) {
+     auto it = g_held.find(self);
+@@ -544,6 +545,7 @@
+ }
+ 
+ void forget_list(void* self) {
++    if (g_exiting.load(std::memory_order_acquire)) return;
+     if (g_pending.load(std::memory_order_acquire) || g_held_count.load(std::memory_order_acquire)) {
+         std::lock_guard<std::recursive_mutex> guard(g_mutex);
+         auto it = g_cuts.find(self);
+@@ -575,6 +577,7 @@
+ 
+ ULONG STDMETHODCALLTYPE hk_Release(List* self) {
+     const ULONG left = orig_fn<ULONG(STDMETHODCALLTYPE*)(List*)>(self, kRelease)(self);
++    if (g_exiting.load(std::memory_order_acquire)) return left;
+     // Gone: a new list may be created at this address, and must neither inherit this one's state nor
+     // be redirected into this one's continuation.
+     if (left == 0) {
+@@ -591,6 +594,8 @@
+ 
+ 
+ HRESULT STDMETHODCALLTYPE hk_Reset(List* self, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pso) {
++    if (g_exiting.load(std::memory_order_acquire))
++        return orig_fn<HRESULT(STDMETHODCALLTYPE*)(List*, ID3D12CommandAllocator*, ID3D12PipelineState*)>(self, kReset)(self, allocator, pso);
+     if (g_pending.load(std::memory_order_acquire) || g_held_count.load(std::memory_order_acquire)) {
+         std::lock_guard<std::recursive_mutex> guard(g_mutex);
+         unhold(self);
+@@ -1102,6 +1107,7 @@
+     // Patching is under g_mutex; the class table only grows, so a lookup outside it is safe once the
+     // hook it led here through exists.
+     const PFN_Execute execute = execute_of(q);
++    if (g_exiting.load(std::memory_order_acquire)) { execute(q, n, lists); return; }
+     // After the first evaluates, every execution step by step (trace_arm)
+     const int tr = trace_execute();
+     if (tr) log("[nr] trace x%d: ExecuteCommandLists in (queue %p, %u lists, thread %lu)", tr, static_cast<void*>(q), n,
+@@ -1412,6 +1418,7 @@
+         if (g_device_classes[i].vtable == vt) create = reinterpret_cast<PFN_CreateCommandList>(g_device_classes[i].create);
+     if (!create && n) create = reinterpret_cast<PFN_CreateCommandList>(g_device_classes[n - 1].create);
+     const HRESULT hr = create(d, mask, type, alloc, pso, riid, out);
++    if (g_exiting.load(std::memory_order_acquire)) return hr;
+     if (SUCCEEDED(hr) && out && *out) {
+         ID3D12GraphicsCommandList* list = nullptr;
+         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
+@@ -1700,6 +1707,39 @@
+ void invalidate(const std::shared_ptr<nr::gpu::Recording>&) {}
+ #else
+ 
++void abandon_at_exit() {
++    g_exiting.store(true, std::memory_order_release);
++    g_pending.store(0, std::memory_order_release);
++    g_held_count.store(0, std::memory_order_release);
++    g_booked.store(false, std::memory_order_release);
++    g_rt.active = 0;
++}
++
++void two_radeon_nr_shutdown_all() {
++    std::lock_guard<std::recursive_mutex> lock(g_mutex);
++    for (auto& p : g_rt.pairs) { p.from = nullptr; p.to = nullptr; }
++    g_rt.active = 0;
++    g_cuts.clear();
++    g_pending.store(0, std::memory_order_release);
++    g_held.clear();
++    g_held_count.store(0, std::memory_order_release);
++    g_recordings.clear();
++    g_booked.store(false, std::memory_order_release);
++    for (auto& c : g_conts) {
++        if (c->list) c->list->Release();
++        if (c->allocator) c->allocator->Release();
++        if (c->device) c->device->Release();
++    }
++    g_conts.clear();
++    for (auto& qf : g_queue_fences) {
++        if (qf.fence) qf.fence->Release();
++        if (qf.queue) qf.queue->Release();
++    }
++    g_queue_fences.clear();
++    t_last_direct = nullptr;
++    t_last_seen = nullptr;
++}
++
+ ID3D12CommandQueue* last_direct_queue() { return t_last_direct; }
+ 
+ std::shared_ptr<nr::gpu::Recording> book(ID3D12CommandList* list) {
+file pe/nr_pe_log.cpp 366f18d9e1f956bbfeb3807002adf32619d930e67d57622e43126f907bffc5d1
+@@ -26,6 +26,23 @@
+     return slash == std::string::npos ? std::string{} : s.substr(0, slash);
+ }
+ 
++std::string unmirror_reframework_storage(std::string folder) {
++    while (folder.size() > 1 && (folder.back() == '\\' || folder.back() == '/')) folder.pop_back();
++    const auto slash = folder.find_last_of("\\/");
++    if (slash == std::string::npos) return folder;
++    if (_stricmp(folder.c_str() + slash + 1, "_storage_") != 0) return folder;
++    const std::string parent = folder.substr(0, slash);
++    if (parent.empty()) return folder;
++    auto exists_u8 = [](const std::string& u8) {
++        wchar_t w[MAX_PATH * 4]{};
++        if (!MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), -1, w, MAX_PATH * 4)) return false;
++        return GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
++    };
++    if (exists_u8(parent + "\\dlssnr-amd") || exists_u8(parent + "\\dlssnr_core.dll"))
++        return parent;
++    return folder;
++}
++
+ std::string resolve_folder() {
+     HMODULE self = self_module;
+     if (!self)
+@@ -34,11 +51,11 @@
+                            reinterpret_cast<LPCSTR>(&resolve_folder), &self);
+     if (self) {
+         std::string folder = folder_of(self);
+-        if (!folder.empty()) return folder;
++        if (!folder.empty()) return unmirror_reframework_storage(std::move(folder));
+     }
+     // Last resort: the executable's own directory, which is where a drop-in
+     // module was copied to in the first place.
+-    return folder_of(nullptr);
++    return unmirror_reframework_storage(folder_of(nullptr));
+ }
+ 
+ std::string resolve_path() {
+file pe/nr_pe_session.cpp 1c4cb89ca012868f4af5cb1ef865bb725040a43a28c5f454b6bb4e2fcc700d8c
+@@ -1521,8 +1521,10 @@
+         // a layer's optimized network: at the level its Layers key says (lower when it cannot run)
+         int layer = call_net < 0 || call_net >= nr::kNetworkChoices ? call_net
+                   : nr::network_with_levels(call_net, net_switch.file().silver_aardwold_layers, net_switch.file().small_fp8_layers);
++        if (layer == nr::kSmallFp8OptimizedExperimental && !net_switch.available(layer)) layer = nr::kSmallFp8OptimizedUltra;
+         if (layer == nr::kSmallFp8OptimizedUltra && !net_switch.available(layer)) layer = nr::kSmallFp8OptimizedPerformance;
+         if (layer == nr::kSmallFp8OptimizedPerformance && !net_switch.available(layer)) layer = nr::kSmallFp8Optimized;
++        if (layer == nr::kSilverAardwoldOptimizedExperimental && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimizedUltra;
+         if (layer == nr::kSilverAardwoldOptimizedUltra && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimizedPerformance;
+         if (layer == nr::kSilverAardwoldOptimizedPerformance && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimized;
+         if (layer == nr::kSilverAardwoldOptimized && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimizedFp8;
+@@ -2013,12 +2015,12 @@
+ static BuildMemory build_memory(int net) {
+     switch (net) {
+         case nr::kSmallFp8: case nr::kSmallFp8Optimized: case nr::kSmallFp8OptimizedPerformance:
+-        case nr::kSmallFp8OptimizedUltra: return {NR_MEM_SMALL};
++        case nr::kSmallFp8OptimizedUltra: case nr::kSmallFp8OptimizedExperimental: return {NR_MEM_SMALL};
+         case nr::kSilverAardwold: return {NR_MEM_ORIGINAL};
+         case nr::kSilverAardwoldOptimizedFp8: return {NR_MEM_OPT_QUALITY};
+         case nr::kSilverAardwoldOptimized: return {NR_MEM_OPT_BALANCED};
+         case nr::kSilverAardwoldOptimizedPerformance: return {NR_MEM_OPT_PERFORMANCE};
+-        case nr::kSilverAardwoldOptimizedUltra: return {NR_MEM_OPT_ULTRA};
++        case nr::kSilverAardwoldOptimizedUltra: case nr::kSilverAardwoldOptimizedExperimental: return {NR_MEM_OPT_ULTRA};
+         default: return {NR_MEM_LARGEST};
+     }
+ }
+@@ -3462,6 +3464,12 @@
+     else
+         net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not in this build");
+ #endif
++    if (!rdna3)
++        net_switch.unavailable(nr::kSmallFp8OptimizedExperimental, "experimental ultra performance is RDNA3-only (use Ultra Performance on RDNA4)");
++    else if (!net_switch.reason(nr::kSmallFp8OptimizedUltra).empty())
++        net_switch.unavailable(nr::kSmallFp8OptimizedExperimental, net_switch.reason(nr::kSmallFp8OptimizedUltra));
++    else if (!exists("dlssnr-amd\\aco\\rdna3\\CC_SMALL_FP8_OPTIMIZED-experimental\\shaders\\vit-int4.txt"))
++        net_switch.unavailable(nr::kSmallFp8OptimizedExperimental, "its RDNA3 experimental ultra shaders are not installed");
+     // CC_SILVER_AARDWOLD_OPTIMIZED (Quality; ACO Mode only), then its int4 layers on top (Balanced, then Performance,
+     // Ultra Performance)
+     if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
+@@ -3498,6 +3506,16 @@
+         else if (!exists(dir))
+             net_switch.unavailable(lv, "not installed (run install.bat again)");
+     }
++    if (!rdna3)
++        net_switch.unavailable(nr::kSilverAardwoldOptimizedExperimental, "experimental ultra performance is RDNA3-only (use Ultra Performance on RDNA4)");
++    else if (!net_switch.reason(nr::kSilverAardwoldOptimized).empty())
++        net_switch.unavailable(nr::kSilverAardwoldOptimizedExperimental, net_switch.reason(nr::kSilverAardwoldOptimized));
++    else if (!exists("dlssnr-amd\\aco\\rdna3\\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\\settings.txt") ||
++             !exists("dlssnr-amd\\aco\\rdna3\\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\\shaders\\g_fswin256_student.spv") ||
++             !exists("dlssnr-amd\\aco\\rdna3\\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\\width128.bin") ||
++             !exists("dlssnr-amd\\aco\\rdna3\\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\\block62.layer0.layer.attn_pos_bias.bin") ||
++             !exists("dlssnr-amd\\aco\\rdna3\\CC_SILVER_AARDWOLD_OPTIMIZED-experimental\\block63.layer0.layer.attn_pos_bias.bin"))
++        net_switch.unavailable(nr::kSilverAardwoldOptimizedExperimental, "its RDNA3 experimental ultra assets/weights are not installed");
+ }
+ 
+ void Session::Impl::release_output() {
+@@ -3967,8 +3985,8 @@
+         bdev->destroy(t.image);
+         return nullptr;
+     }
+-    log("[nr] bridge: twin %ux%u, DXGI format %u -> %u, VkFormat %u%s", w, h, unsigned(source_format), unsigned(format),
+-        unsigned(t.image.format), depth ? " (depth)" : "");
++    log("[nr] bridge: twin %ux%u, DXGI format %u -> %u, VkFormat %u%s [r=%p d12=%p]", w, h, unsigned(source_format),
++        unsigned(format), unsigned(t.image.format), depth ? " (depth)" : "", resource, (const void*)d12);
+     twins.push_back(t);
+     return &twins.back();
+ }
+@@ -4015,15 +4033,22 @@
+     // queue or lists (Forza Horizon 6: the Present layer and HUD FIX remade the twin at every hand-over and the game
+     // ran out of memory in minutes).
+     ID3D12Device* owner = nullptr;
+-    if (FAILED(r->GetDevice(IID_PPV_ARGS(&owner))) || !owner) { owner = rec.device; owner->AddRef(); }
++    const HRESULT owner_hr = r->GetDevice(IID_PPV_ARGS(&owner));
++    if (FAILED(owner_hr) || !owner) { owner = rec.device; owner->AddRef(); }
+     Twin* t = format == DXGI_FORMAT_UNKNOWN ? nullptr
+             : twin_for(r, h.width, h.height, d.Format, depth, format, owner, nullptr, nullptr, &why);
+-    owner->Release();   // (the device outlives its resources; the twin keeps the pointer only to match by)
+     if (!t) {
+         thread_local std::string said;
+-        if (said != why) { said = why; log("[nr] bridge: a resource is not carried: %s", why.c_str()); }
++        if (said != why) {
++            said = why;
++            log("[nr] bridge: a resource is not carried: %s [r=%p rec=%p owner=%p getdev=0x%08lX %ux%u fmt=%u->%u flags=0x%x]",
++                why.c_str(), (const void*)r, (const void*)rec.device, (const void*)owner,
++                (unsigned long)owner_hr, h.width, h.height, unsigned(d.Format), unsigned(format), unsigned(d.Flags));
++        }
++        owner->Release();
+         return h;
+     }
++    owner->Release();   // (the device outlives its resources; the twin keeps the pointer only to match by)
+     // Copied in now, before the cut: the recording sees the resource as the list has it at this point.
+     constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
+     constexpr auto kSrc = D3D12_RESOURCE_STATE_COPY_SOURCE, kDst = D3D12_RESOURCE_STATE_COPY_DEST;
+@@ -6812,7 +6837,7 @@
+     // the network made for the format the flow will show it (its input and answer)
+     namespace w2f = nr::wilsjo2;
+     const bool prep = wf.preprocess.active() && (!w2_stage || w2_stage->has(w2f::kPrepBack));
+-    if (wf.hdr && frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering() &&
++    if (wf.hdr && (wf.pq || (frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering())) &&
+         (f==VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f==VK_FORMAT_A2R10G10B10_UNORM_PACK32 || wf.pq)) f=VK_FORMAT_R16G16B16A16_SFLOAT;
+     const w2f::Fmt nf = w2f::flow_network_format(*wf.settings, spatial, !w2_stage || w2_stage->has_fast(), prep);
+     const VkFormat vf = nf == w2f::Fmt::kHalf ? VK_FORMAT_R16G16B16A16_SFLOAT
+@@ -6844,7 +6869,7 @@
+     w2_uses.touch();
+     W2Entry& entry = w2[engine.feature];
+     if (wf.hdr && (colour.format==VK_FORMAT_A2B10G10R10_UNORM_PACK32 || colour.format==VK_FORMAT_A2R10G10B10_UNORM_PACK32 || wf.pq) &&
+-        frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering()) {
++        (wf.pq || (frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering()))) {
+         const uint32_t width=colour.width,height=colour.height;
+         auto& buffers=w2[engine.feature];
+         const auto surface=[&](W2Surface*& im,VkFormat format) {
+file pe/nr_pe_session.hpp 418f1733d5db0d46c8ef237ced6b4fd11edc5cdd4ab07131afcfa0b2178dcf4d
+file pe/nr_pe_vkdevice.cpp fb57abf1bfe55d20272edcb79bec62b1c32ae6f51d92e0dc040ae27c2f02bf68
+file core/nr_renodx.cpp 362d7a0733f48fd39e7484ccd44ef7947fc8c773c0aa9f07fa3d9589db72f515
+@@ -1960,7 +1960,7 @@
+     // reader of work0 Loads its own texels (no filtering) before the frame is written - so the frame is work0, no
+     // linearize. NR_RDX_W0_FRAME=0: as before.
+     static const bool w0_frame_off = [] { const char* e = std::getenv("NR_RDX_W0_FRAME"); return e && e[0] == '0'; }();
+-    // B10G11R11 too: every 11/10-bit pattern reads the same 32-bit floats directly and through work0's RGBA16F
++    // B10G11R11 and E5B9G9R9 too: their patterns read as 32-bit floats directly and through work0's RGBA16F
+     // (half/r11_copy) - but not when pass 0 has no strength (its copy of the running image, vkCmdCopyImage, needs
+     // work0's format).
+     float t0 = 0.f, c0 = 0.f;
+file core/nr_runtime.cpp 464db1f24fee66b419a8d7f6893aca5d19e697df9c7ab0ba5c45ba34cd878757
+@@ -982,6 +982,8 @@
+     bool small_fp8_performance{};   // it at Performance or Ultra Performance (CC_SMALL_FP8_OPTIMIZED-performance/)
+     bool small_fp8_ultra{};   // it at Ultra Performance (Runtime::layers: kLayersUltra; CC_SMALL_FP8_OPTIMIZED-ultra/)
+     bool silver_aardwold_optimized{};   // CC_SILVER_AARDWOLD_OPTIMIZED (Runtime::optimized)
++    size_t student_step{size_t(-1)};
++    nrvk::Kernel student_shader{};
+     // The post block stores into an image in the frame's (UNORM) format and the
+     // write-back is a copy; see the graph's --out0-format.
+     bool direct_out{};
+@@ -1417,6 +1419,7 @@
+         s.ctx.destroy(mask_image);
+         s.ctx.destroy(mask_rect);
+         if (s.runner.ctx) s.runner.destroy();
++        if (student_shader.pool) student_shader.destroy();
+         for (auto& entry : s.kern) if (entry.second.device) entry.second.destroy();
+         for (VkDescriptorPool p : retired_pools) vkDestroyDescriptorPool(s.ctx.device, p, nullptr);
+         for (auto& im : retired_images) s.ctx.destroy(im);
+@@ -1725,21 +1728,30 @@
+     // What the build reads for int4 (nr_build_cfg.hpp): installed, only this map - empty without int4 layers, so
+     // nothing in the environment reaches it; a development tree keeps reading the environment.
+     std::map<std::string, std::string> int4_cfg;
+-    std::filesystem::path i4root = data / (level == nr::kLayersPerformance ? "CC_SILVER_AARDWOLD_OPTIMIZED-performance"
++    const bool rdna3_silver_exp = silver_aardwold_optimized && aco_rdna3 && level == nr::kLayersExperimentalUltra;
++    const std::filesystem::path silver_rdna3_exp_dir = std::filesystem::path(aco) / "CC_SILVER_AARDWOLD_OPTIMIZED-experimental";
++    std::filesystem::path i4root = data / (level == nr::kLayersPerformance || level == nr::kLayersExperimentalUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED-performance"
+                                            : level == nr::kLayersUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED-ultra"
+                                            : "CC_SILVER_AARDWOLD_OPTIMIZED-balanced");
+     // The int4 levels' SPIR-V: the Linux network's in i4root/shaders on RDNA4; on RDNA3 the bundle's own gfx11 builds
+-    // (aco/rdna3/<the level's folder>/shaders, stand-ins naming their records in aco/rdna3/int4/records). The tables (vit/, swin/, settings.txt) are i4root's on both: the same int4 network.
+-    std::filesystem::path i4spv = (aco_rdna3 ? std::filesystem::path(aco) / i4root.filename() : i4root) / "shaders";
++    // (aco/rdna3/<the level's folder>/shaders, stand-ins naming their records in aco/rdna3/int4/records). Experimental Ultra uses aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED-experimental/.
++    std::filesystem::path i4spv = (rdna3_silver_exp ? silver_rdna3_exp_dir : (aco_rdna3 ? std::filesystem::path(aco) / i4root.filename() : i4root)) / "shaders";
++    std::filesystem::path i4settings = (rdna3_silver_exp ? silver_rdna3_exp_dir : i4root) / "settings.txt";
+     std::filesystem::path i4weights = data / "CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin";
+     if (level >= nr::kLayersBalanced && (silver_aardwold_optimized || !installed)) {
+         std::error_code ec;
+         const std::string incomplete = "dlssnr-amd/" + i4root.filename().string() + "/ is incomplete";
+         const std::string no_weights = "dlssnr-amd/" + i4weights.filename().string() + " is missing (run install.ps1 again)";
+         const char* missing = network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8 has no int4 layers"
++            : level == nr::kLayersExperimentalUltra && !aco_rdna3 ? "experimental ultra performance is RDNA3-only (use Ultra Performance on RDNA4)"
+             : !installed ? "not an installed tree"
++            : rdna3_silver_exp && (!std::filesystem::is_regular_file(silver_rdna3_exp_dir / "width128.bin", ec) ||
++                                   !std::filesystem::is_regular_file(i4spv / "g_fswin256_student.spv", ec) ||
++                                   !std::filesystem::is_regular_file(silver_rdna3_exp_dir / "block62.layer0.layer.attn_pos_bias.bin", ec) ||
++                                   !std::filesystem::is_regular_file(silver_rdna3_exp_dir / "block63.layer0.layer.attn_pos_bias.bin", ec))
++              ? "dlssnr-amd/aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED-experimental/ is incomplete"
+             : !std::filesystem::is_directory(i4spv / "temporal", ec) || !std::filesystem::is_directory(i4root / "vit", ec) ||
+-                      !std::filesystem::is_regular_file(i4root / "settings.txt", ec) ? incomplete.c_str()
++                      !std::filesystem::is_regular_file(i4settings, ec) ? incomplete.c_str()
+             : !std::filesystem::is_regular_file(i4weights, ec) ? no_weights.c_str()
+             : nr::binary::directory().empty() || !nr::binary::enabled(host.device) ? "ACO Mode is off or pipeline binaries are unavailable"
+             : nullptr;
+@@ -1752,12 +1764,14 @@
+                 throw std::runtime_error("the ACO INT4 records are missing");
+             int4 = true;
+             int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+-            if (std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
++            if (!rdna3_silver_exp && std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
++            if (rdna3_silver_exp) int4_cfg["NR_RDNA3_ATTN_DIR"] = silver_rdna3_exp_dir.string();
+             int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
+             // the rewritten pipeline binaries (nrvk.hpp create_iu4), keyed by driver like pipeline.cache
+-            std::filesystem::create_directories(writable_under(data, i4root / "pipeline-binaries"), ec);
+-            if (!ec) int4_cfg["NR_I4_CACHE"] = writable_under(data, i4root / "pipeline-binaries").string();
+-            const auto t = slurp((i4root / "settings.txt").string());
++            const auto cache_root = rdna3_silver_exp ? silver_rdna3_exp_dir : i4root;
++            std::filesystem::create_directories(writable_under(data, cache_root / "pipeline-binaries"), ec);
++            if (!ec) int4_cfg["NR_I4_CACHE"] = writable_under(data, cache_root / "pipeline-binaries").string();
++            const auto t = slurp(i4settings.string());
+             nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
+             nr::logf("[nr] CC_SILVER_AARDWOLD_OPTIMIZED (layers: %s) (%s)", nr::layers_word(level), int4_from);
+         }
+@@ -1784,7 +1798,9 @@
+             lv = iv >= 0 ? iv : nr::kSmallFp8LayersDefault;
+         }
+         const int want = nr::network_with_layers(nr::kSmallFp8Optimized, lv);
+-        bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
++        bool perf = want != nr::kSmallFp8Optimized;
++        bool ultra = want == nr::kSmallFp8OptimizedUltra || want == nr::kSmallFp8OptimizedExperimental;
++        bool small_exp = want == nr::kSmallFp8OptimizedExperimental;
+         std::error_code ec;
+         if (perf && (!std::filesystem::is_regular_file(sroot / "shaders" / "vit-kv-pool.txt", ec) ||
+                      !std::filesystem::is_directory(sroot / "shaders" / "temporal", ec))) {
+@@ -1792,27 +1808,30 @@
+                                           : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete";
+             nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: performance) requested but %s: quality", s_inc);
+             impl_->network_note = s_inc;
+-            perf = ultra = false;
++            perf = ultra = small_exp = false;
+         }
+ #if NR_INT4
+         if (ultra) {
+             const std::filesystem::path uroot = data / "CC_SMALL_FP8_OPTIMIZED-ultra", uweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4.bin";
+-            const std::filesystem::path uspv = aco_rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-ultra" / "shaders" : uroot / "shaders";
++            const std::filesystem::path u_exp_root = std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-experimental";
++            const std::filesystem::path ush = (aco_rdna3 ? (small_exp ? u_exp_root : std::filesystem::path(aco) / uroot.filename()) : uroot) / "shaders";
+             const char* missing = !installed ? "not an installed tree"
+-                : !std::filesystem::is_directory(uspv / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
+-                          !std::filesystem::is_regular_file(uroot / "settings.txt", ec)
+-                          ? (aco_rdna3 ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
+-                                       : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete")
++                : small_exp && !aco_rdna3 ? "experimental ultra performance is RDNA3-only (use Ultra Performance on RDNA4)"
++                : !std::filesystem::is_directory(ush / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
++                          !std::filesystem::is_regular_file(uroot / "settings.txt", ec) ||
++                          (aco_rdna3 && !std::filesystem::is_regular_file(ush / "vit-int4.txt", ec))
++                  ? (small_exp ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-experimental/ is incomplete" : "CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete")
+                 : !std::filesystem::is_regular_file(uweights, ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin is missing (run install.ps1 again)"
+                 : nr::binary::directory().empty() || !nr::binary::enabled(host.device) ? "ACO Mode is off or pipeline binaries are unavailable"
+                 : !std::filesystem::is_directory(std::filesystem::path(aco) / "int4/records", ec) ? "the ACO INT4 records are missing"
+                 : nullptr;
+             if (missing) {
+-                nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: ultra performance) requested but %s: performance", missing);
++                nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: %s) requested but %s: performance",
++                         small_exp ? "experimental ultra performance" : "ultra performance", missing);
+                 impl_->network_note = missing;
+-                ultra = false;
++                ultra = small_exp = false;
+             } else {
+-                int4 = true; i4root = uroot; i4spv = uspv; i4weights = uweights;
++                int4 = true; i4root = uroot; i4spv = ush; i4weights = uweights;
+                 int4_cfg.clear();
+                 int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+                 int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
+@@ -1826,20 +1845,21 @@
+                     nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED ultra performance: no int4 weights for 1440p-class frames "
+                              "(CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin; run install.ps1 again): Performance there");
+                 }
+-                std::filesystem::create_directories(writable_under(data, i4root / "pipeline-binaries"), ec);
+-                if (!ec) int4_cfg["NR_I4_CACHE"] = writable_under(data, i4root / "pipeline-binaries").string();
++                const auto cache_root = small_exp ? u_exp_root : i4root;
++                std::filesystem::create_directories(writable_under(data, cache_root / "pipeline-binaries"), ec);
++                if (!ec) int4_cfg["NR_I4_CACHE"] = writable_under(data, cache_root / "pipeline-binaries").string();
+                 const auto t = slurp((i4root / "settings.txt").string());
+                 nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
+             }
+         }
+         impl_->int4 = int4;
+ #else
+-        ultra = false;
++        ultra = small_exp = false;
+ #endif
+-        nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: %s)", ultra ? "ultra performance" : perf ? "performance" : "quality");
+         impl_->small_fp8_performance = perf;
+         impl_->small_fp8_ultra = ultra;
+-        impl_->layers = ultra ? nr::kLayersUltra : perf ? nr::kLayersPerformance : nr::kLayersQuality;
++        impl_->layers = small_exp ? nr::kLayersExperimentalUltra : ultra ? nr::kLayersUltra : perf ? nr::kLayersPerformance : nr::kLayersQuality;
++        nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: %s)", nr::layers_word(impl_->layers));
+     }
+     // Where the pass's own cost is measured. Two queries per ring slot. A queue
+     // family is allowed to report no timestamp bits - then there is no pool, and
+@@ -1878,11 +1898,18 @@
+         arguments.push_back("--spv-dir-aco");
+     }
++    // RDNA3 Silver: merged runs corrupt neutral input and hide the experimental block 15 dispatch.
++    if (aco_rdna3 && silver_aardwold_optimized) arguments.push_back("--no-persist");
+ #if NR_INT4
+-    if (int4)   // with the int4 layers: their own shaders and pipeline cache
++    if (int4) {   // with the int4 layers: their own shaders and pipeline cache
++        const auto cache_root = rdna3_silver_exp ? silver_rdna3_exp_dir
++                              : (small_fp8_optimized && impl_->layers == nr::kLayersExperimentalUltra)
++                                ? (std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-experimental")
++                                : i4root;
+         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
+             if (arguments[i] == "--spv-dir") arguments[i + 1] = i4spv.string();
+-            if (arguments[i] == "--pipeline-cache") arguments[i + 1] = writable_under(data, i4root / "pipeline.cache").string();
+-        }
++            if (arguments[i] == "--pipeline-cache") arguments[i + 1] = writable_under(data, cache_root / "pipeline.cache").string();
++        }
++    }
+ #endif
+     // The weights as one file (windows/build/pack_model.py); the names inside are
+     // the relative paths the graph asks for under --unpacked.
+@@ -1924,7 +1949,7 @@
+         // it, so nothing reads the answer image but the write-back, and the
+         // store's conversion is the blit's for these formats (byte-compared at
+         // 1080p, 6 temporal frames: 8-bit UNORM/SRGB - the post block rounds
+-        // those to k/255 itself - FP16, 16-bit UNORM, 11/11/10 float). Not the
++        // those to k/255 itself - FP16, 16-bit UNORM, 11/11/10 float, E5B9G9R9). Not the
+         // 10-bit UNORM ones: there the blit comes out one step lower on ~18%
+         // of channels. Formatless storage writes: the post SPIR-V declares no
+         // format (NR_OUT0_NOFORMAT), which Vulkan 1.3 allows for a format with
+@@ -1995,6 +2020,40 @@
+     const int built = s.build(int(argv.size()), argv.data(), &prepared_plan);
+     if (built != (config.plan_only ? 4 : 0) || !s.missing.empty())
+         throw std::runtime_error("NR graph initialization failed");
++    if (rdna3_silver_exp && !config.plan_only) {
++        size_t selected = size_t(-1);
++        for (size_t i = 0; i < s.disp.size(); ++i) {
++            const auto& d = s.disp[i];
++            if (!d.s || d.s->block != 15 || d.s->layer != 0) continue;
++            if (selected != size_t(-1) || i >= s.steps.size() || d.kern != "fswin256")
++                throw std::runtime_error("Silver experimental: unexpected block 15 dispatch");
++            selected = i;
++        }
++        if (selected == size_t(-1)) throw std::runtime_error("Silver experimental: missing block 15 dispatch");
++        const auto& step = s.steps[selected];
++        PushFSwin push{};
++        if (step.push_bytes < sizeof(PushFSwin)) throw std::runtime_error("Silver experimental: short block 15 push");
++        std::memcpy(&push, step.push, sizeof push);
++        std::vector<uint16_t> values(256 * 256);
++        const VkDeviceSize bytes = VkDeviceSize(values.size()) * 2;
++        std::ifstream wfile(nr::u8::path(silver_rdna3_exp_dir / "width128.bin"), std::ios::binary);
++        if (!wfile.read(reinterpret_cast<char*>(values.data()), std::streamsize(bytes)) || wfile.peek() != EOF)
++            throw std::runtime_error("Silver experimental: invalid width128.bin");
++        const VkDeviceSize offset = VkDeviceSize(push.ct_off) * 2;
++        if (!config.share) {
++            if (offset + bytes > s.wgt_e.bytes) throw std::runtime_error("Silver experimental: student weight offset out of bounds");
++            s.ctx.upload(s.wgt_e, offset, values.data(), bytes);
++            if (s.arenas) {
++                s.arenas->student_wgt_off = offset;
++                s.arenas->student_weights = std::move(values);
++            }
++        }
++        impl_->student_shader.create(s.ctx, (i4spv / "g_fswin256_student.spv").string(),
++                                     {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle, s.act.handle},
++                                     step.push_bytes);
++        impl_->student_step = selected;
++        nr::logf("[nr] [student] block 15 student ct_off=%u step=%zu", push.ct_off, selected);
++    }
+     timer.mark("graph");
+     if (config.plan_only) {   // the lowering only (Runtime::plan); nothing else is made
+         impl_->width = config.width; impl_->height = config.height;
+@@ -2584,6 +2643,8 @@
+             uint16_t* out = reinterpret_cast<uint16_t*>(f16_buf.data());
+             for (size_t i = 0; i < a->host_weights.size(); ++i) out[i] = to_f16[a->host_weights[i]];
+             ctx.upload(w_e, 0, f16_buf.data(), f16_buf.size());
++            if (!a->student_weights.empty() && a->student_wgt_off + a->student_weights.size() * 2 <= w_e.bytes)
++                ctx.upload(w_e, a->student_wgt_off, a->student_weights.data(), a->student_weights.size() * 2);
+         }
+     } catch (...) {
+         if (w.handle) ctx.destroy(w);
+@@ -3607,7 +3668,7 @@
+                 if (c.network_timestamp) c.network_timestamp(cmd, true);
+             }
+             const auto& step = s.steps[i];
+-            const nrvk::Kernel* use = step.k;
++            const nrvk::Kernel* use = (i == impl_->student_step && impl_->student_shader.pipeline) ? &impl_->student_shader : step.k;
+             if (mask && step.k==impl_->original_pre) use = &impl_->mask_pre;
+             VkDescriptorSet set = VK_NULL_HANDLE;
+             if (mask && step.k==impl_->original_pre) {}
+@@ -3867,9 +3928,9 @@
+         const std::filesystem::path sroot = rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-performance" : data / "CC_SMALL_FP8_OPTIMIZED-performance";
+         const std::filesystem::path oroot = rdna3 ? std::filesystem::path(aco) / "CC_SILVER_AARDWOLD_OPTIMIZED" : data / "CC_SILVER_AARDWOLD_OPTIMIZED";
+         std::filesystem::path i4root = data / "CC_SILVER_AARDWOLD_OPTIMIZED-balanced";
+-        // the int4 levels' SPIR-V: i4root's on RDNA4; RDNA3's own stand-ins in aco/rdna3/<level>/shaders (the tables -
+-        // vit/, swin/, settings.txt - are i4root's on both, as the Vulkan runtime's i4spv)
+-        const auto i4spv = [&] { return rdna3 ? std::filesystem::path(aco) / i4root.filename() / "shaders" : i4root / "shaders"; };
++        std::filesystem::path i4spv_override;
++        // the int4 levels' SPIR-V: i4root's on RDNA4; RDNA3's own stand-ins in aco/rdna3/<level>/shaders
++        const auto i4spv = [&] { return !i4spv_override.empty() ? i4spv_override : rdna3 ? std::filesystem::path(aco) / i4root.filename() / "shaders" : i4root / "shaders"; };
+         std::map<std::string, std::string> int4_cfg;
+         std::string from;
+         {
+@@ -3911,26 +3972,38 @@
+                     level = il >= 0 ? il : nr::kLayersDefault;
+                 }
+                 if (level < 0) level = nr::kLayersQuality;
+-                i4root = data / (level == nr::kLayersPerformance ? "CC_SILVER_AARDWOLD_OPTIMIZED-performance"
++                const bool silver_exp = rdna3 && level == nr::kLayersExperimentalUltra;
++                const auto silver_exp_dir = std::filesystem::path(aco) / "CC_SILVER_AARDWOLD_OPTIMIZED-experimental";
++                i4root = data / (level == nr::kLayersPerformance || level == nr::kLayersExperimentalUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED-performance"
+                                  : level == nr::kLayersUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED-ultra"
+                                  : "CC_SILVER_AARDWOLD_OPTIMIZED-balanced");
++                if (silver_exp) i4spv_override = silver_exp_dir / "shaders";
++                const auto i4settings = (silver_exp ? silver_exp_dir : i4root) / "settings.txt";
+                 const auto i4weights = data / "CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin";
+                 if (level >= nr::kLayersBalanced) {
+                     const std::string incomplete = "dlssnr-amd/" + i4root.filename().string() + "/ is incomplete";
+-                    const char* missing = !std::filesystem::is_directory(i4spv() / "temporal", ec) || !std::filesystem::is_directory(i4root / "vit", ec) ||
+-                                          !std::filesystem::is_regular_file(i4root / "settings.txt", ec) ? incomplete.c_str()
++                    const char* missing = (level == nr::kLayersExperimentalUltra && !rdna3) ? "experimental ultra performance is RDNA3-only (use Ultra Performance on RDNA4)"
++                        : silver_exp && (!std::filesystem::is_regular_file(silver_exp_dir / "width128.bin", ec) ||
++                                         !std::filesystem::is_regular_file(i4spv() / "g_fswin256_student.spv", ec) ||
++                                         !std::filesystem::is_regular_file(silver_exp_dir / "block62.layer0.layer.attn_pos_bias.bin", ec) ||
++                                         !std::filesystem::is_regular_file(silver_exp_dir / "block63.layer0.layer.attn_pos_bias.bin", ec))
++                          ? "dlssnr-amd/aco/rdna3/CC_SILVER_AARDWOLD_OPTIMIZED-experimental/ is incomplete"
++                        : !std::filesystem::is_directory(i4spv() / "temporal", ec) || !std::filesystem::is_directory(i4root / "vit", ec) ||
++                                          !std::filesystem::is_regular_file(i4settings, ec) ? incomplete.c_str()
+                         : !std::filesystem::is_regular_file(i4weights, ec) ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin is missing"
+                         : !std::filesystem::is_directory(std::filesystem::path(aco) / "int4/records", ec) ? "the ACO INT4 records are missing"
+                         : nullptr;
+                     if (missing) {
+                         out->note = std::string("optimized layers ") + nr::layers_word(level) + " requested, but " + missing + ": CC_SILVER_AARDWOLD_OPTIMIZED at quality";
+                         level = nr::kLayersQuality;
++                        i4spv_override.clear();
+                     } else {
+                         int4 = true;
+                         int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+-                        if (std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
++                        if (!silver_exp && std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
++                        if (silver_exp) int4_cfg["NR_RDNA3_ATTN_DIR"] = silver_exp_dir.string();
+                         int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
+-                        const auto t = slurp((i4root / "settings.txt").string());
++                        const auto t = slurp(i4settings.string());
+                         nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
+                     }
+                 }
+@@ -3961,29 +4034,33 @@
+                     lv = il >= 0 ? il : nr::kSmallFp8LayersDefault;
+                 }
+                 const int want = nr::network_with_layers(nr::kSmallFp8Optimized, lv);
+-                bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
++                bool perf = want != nr::kSmallFp8Optimized;
++                bool ultra = want == nr::kSmallFp8OptimizedUltra || want == nr::kSmallFp8OptimizedExperimental;
++                bool small_exp = want == nr::kSmallFp8OptimizedExperimental;
+                 if (perf && (!std::filesystem::is_regular_file(sroot / "shaders" / "vit-kv-pool.txt", ec) ||
+                              !std::filesystem::is_directory(sroot / "shaders" / "temporal", ec))) {
+                     out->note = std::string("CC_SMALL_FP8_OPTIMIZED performance, but ") +
+                                 (rdna3 ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-performance/" : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/") +
+                                 " is incomplete: quality";
+-                    perf = ultra = false;
++                    perf = ultra = small_exp = false;
+                 }
+ #if NR_INT4
+                 if (ultra) {
+                     const auto uroot = data / "CC_SMALL_FP8_OPTIMIZED-ultra", uweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4.bin";
+-                    const auto uspv = rdna3 ? std::filesystem::path(aco) / "CC_SMALL_FP8_OPTIMIZED-ultra" / "shaders" : uroot / "shaders";
+-                    const char* missing = !std::filesystem::is_directory(uspv / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
+-                                  !std::filesystem::is_regular_file(uroot / "settings.txt", ec)
+-                                  ? (rdna3 ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
+-                                           : "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete")
++                    const auto ush = (rdna3 ? std::filesystem::path(aco) / (small_exp ? "CC_SMALL_FP8_OPTIMIZED-experimental" : "CC_SMALL_FP8_OPTIMIZED-ultra") : uroot) / "shaders";
++                    const char* missing = (small_exp && !rdna3) ? "experimental ultra performance is RDNA3-only (use Ultra Performance on RDNA4)"
++                        : !std::filesystem::is_directory(ush / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
++                                  !std::filesystem::is_regular_file(uroot / "settings.txt", ec) ||
++                                  (rdna3 && !std::filesystem::is_regular_file(ush / "vit-int4.txt", ec))
++                          ? (small_exp ? "dlssnr-amd/aco/rdna3/CC_SMALL_FP8_OPTIMIZED-experimental/ is incomplete" : "CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete")
+                         : !std::filesystem::is_regular_file(uweights, ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin is missing"
+                         : !std::filesystem::is_directory(std::filesystem::path(aco) / "int4/records", ec) ? "the ACO INT4 records are missing"
+                         : nullptr;
+                     if (missing) {
+                         out->note = std::string("CC_SMALL_FP8_OPTIMIZED ultra performance, but ") + missing + ": performance";
+-                        ultra = false;
++                        ultra = small_exp = false;
+                     } else {
++                        i4spv_override = ush;
+                         int4 = true;
+                         i4root = uroot;
+                         int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+@@ -3998,10 +4075,10 @@
+                     }
+                 }
+ #else
+-                ultra = false;
++                ultra = small_exp = false;
+ #endif
+                 small_fp8_performance = perf;
+-                level = ultra ? nr::kLayersUltra : perf ? nr::kLayersPerformance : nr::kLayersQuality;
++                level = small_exp ? nr::kLayersExperimentalUltra : ultra ? nr::kLayersUltra : perf ? nr::kLayersPerformance : nr::kLayersQuality;
+             }
+             if (network == NetworkModel::SmallFp8 && !small_fp8_optimized &&
+                 !std::filesystem::is_regular_file(data / "CC_SMALL_FP8.bin", ec)) {
+file pe/nr_screenshot.cpp 700d3e70dd006be79809e7f36d9c65c58171dbcbdc92aa9e0923d8162a85bd21
+file core/nr_wilsjo2_flow.hpp fab8da952a0edccdf523981e5e7d5d96d8873d8e1aa18ad4ff9d0a146b1476a1

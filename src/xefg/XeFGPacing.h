@@ -118,8 +118,14 @@ inline int64_t NsFromQpc(int64_t delta) { return g_freq.QuadPart > 0 ? (delta * 
 inline int64_t QpcFromNs(int64_t ns) { return g_freq.QuadPart > 0 ? (ns * g_freq.QuadPart) / 1000000000LL : 0; }
 inline double MsFromQpc(int64_t qpc) { return g_freq.QuadPart > 0 ? (qpc * 1000.0) / g_freq.QuadPart : 0.0; }
 
+// Timestamp just before XeFG submits the original frame, after any pacing.
+inline std::atomic<int64_t> g_originalSubmitQpc{0};
+// A synchronous last frame on the caller thread is already inside Present.
+inline thread_local int64_t t_originalSubmitQpc = 0;
+
 inline void ResetRuntimeState()
 {
+    g_originalSubmitQpc.store(0, std::memory_order_relaxed);
     g_lastBurstQpc = 0;
     g_periodNs = 0;
     g_intervalQpc = 0;
@@ -287,7 +293,13 @@ inline int64_t Detour(void* ctx, uint32_t a2, uint32_t a3, uint64_t a4, void* ar
     if (g_enabled.load(std::memory_order_acquire)) {
         auto* caller = reinterpret_cast<uint8_t*>(_ReturnAddress());
         if (caller == g_base + PacedCallerRva) TryPace(ctx, arg5, arg6, arg7, false);
-        else if (caller == g_base + LastFrameCallerRva) TryPace(ctx, arg5, arg6, arg7, true);
+        else if (caller == g_base + LastFrameCallerRva) {
+            TryPace(ctx, arg5, arg6, arg7, true);
+            LARGE_INTEGER stamp{};
+            QueryPerformanceCounter(&stamp);
+            t_originalSubmitQpc = stamp.QuadPart;
+            g_originalSubmitQpc.store(stamp.QuadPart, std::memory_order_release);
+        }
     }
     return g_native(ctx, a2, a3, a4, arg5, arg6, arg7);
 }

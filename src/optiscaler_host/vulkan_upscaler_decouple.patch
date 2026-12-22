@@ -1,0 +1,153 @@
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+index 383f60d7..d3513a16 100644
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -168,7 +168,7 @@ uint32_t CoGpuRrCommandFamily(VkDevice device, VkCommandBuffer command)
+ {
+     std::scoped_lock lock(_coGpuCommandsMutex);
+     const auto tracked = _coGpuCommands.find(command);
+-    if (tracked == _coGpuCommands.end() || !tracked->second.oneTime)
++    if (tracked == _coGpuCommands.end() || !tracked->second.oneTime || tracked->second.rrRecorded)
+         return VK_QUEUE_FAMILY_IGNORED;
+     const auto pool = _coGpuPools.find(tracked->second.pool);
+     if (pool == _coGpuPools.end() || pool->second.device != device)
+@@ -228,8 +228,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CoGpuBeginCommand(VkCommandBuffer cmd, con
+ {
+     const auto result = vkBeginCommandBuffer(cmd, info);
+     if (result == VK_SUCCESS)
+-        CoGpuEndRecording(cmd, (info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+-                              !(info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT), false);
++        CoGpuEndRecording(cmd, info && !(info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT), false);
+     return result;
+ }
+ 
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+index 13ce053d..522e6809 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+@@ -48,9 +48,25 @@ static const NVSDK_NGX_ImageViewInfo_VK* CoGpuRrImage(const NVSDK_NGX_Parameter*
+     return nullptr;
+ }
+ 
++static bool CoGpuIsHdrFormat(VkFormat format)
++{
++    switch (format)
++    {
++    case VK_FORMAT_R16G16B16A16_SFLOAT:
++    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
++    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
++    case VK_FORMAT_R32G32B32A32_SFLOAT:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ static int CoGpuRecordRr(const CoGpuVkPresentCallbacks& callbacks, VkCommandBuffer command, unsigned handle,
+-                        const NVSDK_NGX_Parameter* params, IFeature_Vk& feature)
++                        const NVSDK_NGX_Parameter* params, IFeature_Vk* feature)
+ {
++    if (!params)
++        return -1;
+     const auto* motion = CoGpuRrImage(params, "MotionVectors", "DLSSD.MotionVectors");
+     const auto* depth = CoGpuRrImage(params, "Depth", "DLSSD.Depth");
+     const auto* color = CoGpuRrImage(params, "Color", "DLSSD.Color");
+@@ -88,10 +104,14 @@ static int CoGpuRecordRr(const CoGpuVkPresentCallbacks& callbacks, VkCommandBuff
+     if (guides.queueFamily == VK_QUEUE_FAMILY_IGNORED) return -1;
+     guides.feature = handle;
+     guides.colorSize = {color->Width, color->Height};
+-    guides.renderSize = {size(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, feature.RenderWidth(), color->Width),
+-                         size(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, feature.RenderHeight(), color->Height)};
+-    guides.outputSize = {std::min(feature.DisplayWidth() ? feature.DisplayWidth() : output->Width, output->Width),
+-                         std::min(feature.DisplayHeight() ? feature.DisplayHeight() : output->Height, output->Height)};
++    const unsigned featRenderW = feature ? feature->RenderWidth() : 0u;
++    const unsigned featRenderH = feature ? feature->RenderHeight() : 0u;
++    const unsigned featDisplayW = feature ? feature->DisplayWidth() : 0u;
++    const unsigned featDisplayH = feature ? feature->DisplayHeight() : 0u;
++    guides.renderSize = {size(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, featRenderW, color->Width),
++                         size(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, featRenderH, color->Height)};
++    guides.outputSize = {std::min(featDisplayW ? featDisplayW : output->Width, output->Width),
++                         std::min(featDisplayH ? featDisplayH : output->Height, output->Height)};
+     guides.motion = {motion->ImageView, {motion->Width, motion->Height},
+         origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y)};
+     guides.depth = {depth->ImageView, {depth->Width, depth->Height},
+@@ -102,10 +122,26 @@ static int CoGpuRecordRr(const CoGpuVkPresentCallbacks& callbacks, VkCommandBuff
+     guides.motionScaleY = getFloat(NVSDK_NGX_Parameter_MV_Scale_Y, 1.0f);
+     if (guides.motionScaleX == 0.0f) guides.motionScaleX = 1.0f;
+     if (guides.motionScaleY == 0.0f) guides.motionScaleY = 1.0f;
+-    if (feature.IsHdr()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+-    if (feature.LowResMV()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+-    if (feature.DepthInverted()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+-    if (feature.AutoExposure()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++    if (feature)
++    {
++        if (feature->IsHdr() || CoGpuIsHdrFormat(color->Format)) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
++        if (feature->LowResMV()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++        if (feature->DepthInverted()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
++        if (feature->AutoExposure()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++    }
++    else
++    {
++        const unsigned createFlags = get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, 0u);
++        if ((createFlags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) || CoGpuIsHdrFormat(color->Format))
++            guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
++        if ((createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ||
++            (createFlags == 0u && (motion->Width < guides.outputSize.width || motion->Height < guides.outputSize.height)))
++            guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++        if (createFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted)
++            guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
++        if (createFlags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure)
++            guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++    }
+     guides.reset = get(NVSDK_NGX_Parameter_Reset);
+     return callbacks.recordRrGuides(&guides);
+ }
+@@ -1071,7 +1107,19 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer
+         if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::VULKAN_EvaluateFeature() != nullptr)
+         {
+             LOG_DEBUG("VULKAN_EvaluateFeature for ({0})", handleId);
++            const CoGpuVkPresentCallbacks* passthroughCallbacks = nullptr;
++            int passthroughCapture = -1;
++            if (InParameters && CoGpuRrGuidesAvailable(vkDevice))
++            {
++                passthroughCallbacks = CoGpuPluginCallbacks();
++                if (passthroughCallbacks &&
++                    passthroughCallbacks->size >= offsetof(CoGpuVkPresentCallbacks, frameLimit) &&
++                    passthroughCallbacks->recordRrGuides && passthroughCallbacks->finishRrGuides)
++                    passthroughCapture = CoGpuRecordRr(*passthroughCallbacks, InCmdList, handleId, InParameters, nullptr);
++            }
+             auto result = NVNGXProxy::VULKAN_EvaluateFeature()(InCmdList, InFeatureHandle, InParameters, InCallback);
++            if (passthroughCapture >= 0)
++                passthroughCallbacks->finishRrGuides(InCmdList, passthroughCapture, result == NVSDK_NGX_Result_Success);
+             LOG_INFO("VULKAN_EvaluateFeature result for ({0}): {1:X}", handleId, (UINT) result);
+             return result;
+         }
+@@ -1126,11 +1174,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer
+     const bool rayReconstruction = state.rrHandles.contains(handleId);
+     const CoGpuVkPresentCallbacks* callbacks = nullptr;
+     int rrCapture = -1;
+-    if (rayReconstruction && CoGpuRrGuidesAvailable(vkDevice))
++    if (CoGpuRrGuidesAvailable(vkDevice))
+     {
+         callbacks = CoGpuPluginCallbacks();
+-        if (callbacks && callbacks->size >= sizeof(*callbacks) && callbacks->recordRrGuides && callbacks->finishRrGuides)
+-            rrCapture = CoGpuRecordRr(*callbacks, InCmdList, handleId, InParameters, *deviceContext);
++        if (callbacks && callbacks->size >= offsetof(CoGpuVkPresentCallbacks, frameLimit) &&
++            callbacks->recordRrGuides && callbacks->finishRrGuides)
++            rrCapture = CoGpuRecordRr(*callbacks, InCmdList, handleId, InParameters, deviceContext);
+     }
+     auto upscaleResult = deviceContext->Evaluate(InCmdList, InParameters);
+     if (rrCapture >= 0)
+diff --git a/OptiScaler/misc/CustomProviders.h b/OptiScaler/misc/CustomProviders.h
+index 1d90ca9d..3351c7ed 100644
+--- a/OptiScaler/misc/CustomProviders.h
++++ b/OptiScaler/misc/CustomProviders.h
+@@ -283,7 +283,7 @@ inline std::vector<Upscaler> Upscalers(const std::string& name, API api)
+     }
+     else if (api == API::Vulkan)
+     {
+-        add(Upscaler::FFX, Kind::FfxVk);
++        add(Upscaler::FFX, Kind::FfxVk, "ffxCreateContext");
+         add(Upscaler::FFX_on12, Kind::Ffx);
+         add(Upscaler::DLSS, Kind::Dlss, vkDlss);
+     }

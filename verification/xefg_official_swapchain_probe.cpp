@@ -3,8 +3,12 @@
 // 2. Tests official xefgSwapChain 2x / 3x / 4x AND tests unlocking 5x / 6x via XeFG::SetMaxInterpolatedFrames(5)
 // 3. Tests A/B: Pure official libxess_fg.dll vs WaveMatrix + NetworkPort (via MinHook on internal xefgD3D12Execute)
 // 4. Measures actual present throughput, frame intervals (WaitForVBlank / Present stats), and UI overlay composition.
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -30,6 +34,8 @@
 #include "xefg/WaveMatrix.h"
 #include "xefg/NetworkPort.h"
 #include "xefg/RealVendor.h"
+#include "nr_backend_config.h"
+#include <optional>
 #include "xefg/Timing.h"
 #include "xefg/Log.h"
 #include "xefg_official_pacing.h"
@@ -86,8 +92,8 @@ struct XeFgApi {
     void (*SetAppXeFGVersion)(xefg_swapchain_version_t) = nullptr;
 
     bool Load() {
-        mod = GetModuleHandleW(L"libxess_fg.dll");
-        if (!mod) mod = LoadLibraryW(L"libxess_fg.dll");
+        // Match the production swapchain and WaveMatrix, including isolated shadow copies.
+        mod = XeFG::Module();
         if (!mod) return false;
         auto get = [&](auto& fn, const char* name) {
             fn = reinterpret_cast<std::decay_t<decltype(fn)>>(GetProcAddress(mod, name));
@@ -419,7 +425,7 @@ int main(int argc, char** argv) {
 
     int adapterIdx = -1;
     int displayIdx = 0; // Default to Adapter 0 (RX 7900 XT monitor) so we never cover user's 9070 XT monitor
-    bool enableAccel = false;
+    bool enableAccel = false, portOff = false, togglePort = false;
     bool unlock6x = true;
     bool useUi = true;
     bool verbose = false;
@@ -435,6 +441,8 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--adapter" && i + 1 < argc) adapterIdx = std::stoi(argv[++i]);
         else if (a == "--display" && i + 1 < argc) displayIdx = std::stoi(argv[++i]);
+        else if (a == "--port-off") portOff = true;
+        else if (a == "--toggle-port") togglePort = true;
         else if (a == "--accel") enableAccel = true;
         else if (a == "--no-accel") enableAccel = false;
         else if (a == "--no-unlock6x") unlock6x = false;
@@ -560,11 +568,15 @@ int main(int argc, char** argv) {
         const auto sup = WaveMatrix::Prepare(dev.Get());
         printf("[probe] WaveMatrix support: amdIntrinsics=%d linAlg=%d layout=%d\n",
                (int)sup.amdIntrinsics, (int)sup.linAlg, (int)WaveMatrix::Layout());
-        if (sup.amdIntrinsics) chosenWave = WaveMatrix::Path::AmdIntrinsics;
-        else if (sup.linAlg) chosenWave = WaveMatrix::Path::LinAlg;
+        chosenWave = NrBackend::nvidia()
+            ? WaveMatrix::NvidiaPath(WaveMatrix::LinAlg(), sup.dots.dots, true)
+            : WaveMatrix::AutoPath(sup, !portOff);
+        printf("[probe] nvBackend=%d shape=%d tuning=%d dots=%d chosen=%d portOff=%d\n",
+               int(NrBackend::nvidia()), int(WaveMatrix::LinAlg()), int(WaveMatrix::Tuning()),
+               int(sup.dots.dots), int(chosenWave), int(portOff));
         WaveMatrix::Use(chosenWave, (uint32_t)width, (uint32_t)height);
         g_hookWavePath.store((int)chosenWave, std::memory_order_relaxed);
-        g_hookEnableNetworkPort.store(chosenWave != WaveMatrix::Path::None, std::memory_order_relaxed);
+        g_hookEnableNetworkPort.store(!portOff && chosenWave != WaveMatrix::Path::None, std::memory_order_relaxed);
     }
 
     // Hook internal xefgD3D12Execute for GPU timing (both A/B) and NetworkPort (when accel enabled)
@@ -619,7 +631,8 @@ int main(int argc, char** argv) {
     }
 
     {
-        RealVendor::Scope vendorScope(dev.Get());
+        std::optional<RealVendor::Scope> vendorScope;
+        if (!NrBackend::nvidia() && chosenWave == WaveMatrix::Path::AmdIntrinsics) vendorScope.emplace(dev.Get());
         auto r = api.CreateContext(dev.Get(), &fgCtx);
         printf("[probe] xefgSwapChainD3D12CreateContext -> %d (ctx=%p)\n", (int)r, fgCtx);
         if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS || !fgCtx) return 2;
@@ -842,6 +855,12 @@ int main(int argc, char** argv) {
         std::vector<double> callDts;
         double prevCallT = tStart;
         while (NowMs() - tStart < secPerMult * 1000.0) {
+            if (togglePort && enableAccel && chosenWave != WaveMatrix::Path::None) {
+                const auto fraction = (NowMs() - tStart) / (secPerMult * 1000.0);
+                const bool on = fraction < 0.333 || fraction >= 0.667;
+                if (g_hookEnableNetworkPort.exchange(on) != on)
+                    printf("[probe] switch port=%d frame=%u\n", int(on), unsigned(srcFrames));
+            }
             nextT += framePeriodMs;
             Timing::TabDrawn();
             Timing::RealFrame();

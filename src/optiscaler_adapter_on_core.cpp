@@ -5,6 +5,7 @@
 // SuperSampling and Ray Reconstruction frames into the DX12 capture core.
 
 #include <windows.h>
+#include "nr_r3_trace.h"
 #include <intrin.h>
 #include <tlhelp32.h>
 #include <d3d12.h>
@@ -442,7 +443,9 @@ static NVSDK_NGX_Result __cdecl hk_create(ID3D12GraphicsCommandList* cmd, NVSDK_
         ReadCreateSizes(rrCreate, p);
         rrCreate.flagsKnown = TryGetUInt(p, "DLSS.Feature.Create.Flags", &rrCreate.createFlags);
     }
+    NrR3::log("game.create.begin cmd=%p feature=%d params=%p",cmd,int(feature),p);
     const NVSDK_NGX_Result r = g_realCreate ? g_realCreate(cmd, feature, p, out) : NVSDK_NGX_Result_Fail;
+    NrR3::log("game.create.end rc=%x handle=%p",unsigned(r),r==NVSDK_NGX_Result_Success && out?*out:nullptr);
     if (r == NVSDK_NGX_Result_Success && out && *out) {
         std::lock_guard<std::mutex> lk(g_featMtx);
         TrackedFeature& t = g_features[(*out)->Id];
@@ -456,6 +459,7 @@ static NVSDK_NGX_Result __cdecl hk_create(ID3D12GraphicsCommandList* cmd, NVSDK_
                 t.flagsKnown = true;
             }
         }
+        NrR3::log("game.created id=%u feature=%d in=%ux%u out=%ux%u",(*out)->Id,t.feature,t.createW,t.createH,t.outW,t.outH);
         Logf("OptiScaler CreateFeature id=%u feat=%d in=%ux%u out=%ux%u flagsKnown=%d flags=0x%X",
              (*out)->Id, t.feature, t.createW, t.createH, t.outW, t.outH, (int)t.flagsKnown, t.createFlags);
     }
@@ -463,11 +467,15 @@ static NVSDK_NGX_Result __cdecl hk_create(ID3D12GraphicsCommandList* cmd, NVSDK_
 }
 
 static NVSDK_NGX_Result __cdecl hk_release(NVSDK_NGX_Handle* h) {
+    const unsigned traceId=h?h->Id:0;
+    NrR3::log("game.release.begin id=%u handle=%p",traceId,h);
     if (h) {
         std::lock_guard<std::mutex> lk(g_featMtx);
         g_features.erase(h->Id);
     }
-    return g_realRelease ? g_realRelease(h) : NVSDK_NGX_Result_Success;
+    const auto rc=g_realRelease ? g_realRelease(h) : NVSDK_NGX_Result_Success;
+    NrR3::log("game.release.end id=%u rc=%x",traceId,unsigned(rc));
+    return rc;
 }
 
 static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Handle* h,
@@ -536,6 +544,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
         if (!cur.depth) cur.depth = GetRes(p, "DLSSD.Depth", &cur.depthAsRes);
     }
     if (!cur.color || !cur.output || (rr && (!cur.mv || !cur.depth))) {
+        NrR3::log("game.skip missing id=%u color=%p out=%p mv=%p depth=%p",h->Id,cur.color,cur.output,cur.mv,cur.depth);
         if (!rr) return g_realEval(cmd, h, p, callback);
         AdapterFrameDesc rejected{};
         rejected.rayReconstruction = true;
@@ -624,6 +633,13 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
         return s;
     }();
 
+    if(NrR3::enabled()){
+        static thread_local unsigned x=0,y=0,u=0,v=0;
+        if(tCopy.evals<=3 || tCopy.evals%300==0 || x!=rw || y!=rh || u!=ow || v!=oh){
+            x=rw;y=rh;u=ow;v=oh;
+            NrR3::log("game.input id=%u eval=%u render=%ux%u out=%ux%u tex=%llux%u fmt=%u/%u color=%p output=%p mv=%p depth=%p",h->Id,tCopy.evals,x,y,u,v,cd.Width,cd.Height,unsigned(cd.Format),unsigned(od.Format),cur.color,cur.output,cur.mv,cur.depth);
+        }
+    }
     if (tCopy.evals <= 3) {
         Logf("Eval#%u id=%u render=%ux%u out=%ux%u color=%p format=%u/%u ngxFlags=0x%X known=%d mv=%p depth=%p j=(%.4f,%.4f) sub=(%u,%u)/(%u,%u)",
              tCopy.evals, h->Id, rw, rh, ow, oh,
@@ -740,6 +756,11 @@ namespace Step2bDxgi {
     static ID3D12GraphicsCommandList* volatile g_lastEvalCmd = nullptr;
     static ComPtr<ID3D12CommandQueue> g_fallbackDirectQueue;
     static std::atomic<bool> g_lateInitAttempted{false};
+    // REFramework may initialize after the game's factory and first flip chain.
+    static std::atomic<HWND> g_rfWindow{nullptr};
+    static IDXGISwapChain* g_rfChain = nullptr; // identity only, never retain flip chains
+    static IDXGISwapChain* g_rfAlias = nullptr;
+    static constexpr GUID kRfQueue = {0xbb02f562,0x9f48,0x42c3,{0xa0,0xd2,0xdb,0xe6,0x02,0xab,0xc5,0xed}};
     static IDXGISwapChain* g_menuDamageSwapChain = nullptr;
     static UINT g_menuDamagePresents = 0;
 
@@ -759,6 +780,7 @@ namespace Step2bDxgi {
         uint32_t w = 0, h = 0;
         DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
         uint32_t frameTag = 0;
+        ComPtr<ID3D12CommandQueue> rfLastQueue;
         uint64_t okCount = 0;
     } g_bb;
 
@@ -773,6 +795,18 @@ namespace Step2bDxgi {
         g_bb.w = 0; g_bb.h = 0; g_bb.fmt = DXGI_FORMAT_UNKNOWN;
     }
 
+    static void ForgetRfChainLocked(IDXGISwapChain* sc) {
+        if (!sc) return;
+        g_scQueues.erase(sc);
+        g_scColorSpaces.erase(sc);
+        g_scOutputHdrCache.erase(sc);
+        g_scOutputTickCache.erase(sc);
+        if (g_menuDamageSwapChain == sc) {
+            g_menuDamageSwapChain = nullptr;
+            g_menuDamagePresents = 0;
+        }
+    }
+
     static bool CaptureBackbufferBeforePresent(IDXGISwapChain* sc) {
         if (!sc || AmdNrIsBformSwapChain(sc)) return false;
         ComPtr<ID3D12CommandQueue> queue;
@@ -780,7 +814,7 @@ namespace Step2bDxgi {
             std::lock_guard<std::mutex> lk(g_mtx);
             auto it = g_scQueues.find(sc);
             if (it == g_scQueues.end() || !it->second) {
-                if (g_fallbackDirectQueue) {
+                if (!g_rfWindow.load() && g_fallbackDirectQueue) {
                     HWND hwnd = nullptr;
                     ComPtr<IDXGISwapChain1> sc1;
                     DXGI_SWAP_CHAIN_DESC sd{};
@@ -789,11 +823,32 @@ namespace Step2bDxgi {
                         queue = g_fallbackDirectQueue;
                     }
                 }
-                if (!queue) return false;
             } else {
                 queue = it->second;
             }
         }
+        if (!queue && g_rfWindow.load()) {
+            // OptiScaler forwards private data to the native chain. Only trust
+            // a queue tagged at creation, never guess from the last NGX dispatch.
+            ComPtr<IUnknown> tagged;
+            UINT size = sizeof(IUnknown*);
+            if (FAILED(sc->GetPrivateData(kRfQueue, &size, tagged.GetAddressOf())) ||
+                !tagged || FAILED(tagged.As(&queue))) {
+                static std::atomic<unsigned> misses{0};
+                if (misses.fetch_add(1) < 4) Logf("Step2b: RF unbound Present sc=%p", (void*)sc);
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(g_mtx);
+            auto current = g_scQueues.find(g_rfChain);
+            if (current == g_scQueues.end() || current->second.Get() != queue.Get()) return false;
+            if (sc != g_rfChain) {
+                ForgetRfChainLocked(g_rfAlias);
+                g_rfAlias = sc;
+                g_scQueues[sc] = queue;
+                Logf("Step2b: RF native alias sc=%p queue=%p", (void*)sc, (void*)queue.Get());
+            }
+        }
+        if (!queue) return false;
         AmdNrSetPresentQueue(queue.Get());
 
         ComPtr<IDXGISwapChain3> sc3;
@@ -852,6 +907,11 @@ namespace Step2bDxgi {
         int pi = 0;
         {
             std::lock_guard<std::mutex> lk(g_bb.mtx);
+            if (g_rfWindow.load() && g_bb.rfLastQueue.Get() != queue.Get()) {
+                // Do not let a new queue overtake outstanding copies on the old fence.
+                if (g_bb.fence && g_bb.fence->GetCompletedValue() < g_bb.fvNext) return true;
+                g_bb.rfLastQueue = queue;
+            }
             if (g_bb.dev.Get() != qDev.Get() || g_bb.w != static_cast<uint32_t>(bd.Width) ||
                 g_bb.h != bd.Height || g_bb.fmt != bd.Format) {
                 ResetBbCapResources();
@@ -1147,8 +1207,20 @@ namespace Step2bDxgi {
             hwnd = sd.OutputWindow;
         }
 
+        const HWND rfWindow = g_rfWindow.load();
+        if (rfWindow) {
+            if (hwnd != rfWindow || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+            const HRESULT tag = sc->SetPrivateDataInterface(kRfQueue, queue.Get());
+            if (FAILED(tag)) Logf("Step2b: RF queue tag failed hr=%08X", (unsigned)tag);
+        }
         {
             std::lock_guard<std::mutex> lk(g_mtx);
+            if (rfWindow) {
+                ForgetRfChainLocked(g_rfChain);
+                ForgetRfChainLocked(g_rfAlias);
+                g_rfAlias = nullptr;
+                g_rfChain = sc;
+            }
             g_scQueues[sc] = queue;
         }
         AmdNrSetPresentQueue(queue.Get());
@@ -1171,6 +1243,18 @@ namespace Step2bDxgi {
             HookVtableSlot(f2.Get(), 15, kCreateHwnd);
             HookVtableSlot(f2.Get(), 16, kCreateCore);
         }
+    }
+
+    static void AdoptRfContext(IUnknown* queue, IDXGISwapChain* sc) {
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (SUCCEEDED(sc->GetDesc(&desc)) && desc.OutputWindow)
+            g_rfWindow.store(desc.OutputWindow);
+        ComPtr<IDXGIFactory> factory;
+        const HRESULT hr = sc->GetParent(IID_PPV_ARGS(&factory));
+        if (factory) AdoptFactory(factory.Get());
+        Logf("Step2b: RF existing factory=%p hr=%08X hwnd=%p",
+             (void*)factory.Get(), (unsigned)hr, (void*)g_rfWindow.load());
+        AdoptSwapChain(queue, sc);
     }
 
     static void Install() {
@@ -1400,7 +1484,7 @@ static bool InstallAdapterCore(HMODULE hostMod, const char* entryTag, IUnknown* 
     Logf("%s: D3D12 NGX hooks %s", entryTag, ok ? "READY" : "FAILED");
     Step2bDxgi::Install();
     if (rfQueue && rfSwapchain) {
-        Step2bDxgi::AdoptSwapChain(rfQueue, rfSwapchain);
+        Step2bDxgi::AdoptRfContext(rfQueue, rfSwapchain);
     }
     s_done.store(true);
     s_ready = ok;

@@ -1,12 +1,48 @@
 // Included inside nr::dlssnr by the headless build. The call is synchronous on the NGX worker.
 static thread_local const NrProcessing::Frame* two_radeon_nr_processing = nullptr;
 static thread_local const NrProcessing::HdrPayload* two_radeon_nr_hdr = nullptr;
+static thread_local const NrProcessing::LayerExtra* two_radeon_nr_layer_extra = nullptr;
+static thread_local int two_radeon_nr_last_running_net = -1;
+extern "C" __declspec(dllexport) void TwoRadeonNrSetLayerExtraV1(const NrProcessing::LayerExtra* extra) noexcept {
+    two_radeon_nr_layer_extra = (extra && extra->size == sizeof(*extra) && extra->version == NrProcessing::kLayerExtraVersion)
+        ? extra : nullptr;
+}
+extern "C" __declspec(dllexport) int TwoRadeonNrGetLastLayerNetV1(char* out, uint32_t cap) noexcept {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    if (two_radeon_nr_last_running_net >= 0 && two_radeon_nr_last_running_net < nr::kNetworkChoices) {
+        std::snprintf(out, cap, "%s", nr::network_label(two_radeon_nr_last_running_net));
+        return 1;
+    }
+    return 0;
+}
 extern "C" __declspec(dllexport) void TwoRadeonNrSetProcessingV1(const NrProcessing::Frame* frame) noexcept {
+    if (frame && frame->size != sizeof(*frame)) {
+        static thread_local uint32_t seen = UINT32_MAX;
+        if (seen != frame->size) {
+            nr::pe::log("[2RadeonNR] processing V1/011 size mismatch: got=%u expected=%u; ignoring frame parameters",
+                        frame->size, unsigned(sizeof(*frame)));
+            seen = frame->size;
+        }
+    }
     two_radeon_nr_processing = frame && frame->size == sizeof(*frame) &&
         (frame->mode == NrProcessing::Wilsjo2 || frame->mode == NrProcessing::RenoDx) ? frame : nullptr;
 }
 extern "C" __declspec(dllexport) void TwoRadeonNrSetHdrV1(const NrProcessing::HdrPayload* hdr) noexcept {
+    if (hdr && (hdr->size != sizeof(*hdr) || hdr->version != NrProcessing::kHdrVersion)) {
+        static thread_local bool warned = false;
+        if (!warned) nr::pe::log("[2RadeonNR] HDR V%u size=%u expected V%u size=%u; ignoring payload",
+            hdr->size >= 8 ? hdr->version : 0u, hdr->size, NrProcessing::kHdrVersion, unsigned(sizeof(*hdr)));
+        warned = true;
+    }
     two_radeon_nr_hdr = hdr && hdr->size == sizeof(*hdr) && hdr->version == NrProcessing::kHdrVersion ? hdr : nullptr;
+}
+
+extern "C" __declspec(dllexport) uint32_t TwoRadeonNrProcessingSize011() noexcept {
+    return sizeof(NrProcessing::Frame);
+}
+extern "C" __declspec(dllexport) uint32_t TwoRadeonNrHdrSize011() noexcept {
+    return sizeof(NrProcessing::HdrPayload);
 }
 
 // Verbatim Present encoding & white-point rules from DLSSNR-AMD 0.1.0-hotfix (MIT, Copyright (c) 2026 mochizuki0323)
@@ -109,6 +145,52 @@ static void two_radeon_nr_processing_fast(Settings& s, const NrProcessing::Fast&
         s.fast_halo_limit[i] = fast.haloLimit != 0;
         s.fast_fine[i] = fast.fine;
     }
+}
+
+static void two_radeon_nr_apply_renodx_extra(nr::renodx::Settings& s) {
+    const auto* e = two_radeon_nr_layer_extra;
+    if (!e) return;
+    s.unlock_passes = e->unlockPasses != 0u;
+    const uint32_t maxP = s.unlock_passes ? nr::renodx::kMaxUnlockedPasses : 4u;
+    s.passes = std::clamp(e->legacyPasses, 1u, maxP);
+    if (e->passesMode == 0u) s.passes_mode = 0u;
+    for (int k = 0; k < 3; ++k) {
+        s.pass_follow[k] = e->passFollow[k] != 0u;
+        s.pass_intensity[k] = std::clamp(e->passIntensity[k], 0.0f, 2.0f);
+        s.pass_style[k] = e->passStyle[k] <= 2u ? e->passStyle[k] : 0u;
+        s.pass_local_tone[k] = std::clamp(e->passLocalTone[k], 0.0f, 2.0f);
+        s.pass_local_structure[k] = std::clamp(e->passLocalStruct[k], 0.0f, 2.0f);
+        s.pass_skin_structure[k] = std::clamp(e->passSkinStruct[k], -1.0f, 1.0f);
+        s.pass_auto_mask[k] = e->passAutoMask[k] != 0u;
+    }
+    s.debug_view = std::min(e->debugView, 3u);
+}
+
+static void two_radeon_nr_apply_wilsjo2_extra(nr::wilsjo2::Settings& s) {
+    const auto* e = two_radeon_nr_layer_extra;
+    if (!e) return;
+    s.unlock_passes = e->unlockPasses != 0u;
+    const uint32_t maxP = s.unlock_passes ? nr::wilsjo2::kMaxPasses : 4u;
+    s.passes = std::clamp(e->legacyPasses, 1u, maxP);
+    if (e->passesMode == 0u) s.passes_mode = 0u;
+    for (uint32_t k = 1; k < nr::wilsjo2::kMaxPasses; ++k) s.pass[k] = {};
+    for (int k = 0; k < 3; ++k) {
+        if (e->passFollow[k] != 0u) continue;
+        nr::wilsjo2::PassOverride po{};
+        po.has_intensity = po.has_style = po.has_local_tone = po.has_local_structure = po.has_skin_structure = po.has_auto_mask = true;
+        po.intensity = std::clamp(e->passIntensity[k], 0.0f, 2.0f);
+        po.style = e->passStyle[k] <= 2u ? e->passStyle[k] : 0u;
+        po.local_tone = std::clamp(e->passLocalTone[k], 0.0f, 2.0f);
+        po.local_structure = std::clamp(e->passLocalStruct[k], 0.0f, 2.0f);
+        po.skin_structure = std::clamp(e->passSkinStruct[k], -1.0f, 1.0f);
+        po.auto_mask = e->passAutoMask[k] != 0u;
+        s.pass[k + 1] = po;
+        if (k == 2) {
+            for (uint32_t j = 4; j < maxP; ++j) s.pass[j] = po;
+        }
+    }
+    s.debug_view = std::min(e->debugView, 3u);
+    s.show_skin_mask = e->showSkinMask != 0u;
 }
 
 struct TwoRadeonNrProcessingSettings {

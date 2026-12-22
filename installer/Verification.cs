@@ -27,7 +27,7 @@ namespace RadeonInstaller
                 Action<string> report = message => log.Add(message);
                 string fixDir = Path.Combine(output, "fixtures");
                 string dlssdGood = Path.Combine(fixDir, "nvngx_dlssd.dll");
-                string dlssdOld = Path.Combine(fixDir, "nvngx_dlssd_old.dll");
+                string dlssdOld = Path.Combine(fixDir, "old", "nvngx_dlssd.dll");
                 string dlssnr3108 = Path.Combine(fixDir, "310.8.0", "nvngx_dlssnr.dll");
                 string dlssnr3109 = Path.Combine(fixDir, "310.9.16", "nvngx_dlssnr.dll");
                 MakeVersionDll(dlssdGood, "310.9.1.0");
@@ -103,7 +103,7 @@ namespace RadeonInstaller
 
                     installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
                     Assert(File.Exists(proxy) && !File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
-                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")) &&
+                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "OtterRR.asi")) &&
                            !File.Exists(Path.Combine(game.Root, Installer.OptiPatcherTarget)), "干净目录仅装 OptiScaler");
                     var optOptiPatcher = new InstallOptions { OptiPatcher = true, OpenRr = false, CrossGpuNr = false };
                     installer.Install(game, optOptiPatcher, installer.Plan(game, optOptiPatcher, new Settings()), report);
@@ -119,19 +119,23 @@ namespace RadeonInstaller
                     if (!vulkan)
                     {
                         installer.Install(game, optOpenRrOnly, installer.Plan(game, optOpenRrOnly, new Settings()), report);
-                        Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")) &&
+                        Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "OtterRR.asi")) &&
                                !File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
                                !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "DX12 仅装 OptiScaler + OpenRR");
                         var optNrOnly = new InstallOptions { OpenRr = false, CrossGpuNr = true, WeightSource = weightSeed };
                         installer.Install(game, optNrOnly, installer.Plan(game, optNrOnly, new Settings()), report);
                         Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "2radeonnr.asi")) &&
                                File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
-                               !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "DX12 仅装 OptiScaler + 跨卡 NR");
+                               !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "OtterRR.asi")), "DX12 仅装 OptiScaler + 跨卡 NR");
                     }
 
+                    string menu = Path.Combine(game.Root, "xess_proxy.saved.ini");
+                    File.WriteAllText(menu, "xefg_mult=4\r\n");
+                    string menuHash = Paths.Hash(menu);
                     var full = installer.Plan(game, optFull, new Settings());
                     Assert(full.Conflicts.Count == 0, "全新安装预览");
                     installer.Install(game, optFull, full, report);
+                    Assert(Paths.Same(menuHash, Paths.Hash(menu)), "升级后保留用户菜单及插帧设置");
                     Settings defaults = Settings.Read(game);
                     Assert(!defaults.Enabled && defaults.Model == Settings.Small && defaults.Level == 3, "首版默认值");
                     Assert(File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")), "无头内核");
@@ -182,16 +186,65 @@ namespace RadeonInstaller
                         Assert(File.ReadAllText(backend).Contains("Backend=AMD"), "可选双后端升级保留手动后端");
                         installer.Install(game, optFull, installer.Plan(game, optFull, new Settings()), report);
                         Assert(!File.Exists(backend) && !File.Exists(Path.Combine(game.Root, "2radeonnr-nvidia", "nvngx_dlssnr.dll")), "取消勾选 N 卡后端时自动清理");
+
+                        // 校验：RTX 20/30/40 系本机禁止安装 NVIDIA 官方原版（仅 50 系）nvngx_dlssnr.dll
+                        try
+                        {
+                            Assert(NvidiaGpuInventory.IsBlackwellOrNewer("NVIDIA GeForce RTX 5070 Ti", @"PCI\VEN_10DE&DEV_2C05"), "5070 Ti 识别为 Blackwell");
+                            Assert(!NvidiaGpuInventory.IsBlackwellOrNewer("NVIDIA GeForce RTX 4090", @"PCI\VEN_10DE&DEV_2684"), "4090 识别为非 Blackwell");
+                            Assert(!NvidiaGpuInventory.IsBlackwellOrNewer("NVIDIA GeForce RTX 4090 D", @"PCI\VEN_10DE&DEV_2685"), "4090 D 识别为非 Blackwell");
+
+                            NvidiaGpuInventory.DetectOverride = () => new NvidiaGpuInventory {
+                                HasAnyNvidia = true, HasBlackwellOrNewer = false, Summary = "NVIDIA GeForce RTX 4090 / NVIDIA GeForce RTX 4090 D"
+                            };
+                            NvidiaDllReport.OfficialSignedOverride = p => Paths.Same(p, dlssnr3109);
+
+                            bool stockBlocked = false;
+                            try
+                            {
+                                installer.Plan(game, new InstallOptions {
+                                    OpenRr = !vulkan, CrossGpuNr = true, NvidiaBackend = true,
+                                    WeightSource = Path.GetDirectoryName(weightSeed),
+                                    NvidiaDllSource = dlssnr3109,
+                                    DlssdSource = dlssdGood
+                                }, new Settings());
+                            }
+                            catch (IOException ex) { stockBlocked = ex.Message.Contains("已禁止安装"); }
+                            Assert(stockBlocked, "40 系本机手选官方原版 nvngx_dlssnr.dll 时禁止安装");
+
+                            bool reusedStockBlocked = false;
+                            NvidiaDllReport reusedCheck = NvidiaDllReport.Inspect(game, "", dlssnr3109);
+                            reusedStockBlocked = !reusedCheck.Ready && reusedCheck.Error.Contains("已禁止安装");
+                            Assert(reusedStockBlocked, "40 系本机禁止静默复用权重源官方原版 nvngx_dlssnr.dll");
+
+                            NvidiaDllReport crossGenCheck = NvidiaDllReport.Inspect(game, dlssnr3108, "");
+                            Assert(crossGenCheck.Ready && !crossGenCheck.IsOfficialStock, "40 系本机允许安装跨代重建版 nvngx_dlssnr.dll");
+
+                            NvidiaGpuInventory.DetectOverride = () => new NvidiaGpuInventory {
+                                HasAnyNvidia = true, HasBlackwellOrNewer = true, Summary = "NVIDIA GeForce RTX 5070 Ti"
+                            };
+                            NvidiaDllReport rtx50StockCheck = NvidiaDllReport.Inspect(game, dlssnr3109, "");
+                            Assert(rtx50StockCheck.Ready && rtx50StockCheck.IsOfficialStock, "50 系本机允许安装官方原版 nvngx_dlssnr.dll");
+                        }
+                        finally
+                        {
+                            NvidiaGpuInventory.DetectOverride = null;
+                            NvidiaDllReport.OfficialSignedOverride = null;
+                        }
                     }
                     var config = new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni)));
                     Assert(config.Get("Plugins", "LoadAsiPlugins") == "true", "加载 ASI");
                     if (vulkan)
-                        Assert(config.Get("Upscalers", "VulkanUpscaler") == "2RadeonNR Vulkan", "Vulkan 超分配置");
+                        Assert(config.Get("Upscalers", "VulkanUpscaler") == "auto", "Vulkan 超分配置已解除强制绑定");
                     else
                     {
-                        Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")), "DX12 RedOtter OpenRR 插件");
-                        Assert(File.Exists(Path.Combine(game.Root, "openrr-amd", "nvngx_dlssd.dll")), "DX12 RedOtter OpenRR 运行库");
-                        Assert(File.Exists(Path.Combine(game.Root, "openrr-amd.ini")), "DX12 RedOtter OpenRR 配置");
+                        Assert(File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "OtterRR.asi")), "DX12 RedOtter OpenRR 插件");
+                        Assert(File.Exists(Path.Combine(game.Root, "OtterRR", "nvngx_dlssd.dll")), "DX12 RedOtter OpenRR 运行库");
+                        Assert(File.Exists(Path.Combine(game.Root, "OtterRR.ini")), "DX12 RedOtter OpenRR 配置");
+                        var otter = new Ini(File.ReadAllText(Path.Combine(game.Root, "OtterRR.ini")));
+                        Assert(otter.Get("OtterRR", "CoexistSplit") == "auto" &&
+                               !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")) &&
+                               !File.Exists(Path.Combine(game.Root, "OpenNrRrRuntime.dll")), "普通路线只安装 OtterRR");
                         Assert(config.Get("Spoofing", "Dxgi") == "auto", "DX12 OpenRR Dxgi 配置");
                     }
 
@@ -202,9 +255,10 @@ namespace RadeonInstaller
                     File.AppendAllText(Path.Combine(game.Root, Installer.OptiIni), "\r\n[Custom]\r\nPreserveMe = yes\r\n");
                     installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
                     Assert(!File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
-                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "openrr-amd.asi")) &&
+                           !File.Exists(Path.Combine(game.Root, "OptiScaler", "plugins", "OtterRR.asi")) &&
                            !File.Exists(weight), "切回仅 OptiScaler 一并清理游戏目录权重");
                     Assert(new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni))).Get("Custom", "PreserveMe") == "yes", "切换后保留其他配置");
+                    Assert(Paths.Same(menuHash, Paths.Hash(menu)), "切换组件保留菜单设置");
                     Assert(File.Exists(proxy) && File.Exists(other), "切换后保留无关文件");
                     log.Add(game.Api + " 独立路线切换、权重硬校验、文件哈希与默认值通过。");
                 }
@@ -243,6 +297,7 @@ namespace RadeonInstaller
                 var startPlan = installer.Plan(vk, new InstallOptions { CrossGpuNr = true, WeightSource = weightSeed }, custom);
                 Assert(System.Text.Encoding.UTF8.GetString(startPlan.Changes.Single(c => c.Target == Settings.StartName).Content).StartsWith("1"), "Vulkan 开启时写入开关");
                 var customIni = new Ini(System.Text.Encoding.UTF8.GetString(startPlan.Changes.Single(c => c.Target == Settings.IniName).Content));
+                Assert(customIni.Get("2RadeonNR.WorkerDirect", "Enabled") == "1", "AMD DX12 副卡直通默认开启");
                 Assert(customIni.Get("Network", "Model") == Settings.Silver && customIni.Get(Settings.Silver, "Layers") == "2", "读取非默认模型档位");
 
                 bool blockedVkOpenNr = false;
@@ -255,7 +310,8 @@ namespace RadeonInstaller
                 bool blockedRe9OldDlssd = false;
                 try { installer.Plan(re9, new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = false }, new Settings()); }
                 catch (IOException) { blockedRe9OldDlssd = true; }
-                Assert(blockedRe9OldDlssd, "RE9 原版 310.3.0 不满足 OpenRR 需用户提供 310.9.1+ DLSSD");
+                Assert(blockedRe9OldDlssd, "RE9 原版 310.3.0 不满足 OpenRR 版本要求");
+                VerifyDlssd(installer, re9, fixDir, dlssdGood, dlssnr3109, report);
                 var re9OpenNrRr = new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = false, DlssdSource = dlssdGood };
                 installer.Install(re9, re9OpenNrRr, installer.Plan(re9, re9OpenNrRr, new Settings()), report);
                 Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")) &&
@@ -266,9 +322,10 @@ namespace RadeonInstaller
                 Assert(File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 部署 REFramework 插件");
                 Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")), "RE9 部署 OpenNR OpenRR 与 REFramework");
                 Assert(File.Exists(Path.Combine(re9.Root, Installer.OptiPatcherTarget)), "RE9 可同时部署 OptiPatcher.asi");
+                Assert(!File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "OtterRR.asi")), "RE 路线不安装 OtterRR");
                 Assert(!File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "RE9 不双装 OptiScaler ASI");
                 var re9Ini = new Ini(File.ReadAllText(Path.Combine(re9.Root, Installer.OptiIni)));
-                Assert(re9Ini.Get("Upscalers", "Dx12Upscaler") == "opennr-rr" && re9Ini.Get("OpenNR-RR", "Enabled") == "true" && re9Ini.Get("NR", "Enabled") == "false" &&
+                Assert(re9Ini.Get("Upscalers", "Dx12Upscaler") == "opennr-rr" && re9Ini.Get("OpenNR-RR", "Enabled") == "true" && re9Ini.Get("NR", "Enabled") == "false" && re9Ini.Get("DlssNr", "Enabled") == "false" &&
                        re9Ini.Get("Plugins", "LoadAsiPlugins") == "true", "RE9 OpenRR + OptiPatcher 配置");
                 installer.Install(re9, optOptiOnly, installer.Plan(re9, optOptiOnly, new Settings()), report);
                 Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
@@ -464,6 +521,44 @@ namespace RadeonInstaller
                 File.WriteAllLines(Path.Combine(output, "result.txt"), log);
                 return 1;
             }
+        }
+
+        internal static void VerifyDlssd(Installer installer, Game game, string fixtures, string good, string nr, Action<string> report)
+        {
+            string file = "nvngx_dlssd.dll";
+            string root = Path.Combine(game.Root, file);
+            string sl = Path.Combine(game.Root, "streamline", file);
+            string v7 = Path.Combine(fixtures, "310.7.128", file);
+            string v9 = Path.Combine(fixtures, "310.9.0", file);
+            string bad = Path.Combine(fixtures, "broken", file);
+            byte[] original = File.ReadAllBytes(root);
+            MakeVersionDll(v7, "310.7.128.0");
+            MakeVersionDll(v9, "310.9.0.0");
+            Directory.CreateDirectory(Path.GetDirectoryName(bad));
+            File.WriteAllText(bad, "broken");
+            Assert(installer.HasOpenRr020, "OpenRR 0.2.0 运行库摘要");
+            foreach (string path in new[] { v7, v9, good })
+            {
+                var plan = installer.Plan(game, new InstallOptions { OptiSource = "opennr", OpenRr = true,
+                    CrossGpuNr = false, DlssdSource = path }, new Settings());
+                Assert(Paths.Same(plan.DlssdPath, path) && plan.DlssdHash == Paths.Hash(path), "指定光线重建文件");
+                report(plan.DlssdPath + " SHA256 " + plan.DlssdHash);
+                if (path != good) Assert(!DlssdReport.Inspect(game, path, false).Ready, "旧路线不放宽");
+            }
+            foreach (string path in new[] { bad, nr, Path.Combine(fixtures, "missing", file), root })
+                Assert(!DlssdReport.Inspect(game, path, true).Ready, "拒绝损坏、错误类型、缺失和旧模型");
+            Directory.CreateDirectory(Path.GetDirectoryName(sl));
+            File.Copy(v7, sl);
+            try
+            {
+                Assert(DlssdReport.Inspect(game, null, true).SourcePath == sl, "根目录版本过旧时选择 streamline");
+                Assert(DlssdReport.Inspect(game, null, false).SourcePath == null, "旧路线不搜索 streamline");
+                File.Copy(good, root, true);
+                Assert(DlssdReport.Inspect(game, null, true).SourcePath == root, "合格的根目录优先");
+                Assert(DlssdReport.Inspect(game, v9, true).SourcePath == v9, "用户选择优先");
+                Assert(!DlssdReport.Inspect(game, bad, true).Ready, "显式选择损坏文件不静默回退");
+            }
+            finally { File.WriteAllBytes(root, original); File.Delete(sl); }
         }
 
         static void MakeVersionDll(string path, string version)

@@ -1085,7 +1085,11 @@ int RecordRrGuides(const TwoRadeonNrVkRrGuides* rr) {
 
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.nrEnabled || rr->device == state.lostDevice ||
+    if (!state.nrEnabled) {
+        SyncActiveMode(state, 0, 0);
+        return -1;
+    }
+    if (rr->device == state.lostDevice ||
         (state.vkDevice && state.vkDevice != rr->device) || state.PauseForCommitPressure()) return -1;
     state.instance = rr->instance;
     state.physical = rr->physical;
@@ -1131,7 +1135,7 @@ int RecordRrGuides(const TwoRadeonNrVkRrGuides* rr) {
 
     std::lock_guard bridgeLock(state.bridgeMutex);
     const int slot = state.bridge.RecordDispatchPack(pack, createFlags, ++state.ffxFrameNumber, netW, netH, rr);
-    if (slot >= 0 && changed) state.Note("B-Aux guide source: NGX Vulkan Ray Reconstruction");
+    if (slot >= 0 && changed) state.Note("B-Aux guide source: OptiScaler Vulkan common input");
     return slot;
 }
 

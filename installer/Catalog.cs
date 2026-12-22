@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Management;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 
@@ -25,7 +26,7 @@ namespace RadeonInstaller
 
         public static Game FromExe(string file)
         {
-            if (!File.Exists(file) || !Path.GetExtension(file).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            if (!File.Exists(Paths.Long(file)) || !Path.GetExtension(file).Equals(".exe", StringComparison.OrdinalIgnoreCase))
                 throw new IOException("请选择存在的游戏主程序。");
             return FromRecordedExe(file);
         }
@@ -208,7 +209,7 @@ namespace RadeonInstaller
 
         static void Add(Dictionary<string, Game> games, string exe)
         {
-            if (!File.Exists(exe)) return;
+            if (!File.Exists(Paths.Long(exe))) return;
             Game game = Game.FromExe(exe);
             if (game.Supported) games[game.Executable] = game;
         }
@@ -230,8 +231,8 @@ namespace RadeonInstaller
         public static Settings Read(Game game)
         {
             var result = new Settings();
-            string config = Paths.Under(game.Root, IniName);
-            string start = Paths.Under(game.Root, StartName);
+            string config = Paths.Long(Paths.Under(game.Root, IniName));
+            string start = Paths.Long(Paths.Under(game.Root, StartName));
             if (File.Exists(start)) result.Enabled = File.ReadAllText(start).Trim() == "1";
             if (!File.Exists(config)) return result;
             var ini = new Ini(File.ReadAllText(config));
@@ -476,81 +477,120 @@ namespace RadeonInstaller
         public string Error;
         public bool Ready { get { return SourcePath != null && string.IsNullOrEmpty(Error); } }
 
-        public static DlssdReport Inspect(Game game, string dlssdSource)
+        public static string Requirement(bool rr020)
         {
-            var r = new DlssdReport();
-            if (!string.IsNullOrWhiteSpace(dlssdSource))
-            {
-                string found = FindDlssdPath(dlssdSource);
-                if (found == null)
-                {
-                    r.Error = "所选路径中未找到 nvngx_dlssd.dll，请重新选择或留空以检查游戏目录。";
-                    return r;
-                }
-                string ver;
-                if (!IsSupportedDlssd(found, out ver))
-                {
-                    r.Error = string.Format("所选 nvngx_dlssd.dll 版本为 {0}，OpenRR 需要 310.9.1 或更高版本。", ver);
-                    return r;
-                }
-                r.SourcePath = found;
-                r.Version = ver;
-                return r;
-            }
-            if (game != null && game.Supported)
-            {
-                string rootCand = Paths.Under(game.Root, "nvngx_dlssd.dll");
-                string subCand = Paths.Under(game.Root, @"openrr-amd\nvngx_dlssd.dll");
-                string foundVer = null;
-                if (File.Exists(rootCand))
-                {
-                    if (IsSupportedDlssd(rootCand, out foundVer))
-                    {
-                        r.SourcePath = rootCand; r.Version = foundVer; r.FromGameDir = true;
-                        return r;
-                    }
-                }
-                if (File.Exists(subCand))
-                {
-                    string subVer;
-                    if (IsSupportedDlssd(subCand, out subVer))
-                    {
-                        r.SourcePath = subCand; r.Version = subVer; r.FromGameDir = true;
-                        return r;
-                    }
-                }
-                r.Error = "安装 OpenRR 需要 nvngx_dlssd.dll（310.9.1+，" +
-                    (foundVer != null ? "游戏现有版本仅 " + foundVer : "游戏目录未找到") +
-                    "）。请点击「选 DLSSD…」提供 nvngx_dlssd.dll；不需要 OpenRR 可取消勾选「安装 OpenRR」。";
-            }
-            return r;
+            return rr020 ? "310.7.128、310.9.0 或 310.9.1" : "310.9.1 或 310.9.16";
         }
 
-        static string FindDlssdPath(string input)
+        public static DlssdReport Inspect(Game game, string dlssdSource, bool rr020)
         {
+            const string name = "nvngx_dlssd.dll";
+            var result = new DlssdReport();
+            bool automatic = string.IsNullOrWhiteSpace(dlssdSource);
+            var candidates = new List<string>();
+            var rejected = new List<string>();
             try
             {
-                string trimmed = input.Trim().Trim('"');
-                if (File.Exists(trimmed) && Path.GetExtension(trimmed).Equals(".dll", StringComparison.OrdinalIgnoreCase))
-                    return Path.GetFullPath(trimmed);
-                if (Directory.Exists(trimmed))
+                string input = automatic ? (game != null && game.Supported ? game.Root : null)
+                                         : Path.GetFullPath(dlssdSource.Trim().Trim('"'));
+                if (input != null && Directory.Exists(input))
                 {
-                    string direct = Path.Combine(trimmed, "nvngx_dlssd.dll");
-                    if (File.Exists(direct)) return Path.GetFullPath(direct);
-                    string nested = Path.Combine(trimmed, "openrr-amd", "nvngx_dlssd.dll");
-                    if (File.Exists(nested)) return Path.GetFullPath(nested);
+                    candidates.Add(Paths.Under(input, name));
+                    if (rr020) candidates.Add(Paths.Under(input, @"streamline\nvngx_dlssd.dll"));
+                    else candidates.Add(Paths.Under(input, @"OtterRR\nvngx_dlssd.dll"));
+                    candidates.Add(Paths.Under(input, @"openrr-amd\nvngx_dlssd.dll"));
                 }
+                else if (input != null && Paths.Same(Path.GetFileName(input), name))
+                    candidates.Add(input);
+                foreach (string path in candidates)
+                {
+                    if (!File.Exists(path)) continue;
+                    var info = FileVersionInfo.GetVersionInfo(path);
+                    string v = string.Format("{0}.{1}.{2}", info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
+                    bool supported = rr020
+                        ? info.FilePrivatePart == 0 && (v == "310.7.128" || v == "310.9.0" || v == "310.9.1")
+                        : v == "310.9.1" || v == "310.9.16";
+                    if (!supported) { rejected.Add(path + " (" + v + "." + info.FilePrivatePart + ")"); continue; }
+                    result.SourcePath = path;
+                    result.Version = v;
+                    result.FromGameDir = automatic;
+                    return result;
+                }
+                result.Error = "OpenRR 需要 nvngx_dlssd.dll（" + Requirement(rr020) + "）。" +
+                    (rejected.Count == 0 ? "指定位置未找到此文件。" : "不支持的文件：" + string.Join("、", rejected));
             }
-            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException || ex is IOException) { }
-            return null;
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException ||
+                                       ex is IOException || ex is UnauthorizedAccessException)
+            {
+                result.Error = "无法读取 nvngx_dlssd.dll：" + ex.Message;
+            }
+            return result;
+        }
+    }
+
+    sealed class NvidiaGpuInventory
+    {
+        public bool HasAnyNvidia;
+        public bool HasBlackwellOrNewer;
+        public string Summary = "";
+        public bool RequiresCrossGenDll { get { return HasAnyNvidia && !HasBlackwellOrNewer; } }
+
+        static readonly Regex BlackwellNameRegex = new Regex(@"\bRTX\s*[5-9]\d{3}\b|\bBlackwell\b|\bGB20\d\b", RegexOptions.IgnoreCase);
+        static readonly Regex PciDevIdRegex = new Regex(@"DEV_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+        static readonly Lazy<NvidiaGpuInventory> Cached = new Lazy<NvidiaGpuInventory>(DetectLive);
+
+        internal static Func<NvidiaGpuInventory> DetectOverride;
+
+        public static NvidiaGpuInventory Current
+        {
+            get { return DetectOverride != null ? DetectOverride() : Cached.Value; }
         }
 
-        static bool IsSupportedDlssd(string path, out string versionText)
+        internal static bool IsBlackwellOrNewer(string name, string pnpDeviceId)
         {
-            var info = FileVersionInfo.GetVersionInfo(path);
-            versionText = string.Format("{0}.{1}.{2}", info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
-            return info.FileMajorPart > 310 ||
-                (info.FileMajorPart == 310 && (info.FileMinorPart > 9 || (info.FileMinorPart == 9 && info.FileBuildPart >= 1)));
+            if (!string.IsNullOrEmpty(name) && BlackwellNameRegex.IsMatch(name))
+                return true;
+            if (!string.IsNullOrEmpty(pnpDeviceId))
+            {
+                Match m = PciDevIdRegex.Match(pnpDeviceId);
+                if (m.Success)
+                {
+                    int devId;
+                    if (int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out devId) && devId >= 0x2B00)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        static NvidiaGpuInventory DetectLive()
+        {
+            var inv = new NvidiaGpuInventory();
+            var names = new List<string>();
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT Name, PNPDeviceID FROM Win32_VideoController"))
+                using (ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (ManagementBaseObject item in results)
+                    {
+                        string name = Convert.ToString(item["Name"] ?? "").Trim();
+                        string pnp = Convert.ToString(item["PNPDeviceID"] ?? "").Trim();
+                        bool isNvidia = pnp.IndexOf("VEN_10DE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (!isNvidia) continue;
+                        inv.HasAnyNvidia = true;
+                        if (IsBlackwellOrNewer(name, pnp))
+                            inv.HasBlackwellOrNewer = true;
+                        if (!string.IsNullOrEmpty(name) && !names.Contains(name, StringComparer.OrdinalIgnoreCase))
+                            names.Add(name);
+                    }
+                }
+            }
+            catch { }
+            inv.Summary = string.Join(" / ", names);
+            return inv;
         }
     }
 
@@ -561,33 +601,114 @@ namespace RadeonInstaller
         public string Version;
         public bool FromGameDir;
         public bool ReusedWeightDll;
+        public bool IsOfficialStock;
         public string Error;
+
+        internal static Func<string, bool> OfficialSignedOverride;
 
         public static NvidiaDllReport Inspect(Game game, string nvDllSource, string weightSource)
         {
+            NvidiaGpuInventory gpu = NvidiaGpuInventory.Current;
             if (!string.IsNullOrWhiteSpace(nvDllSource))
             {
                 string found = FindNvDllPath(nvDllSource);
                 if (found == null)
                     return new NvidiaDllReport { Error = "未在所选路径找到有效的 nvngx_dlssnr.dll（请重新选择 N 卡副卡 DLL）。" };
-                return MakeReady(found, false, false);
+                NvidiaDllReport direct = MakeReady(found, false, false);
+                if (direct.IsOfficialStock && gpu.RequiresCrossGenDll)
+                    return BlockedStock(direct, gpu, false, false);
+                return direct;
             }
+            bool blockedReusedStock = false;
+            NvidiaDllReport reusedReport = null;
             if (!string.IsNullOrWhiteSpace(weightSource))
             {
                 string reused = FindNvDllPath(weightSource);
                 if (reused != null)
-                    return MakeReady(reused, false, true);
+                {
+                    reusedReport = MakeReady(reused, false, true);
+                    if (!reusedReport.IsOfficialStock || !gpu.RequiresCrossGenDll)
+                        return reusedReport;
+                    blockedReusedStock = true;
+                }
             }
             if (game != null && game.Supported)
             {
                 string existing = Paths.Under(game.Root, @"2radeonnr-nvidia\nvngx_dlssnr.dll");
                 if (File.Exists(existing) && new FileInfo(existing).Length > 0)
-                    return MakeReady(existing, true, false);
+                {
+                    NvidiaDllReport gameDll = MakeReady(existing, true, false);
+                    if (gameDll.IsOfficialStock && gpu.RequiresCrossGenDll)
+                        return BlockedStock(gameDll, gpu, true, false);
+                    return gameDll;
+                }
             }
+            if (blockedReusedStock && reusedReport != null)
+                return BlockedStock(reusedReport, gpu, false, true);
             return new NvidiaDllReport
             {
                 Error = "已勾选「同时安装 N 卡副卡后端（实验）」，但尚未提供 nvngx_dlssnr.dll（RTX 50 系可用原版，RTX 20/30/40 系需用 ShortFuse OpenNR 跨代重建版）。请点击「选 N卡 DLL…」，或取消勾选。"
             };
+        }
+
+        static NvidiaDllReport BlockedStock(NvidiaDllReport src, NvidiaGpuInventory gpu, bool fromGame, bool reusedWeight)
+        {
+            string gpuText = string.IsNullOrEmpty(gpu.Summary) ? "非 RTX 50 系 NVIDIA 显卡" : gpu.Summary;
+            string verPart = string.IsNullOrEmpty(src.Version) ? "" : " (" + src.Version + ")";
+            string sourceHint = fromGame
+                ? "游戏目录现有的 2radeonnr-nvidia\\nvngx_dlssnr.dll" + verPart + " 为 NVIDIA 官方原版"
+                : reusedWeight
+                    ? "上方权重来源中的 nvngx_dlssnr.dll" + verPart + " 为 NVIDIA 官方原版，已禁止自动复用"
+                    : "所选 nvngx_dlssnr.dll" + verPart + " 为 NVIDIA 官方原版";
+            return new NvidiaDllReport
+            {
+                Ready = false,
+                SourcePath = src.SourcePath,
+                Version = src.Version,
+                FromGameDir = fromGame,
+                ReusedWeightDll = reusedWeight,
+                IsOfficialStock = true,
+                Error = "已禁止安装：" + sourceHint + "（仅支持 RTX 50 系 Blackwell 架构，在 RTX 20/30/40 系上会报 0xBAD00001）。当前检测到本机 N 卡为「" + gpuText + "」，请点击「选 N卡 DLL…」改选 ShortFuse OpenNR 跨代重建版 nvngx_dlssnr.dll，或取消勾选 N 卡副卡后端。"
+            };
+        }
+
+        static bool HasPeSecurityDirectory(string path)
+        {
+            try
+            {
+                byte[] buf = new byte[4096];
+                int read;
+                using (FileStream fs = File.OpenRead(path))
+                    read = fs.Read(buf, 0, buf.Length);
+                if (read < 0x40 || buf[0] != 'M' || buf[1] != 'Z') return false;
+                int peOffset = BitConverter.ToInt32(buf, 0x3C);
+                if (peOffset < 0 || peOffset + 0xB8 > read) return false;
+                if (buf[peOffset] != 'P' || buf[peOffset + 1] != 'E' || buf[peOffset + 2] != 0 || buf[peOffset + 3] != 0)
+                    return false;
+                int optOffset = peOffset + 24;
+                ushort magic = BitConverter.ToUInt16(buf, optOffset);
+                int dataDirOffset = magic == 0x20B ? optOffset + 112 : magic == 0x10B ? optOffset + 96 : -1;
+                if (dataDirOffset < 0 || dataDirOffset + 40 > read) return false;
+                uint secVa = BitConverter.ToUInt32(buf, dataDirOffset + 32);
+                uint secSize = BitConverter.ToUInt32(buf, dataDirOffset + 36);
+                return secVa != 0 && secSize != 0;
+            }
+            catch { return false; }
+        }
+
+        internal static bool IsSignedByNvidia(string path)
+        {
+            if (OfficialSignedOverride != null) return OfficialSignedOverride(path);
+            if (!HasPeSecurityDirectory(path)) return false;
+            try
+            {
+                using (var cert = X509Certificate.CreateFromSignedFile(path))
+                {
+                    string subject = cert.Subject ?? "";
+                    return subject.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { return false; }
         }
 
         static NvidiaDllReport MakeReady(string path, bool fromGame, bool reusedWeight)
@@ -606,7 +727,8 @@ namespace RadeonInstaller
                 SourcePath = path,
                 Version = ver,
                 FromGameDir = fromGame,
-                ReusedWeightDll = reusedWeight
+                ReusedWeightDll = reusedWeight,
+                IsOfficialStock = IsSignedByNvidia(path)
             };
         }
 

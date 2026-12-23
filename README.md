@@ -2,7 +2,7 @@
 
 > **本软件完全免费，如付费购买请立即退款！**
 > 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 协作者：[`NO1950`](https://github.com/NO1950)（[`NO1950/Neural-coprocessor`](https://github.com/NO1950/Neural-coprocessor)） · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
-> 许可：**PolyForm Noncommercial License 1.0.0**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+> 许可：**PolyForm 非商业许可 1.0.0 + [No Claude 附加条款](LICENSE#2radeonnr-no-claude-addendum)**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
 **核心能力：由主卡负责游戏渲染与超分 / 光线重建，副卡独立运行带有完整运动矢量（MV）与深度（Depth）数据的 DLSS 5（Neural Radiance）画质推理（支持 1–8 层真多层叠层，亦可开启「NR 环节直通」仅做纯帧生成）、带有完整运动矢量（MV）与深度（Depth）数据的 XeFG 多倍帧生成（最高支持到 6 倍 / `2x–6x`），以及直连副卡真实深度的内置相机滤镜（`CameraFilters v4.1.2`），并通过独立覆盖层直接呈现在副卡显示器上。**
 
@@ -260,8 +260,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 ---
 
-## 开源协议与协作授权 / License & Upstream Collaboration Grant
+## 项目许可与协作授权 / License & Upstream Collaboration Grant
 
 - 本仓库原创源码、适配层与配置默认采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 发布：**允许个人学习、研究、修改与非商业使用；禁止任何形式的商业倒卖、付费整合包或收费代装。**
+- **[No Claude 附加条款](LICENSE#2radeonnr-no-claude-addendum)**仅适用于项目有权按此条款授权的原创部分。按默认许可使用这些内容的开发者，不得将其交给 Claude、Claude Code 或其他 Anthropic 服务处理，包括工具自动发送的代码片段或上下文。
 - **上游双向协作特别授权**：为便于技术交流与上游回馈，作者 `kagennotsuki` 在 [`LICENSE`](LICENSE) 中明确向 **[mochizuki0323 / DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)** 与 **[TheAutomatic / dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-project)** 的维护者与官方仓库额外授予 **MIT License** 权限，可直接复用、适配或向上游合入本仓库中的原创代码与补丁。
 - 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`、`dlssg-to-xefg` GPL-3.0 移植模块、`D-PhoebeFOX / CameraFilters v4.1.2`）及外部运行依赖（`OptiScaler`、`RedOtter / OtterRR`、`OpenNR`、`REFramework`、`DLSSNR-AMD`、`Neural-coprocessor`、`janblade / OptiScaler-F5-DLSSNR-Multipass` 转发器）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

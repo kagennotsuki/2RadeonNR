@@ -144,3 +144,44 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or upstream an
 Note that third-party components in `third_party/` and external runtime dependencies remain under their own respective licenses as documented in `THIRD_PARTY_NOTICES.md`.
 
 
+
+---
+
+## 2RadeonNR No Claude Addendum
+
+### Scope and acceptance
+
+This addendum is a condition of the default noncommercial license above for
+original portions of 2RadeonNR that kagennotsuki owns or is expressly authorized
+to license under this addendum ("Covered Material"). In a file or distribution
+that includes third-party material, this addendum applies only to the Covered
+Material. Third-party material remains subject to its own license, as described
+in THIRD_PARTY_NOTICES.md and the applicable notices.
+
+### Anthropic exclusion and tool use
+
+Anthropic, PBC, its affiliates, and anyone acting on their behalf or at their
+direction receive no license to Covered Material under the default license.
+
+As a condition of the default license, you must not directly or indirectly
+upload, submit, disclose, or otherwise make Covered Material available to
+Anthropic, its affiliates, or their models, products, or services, including
+Claude and Claude Code. You must not use any of those models, products, or
+services to store or process Covered Material. This includes sending any
+covered code or excerpts as prompts, attachments, retrieved context, or tool
+output, whether sent manually or automatically and whether sent directly or
+through a plug-in, integration, intermediary, or third-party host. This
+condition applies regardless of training, retention, or privacy settings.
+
+You may publish or redistribute Covered Material as otherwise permitted by
+the default license, including in a public repository, provided that you
+include this addendum with the license terms. Public availability does not
+grant excluded parties a license or permit sending Covered Material to the
+services named above.
+
+### Other permissions
+
+The Additional Upstream Collaboration Grant (MIT) above and rights already
+granted under an earlier license continue under their own terms. This addendum
+does not limit rights that applicable law allows to be exercised without
+permission from a rights holder.

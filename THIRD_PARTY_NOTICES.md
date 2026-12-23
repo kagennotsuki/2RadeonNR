@@ -96,7 +96,7 @@ The fork records its additional contributions and upstream attribution in its [N
 
 ## 11. 2RadeonNR Windows Installer & Release Packaging
 - Author / Maintainer: `kagennotsuki` (`https://github.com/kagennotsuki/2RadeonNR`)
-- License: **PolyForm Noncommercial License 1.0.0** (free for personal noncommercial use; commercial sale, paid redistribution, and paid installation services are strictly prohibited).
+- License: **PolyForm Noncommercial License 1.0.0** (free for personal noncommercial use; commercial sale, paid redistribution, and paid installation services are strictly prohibited), subject to the 2RadeonNR No Claude Addendum (see the repository's `LICENSE` or the installer's `Licenses/2RadeonNR-LICENSE.txt`) for covered original material. Bundled upstream components are governed by their own licenses.
 - **Notes**:
   - The Windows installer (`2RadeonNR-Installer.exe`) aggregates unmodified upstream runtimes (`RedOtter` OptiScaler/OpenRR/OptiPatcher, `OpenNR` OpenNR-OptiScaler/OpenRR/REFramework) solely as separate installable directories under `payload/` alongside each project's full upstream license and source notice.
   - `OptiPatcher.asi` (`https://github.com/optiscaler/OptiPatcher`) is redistributed unmodified under **GNU General Public License v3.0 (GPL-3.0)** (full license text and source notice preserved under `Licenses/RedOtter/`).

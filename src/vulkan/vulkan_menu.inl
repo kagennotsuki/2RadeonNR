@@ -84,15 +84,15 @@ void VkBuildMenuFrame(HWND window, unsigned width, unsigned height, bool& open,
     if (wasOpen) {
         POINT point{};
         RECT client{};
-        if (GetCursorPos(&point) && ScreenToClient(window, &point) && GetClientRect(window, &client) &&
+        if (NrMenuInputHook::RawGetCursorPos(&point) && ScreenToClient(window, &point) && GetClientRect(window, &client) &&
             client.right > 0 && client.bottom > 0) {
             io.AddMousePosEvent(point.x * io.DisplaySize.x / client.right, point.y * io.DisplaySize.y / client.bottom);
         }
-        io.AddMouseButtonEvent(0, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
-        io.AddMouseButtonEvent(1, (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        io.AddMouseButtonEvent(0, (NrMenuInputHook::RawGetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        io.AddMouseButtonEvent(1, (NrMenuInputHook::RawGetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
         const int wheel = g_vkMenuWheel.exchange(0, std::memory_order_relaxed);
         if (wheel) io.AddMouseWheelEvent(0, static_cast<float>(wheel) / WHEEL_DELTA);
-        io.MouseDrawCursor = true;
+        io.MouseDrawCursor = NrMenuInputHook::ShouldDrawImGuiCursor();
     } else {
         io.MouseDrawCursor = false;
     }
@@ -171,7 +171,7 @@ extern "C" void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrO
     const bool captureBusy = g_hotkeys.IsCaptureBusy();
 
     const int xefgVk = g_hotkeys.xefgVk.load(std::memory_order_relaxed);
-    const bool xefgDown = (xefgVk > 0) && ((GetAsyncKeyState(xefgVk) & 0x8000) != 0);
+    const bool xefgDown = (xefgVk > 0) && ((NrMenuInputHook::RawGetAsyncKeyState(xefgVk) & 0x8000) != 0);
     if (captureBusy || xefgVk != prevXefgVk) {
         xefgPressed = xefgDown;
     } else if (allowed && xefgDown && !xefgPressed) {
@@ -181,7 +181,7 @@ extern "C" void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrO
     prevXefgVk = xefgVk;
 
     const int hudVk = g_hotkeys.hudVk.load(std::memory_order_relaxed);
-    const bool hudDown = (hudVk > 0) && ((GetAsyncKeyState(hudVk) & 0x8000) != 0);
+    const bool hudDown = (hudVk > 0) && ((NrMenuInputHook::RawGetAsyncKeyState(hudVk) & 0x8000) != 0);
     if (captureBusy || hudVk != prevHudVk) {
         hudPressed = hudDown;
     } else if (allowed && hudDown && !hudPressed) {
@@ -193,7 +193,7 @@ extern "C" void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrO
     prevHudVk = hudVk;
 
     const int hudDetVk = g_hotkeys.hudDetailVk.load(std::memory_order_relaxed);
-    const bool hudDetDown = (hudDetVk > 0) && ((GetAsyncKeyState(hudDetVk) & 0x8000) != 0);
+    const bool hudDetDown = (hudDetVk > 0) && ((NrMenuInputHook::RawGetAsyncKeyState(hudDetVk) & 0x8000) != 0);
     if (captureBusy || hudDetVk != prevHudDetVk) {
         hudDetPressed = hudDetDown;
     } else if (allowed && hudDetDown && !hudDetPressed) {
@@ -205,7 +205,7 @@ extern "C" void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrO
     prevHudDetVk = hudDetVk;
 
     const int menuVk = g_hotkeys.menuVk.load(std::memory_order_relaxed);
-    const bool down = (menuVk > 0) && ((GetAsyncKeyState(menuVk) & 0x8000) != 0);
+    const bool down = (menuVk > 0) && ((NrMenuInputHook::RawGetAsyncKeyState(menuVk) & 0x8000) != 0);
     if (captureBusy || menuVk != prevMenuVk) {
         menuPressed = down;
     } else if (allowed && down && !menuPressed) {
@@ -222,18 +222,18 @@ extern "C" void TwoRadeonNrVulkanMenuInput(HWND window, BOOL allowed, int* ioNrO
     const bool wasOpen = g_menuOpen.load(std::memory_order_acquire);
     if (!open) g_hotkeys.CancelCapture();
     if (open && !wasOpen) {
-        EnsureCursorHook();
-        PatchInputIAT();
+        EnsureMenuInputHooksInstalled();
         if (!g_origWndProc)
             g_origWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC,
                                                                        reinterpret_cast<LONG_PTR>(ProxyWndProc)));
         SaveCursorClipBeforeMenuOpen();
-        ReleaseCapture();
+        NrMenuInputHook::OnMenuOpened(window);
         g_vkMenuWheel.store(0, std::memory_order_relaxed);
     }
     g_vkMenuWindow.store(window, std::memory_order_release);
     g_menuOpen.store(open, std::memory_order_release);
     if (!open && wasOpen) {
+        NrMenuInputHook::OnMenuClosed(window);
         RestoreCursorClipAfterMenuClose(window);
     }
 }

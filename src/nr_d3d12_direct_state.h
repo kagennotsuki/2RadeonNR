@@ -195,8 +195,11 @@ struct Runtime {
 };
 
 inline Runtime& GetRuntime() {
-    static Runtime rt;
-    return rt;
+    // Release hooks can still run from global COM destructors after normal
+    // function statics have been destroyed. Keep the hook table and its lock
+    // alive until process teardown, including the last fence release.
+    static Runtime* const rt = new Runtime;
+    return *rt;
 }
 
 inline thread_local int t_scopeDepth = 0;

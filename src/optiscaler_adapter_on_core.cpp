@@ -29,6 +29,7 @@
 #include <unordered_map>
 
 #include "MinHook.h"
+#include "../third_party/optiscaler-plugin-sdk/optiscaler_plugin.h"
 #include "adapter_frame_desc.h"
 
 extern "C" int  ProxyExecute(void* ctx, void* cmdList, const void* params, float adapterMvScale,
@@ -42,6 +43,8 @@ void AmdNrDrawHudOnPresent(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbu
 bool AmdNrWantsGameMenu();
 bool AmdNrSubmitGameMenu(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, HWND window, int hdrMode);
 extern "C" void AmdNrOnPostPresent();
+extern "C" void AmdNrBindOptiMenuOpen(bool (*fn)());
+extern "C" void AmdNrSetSkipMenuInlineHooks(int skip);
 void AmdNrBindOptiFrameLimit(HMODULE host);
 extern "C" int  AmdNrIsBformSwapChain(void* sc);
 extern "C" void* g_realDispatchFn;
@@ -957,12 +960,12 @@ namespace Step2bDxgi {
             if (FAILED(g_bb.al[pi]->Reset()) || FAILED(g_bb.cl[pi]->Reset(g_bb.al[pi].Get(), nullptr))) return true;
 
             auto* cl = g_bb.cl[pi].Get();
-            AmdNrDrawHudOnPresent(cl, bb.Get());
             TransitionRes(cl, bb.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
             TransitionRes(cl, g_bb.staging[pi].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
             cl->CopyResource(g_bb.staging[pi].Get(), bb.Get());
             TransitionRes(cl, g_bb.staging[pi].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             TransitionRes(cl, bb.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+            AmdNrDrawHudOnPresent(cl, bb.Get());
             if (FAILED(cl->Close())) return true;
 
             AmdNrBbHandoff(cl, g_bb.staging[pi].Get(), g_bb.frameTag);
@@ -1499,6 +1502,15 @@ extern "C" void InitializeASI() {
     InstallAdapterCore(caller, "InitializeASI", nullptr, nullptr);
 }
 
+extern "C" bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
+    (void)plugin;
+    if (api && OPTI_API_HAS(api, IsMenuOpen) && api->IsMenuOpen) {
+        AmdNrBindOptiMenuOpen(api->IsMenuOpen);
+        Logf("OptiPluginInit: bound api->IsMenuOpen (%p)", reinterpret_cast<void*>(api->IsMenuOpen));
+    }
+    return true;
+}
+
 // ---- REFramework Native Plugin Entry Points (REFramework API v1.x) ----
 struct TwoRadeonNrRfPluginVersion {
     int major;
@@ -1556,6 +1568,7 @@ extern "C" void reframework_plugin_required_version(TwoRadeonNrRfPluginVersion* 
 
 extern "C" bool reframework_plugin_initialize(const void* param) {
     if (IsNonGameHelperExe()) return true;
+    AmdNrSetSkipMenuInlineHooks(1);
     HMODULE hostMod = FindOptiScalerHostModule();
     AmdNrBindOptiFrameLimit(hostMod);
     IUnknown* rfQueue = nullptr;

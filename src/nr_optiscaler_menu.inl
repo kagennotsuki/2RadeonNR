@@ -174,7 +174,7 @@ static void DrawTwoRadeonNrHotkeyMenu(const OptiPluginApi* api) {
         if (g_hotkeys.capturingSlot != 0) {
             int vk = 0;
             const int waitingSlot = g_hotkeys.capturingSlot;
-            if (g_hotkeys.PollCapture(vk) && vk != VK_ESCAPE) {
+            if (g_hotkeys.PollCapture(vk, &NrMenuInputHook::RawGetAsyncKeyState) && vk != VK_ESCAPE) {
                 const int normalized = (vk == VK_BACK) ? 0 : TwoRadeonNrNormalizeHotkey(vk);
                 for (const auto& s : slots) {
                     if (s.id == waitingSlot) {
@@ -203,7 +203,7 @@ static void DrawTwoRadeonNrHotkeyMenu(const OptiPluginApi* api) {
             }
             if (api->Button && api->Button(btnLabel.c_str())) {
                 if (waiting) g_hotkeys.CancelCapture();
-                else g_hotkeys.BeginCapture(s.id);
+                else g_hotkeys.BeginCapture(s.id, &NrMenuInputHook::RawGetAsyncKeyState);
             }
             if (api->ItemTooltip) {
                 api->ItemTooltip("点击后按下单个键盘按键即可重绑；Esc 取消，Backspace 解绑。");
@@ -822,10 +822,10 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
             tip("开启后，切到其他窗口时继续保留独立覆盖层显示（自动退让到游戏窗口正上方，不遮挡前台窗口）；游戏最小化时自动隐藏。");
 
             bool diagOn = (g_diagLogOn != 0);
-            if (api->Checkbox && api->Checkbox("启用诊断日志（默认开启 · 上限 30MB）", &diagOn)) {
+            if (api->Checkbox && api->Checkbox("启用主诊断日志（默认开启 · 上限 100MB）", &diagOn)) {
                 SetDiagLogEnabled(diagOn, true, "菜单开关");
             }
-            tip("写 xess_proxy.log / ngx_backend.log 并自动控制在 30MB 内；零写盘时可关闭。");
+            tip("此开关控制 xess_proxy.log、ngx_backend.log 的诊断写入及 2radeonnr_perf.csv 遥测；仅 xess_proxy.log 严守 100MB，遥测另有独立 100MB 上限，ngx_backend.log 的体积由后端自行管理。");
         }
 
         if (BeginMenuSection(api, "XeFG 帧生成（官方完整交换链 · 2x-6x）", true)) {

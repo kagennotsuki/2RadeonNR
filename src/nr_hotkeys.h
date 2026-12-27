@@ -126,10 +126,11 @@ struct TwoRadeonNrHotkeyState {
                GetTickCount64() < cooldownUntil.load(std::memory_order_acquire);
     }
 
-    void BeginCapture(int slot) {
+    void BeginCapture(int slot, SHORT(WINAPI* queryKeyState)(int) = nullptr) {
+        auto query = queryKeyState ? queryKeyState : &::GetAsyncKeyState;
         capturingSlot = slot;
         for (int vk = 0x08; vk <= 0xFE; ++vk) {
-            prevDown[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            prevDown[vk] = (query(vk) & 0x8000) != 0;
         }
         captureActive.store(true, std::memory_order_release);
     }
@@ -156,11 +157,12 @@ struct TwoRadeonNrHotkeyState {
         }
     }
 
-    bool PollCapture(int& outVk) {
+    bool PollCapture(int& outVk, SHORT(WINAPI* queryKeyState)(int) = nullptr) {
         if (capturingSlot < 0) return false;
+        auto query = queryKeyState ? queryKeyState : &::GetAsyncKeyState;
         for (int vk = 0x08; vk <= 0xFE; ++vk) {
             if (!IsCapturableVk(vk)) continue;
-            const bool nowDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            const bool nowDown = (query(vk) & 0x8000) != 0;
             if (prevDown[vk] && !nowDown) {
                 outVk = vk;
                 capturingSlot = -1;

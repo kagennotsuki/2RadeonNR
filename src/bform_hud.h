@@ -357,6 +357,7 @@ public:
     bool Draw(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, ID3D12Resource* rt,
               D3D12_RESOURCE_STATES rtState, int ringIdx, const HudPayload& p) {
         if (!dev || !cl || !rt || p.lineCount <= 0 || failed_) return false;
+        if (cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
         const D3D12_RESOURCE_DESC rd = rt->GetDesc();
         const DXGI_FORMAT fmt = rd.Format;
         const UINT rtW = (UINT)rd.Width;

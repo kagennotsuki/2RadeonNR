@@ -4,7 +4,7 @@
 > 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 协作者：[`NO1950`](https://github.com/NO1950)（[`NO1950/Neural-coprocessor`](https://github.com/NO1950/Neural-coprocessor)） · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
 > 许可：**PolyForm 非商业许可 1.0.0 + [No Claude 附加条款](LICENSE#2radeonnr-no-claude-addendum)**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
-**核心能力：由主卡负责游戏渲染与超分 / 光线重建，副卡独立运行带有完整运动矢量（MV）与深度（Depth）数据的 DLSS 5（Neural Radiance）画质推理（支持 1–8 层真多层叠层，亦可开启「NR 环节直通」仅做纯帧生成）、带有完整运动矢量（MV）与深度（Depth）数据的 XeFG 多倍帧生成（最高支持到 6 倍 / `2x–6x`），以及直连副卡真实深度的内置相机滤镜（`CameraFilters v4.1.2`），并通过独立覆盖层直接呈现在副卡显示器上。**
+**核心能力：由主卡负责游戏渲染与超分 / 光线重建，副卡独立运行带有完整运动矢量（MV）与深度（Depth）数据的 DLSS 5（Neural Radiance）画质推理（支持 1–4 层真多层叠层，亦可开启「NR 环节直通」仅做纯帧生成）、带有完整运动矢量（MV）与深度（Depth）数据的 XeFG 多倍帧生成（最高支持到 6 倍 / `2x–6x`），以及直连副卡真实深度的内置相机滤镜（`CameraFilters v4.1.2`），并通过独立覆盖层直接呈现在副卡显示器上。**
 
 **现已全面支持以下四种显卡搭配：**
 - **双 A 卡**（AMD 主卡 + AMD 副卡）
@@ -22,7 +22,7 @@
 
 1. **核心一：AMD 副卡独立执行带运动矢量与深度引导的 NR 推理（`dlssnr_core.dll`）**
    - 从游戏超分入口零阻塞采集当前渲染帧颜色、**运动矢量（MV）**、**深度（Depth）**、抖动（Jitter）、曝光及 HDR（`HDR10 PQ` / `scRGB FP16`）数据，通过 6 槽环形队列跨卡传给 AMD 副卡独立推理，主卡不承担 NR 算力开销。
-   - 使用 `DLSSNR-AMD 0.1.1-alpha-hotfix`（`94190508`）+ `TheAutomatic v0.1.1m4` 处理管线，**AMD 副卡 D3D12 直通模式默认开启**（支持 RDNA4 硬件分块纹理 `Tiled SRD` 直读直写），并支持 **1–8 层真多层 NR 叠层**与模型暖机进度 HUD。P1–P6 防闪烁校正涵盖子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复。支持 RDNA4 及 RDNA3 全优化档位。
+   - 使用 `DLSSNR-AMD 0.1.1-alpha-hotfix`（`94190508`）+ `TheAutomatic v0.1.1m4` 处理管线，**AMD 副卡 D3D12 直通模式默认开启**（支持 RDNA4 硬件分块纹理 `Tiled SRD` 直读直写），并支持 **1–4 层真多层 NR 叠层**与模型暖机进度 HUD。P1–P6 防闪烁校正涵盖子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复。支持 RDNA4 及 RDNA3 全优化档位。
 2. **核心二：副卡后置官方 XeFG 多倍帧生成（`2x–6x`）+ 副卡纯帧生成模式（`nr_bypass`）**
    - 紧接副卡 NR 推理之后（或勾选 **「NR 环节直通」** 跳过 NR 计算、零 NR 算力开销只跑帧生成），复用同一份已对齐的彩色帧 + **MV + Depth** 引导数据在副卡上直接运行完整官方 **`xefgSwapChain`** 模块实现 **2x–6x** 多倍补帧，唤醒 Intel 官方独立发牌器（独立均匀发牌调度，参考 [`Coldwood1026/OptiScalerDp4aUnlock`](https://github.com/Coldwood1026/OptiScalerDp4aUnlock)，GPL-3.0），支持 **`Hardware: Independent Flip`** 与 **VRR（FreeSync）1:1 咬合**。
    - 同步 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（`b17 / b18 / b20 / b22`，GPL-3.0）的 AMD INT8 `WaveMatrix`（WMMA）与 `NetworkPort` 光流/融合加速（无波矩阵设备回退 INT8 点积；NVIDIA 副卡自动跳过），并通过独立临时目录隔离加载 `libxess_fg.dll` 与 `libxell.dll`，避免与宿主挂钩冲突。
@@ -31,18 +31,22 @@
 
 ---
 
-## 本版更新（2026-12-22 · `1.1.0`）
+## 本版更新（1.1.1）
 
-- **副卡纯帧生成模式（NR 环节直通 / `nr_bypass`）**：三路线通用，副卡跳过 NR 推理与暖机（`NR:BYPASS 0ms`），保留主卡真实 MV/Depth 专跑 `2x–6x` 官方 XeFG 多倍帧生成；实机 RX 7900 XT + RX 9070 XT 下《终末地》4K 6× 稳破 **`301.8 FPS`**（`50 → 301.8 FPS`），《赛博朋克 2077》4K 6× 达 **`198.6 FPS`**（PresentMon 丢帧 `0.00`，副卡仅 `98 W`），VRR 最高 1:1 稳跟至 **`250 Hz`**。
-- **新增内置相机滤镜（`D-PhoebeFOX / CameraFilters v4.1.2`）**：全新集成原上游 `CameraFilters v4.1.2`，直连副卡真实深度缓冲，支持深度雾效/景深、3D LUT、RenoDRT 曲线、自动曝光与 HDR 直方图（RX 9070 XT 离线 14/14 及三款游戏实机通过）。
-- **真多层 NR 叠层（1–8 层）与模型暖机进度 HUD**：支持每层独立模型/开关/排序/AutoMask/多趟/热键/独立 GPU 耗时，新增 AMD 精确暖机进度与 NVIDIA 3 阶段暖机提示。
-- **AMD 副卡 `0.1.1-alpha-hotfix` + D3D12 直通默认开启 + `v0.1.1m4`**：新安装默认开启副卡 D3D12 直通（老配置沿用不覆盖），支持 RDNA4 硬件分块纹理 `Tiled SRD` 直读直写（4K SDR 提速 `3.0%`，HDR10/scRGB 完全无损）。
-- **`OtterRR 2.0.1` RDNA3（RX 7000 系）全 7 档原生适配**：补齐 130 个 `shaders-gfx11` 着色器核并移植 `v2.0 (Exp)`，消除运动拖尾，RX 7900 XT `720p → 4K` 离线提速 **`17.4%`**（实机 p50 `4.89 ms`，42 次全 7 档热切 0 报错）。
-- **稳定性、底座与安装器全面升级**：同步 `dlssg-to-xefg b17/b18/b20/b22`、PCL 加入帧生成等待耗时、R1/R2 动态切分辨率防闪退、`/DELAYLOAD` 修复加壳/`Agility SDK` 游戏 `error 45A`、双 N 卡 `NR-private1` 私有镜像隔离、超长路径修复；普通 DX12 升至 RedOtter 2.3.3 + OtterRR 2.0.1，RE 升至 OpenNR 0.7.2 + OpenRR 0.2.0；安装器新增本机 N 卡代数检测与 Authenticode 签名识别（**RTX 20/30/40 系禁止安装或静默复用仅支持 RTX 50 系的原版 `nvngx_dlssnr.dll`**）。
+- **《生化危机 9》菜单兼容性**。针对按 `Del` 打开菜单可能闪退的问题，REFramework 路线改用导入表处理输入，避免重复挂钩系统键鼠函数。其他路线遇到已被接管的输入函数时会跳过该函数。
+- **自动锁帧**区分游戏上游卡顿与副卡或呈现队列过载。上游短时卡顿会暂停稳定计时，避免误降帧率。调整预热、连续掉帧降档、恢复提档与失败后的重试间隔。
+- **双卡性能记录**在独立线程采集主副卡利用率、功耗和复制引擎负载，与帧率及降噪耗时一起写入 `2radeonnr_perf.csv`。可用指标取决于显卡和驱动。可在菜单中关闭主诊断日志以停止记录。
+- **《鸣潮》独立菜单**改善菜单打开后游戏仍接收键鼠输入、光标异常和热键重新绑定问题。增加与 OptiScaler 菜单的联动，减少相互遮挡。
+- **《影之刃零》与虚幻引擎 5**修复纹理池复用时误判颜色纹理尺寸变化引起的画面冻结。
+- **界面自动直通**使用快慢两种判断。默认空档达到 150 毫秒、期间游戏至少提交 4 帧且仍在刷新时可快速切换。其余情况默认等到 800 毫秒，减少短时卡顿或超分重建导致的误触发。
+- **画面与兼容性**针对《燕云十六声》的性能浮层增加命令列表类型检查。Vulkan 路线在重新获得焦点或长时间停顿后重置帧序列。
+- **诊断日志**减少双缓冲纹理交替产生的重复记录。`xess_proxy.log` 和性能记录文件各自限制为 100 MiB。后端日志单独管理。
+
+[完整更新与升级说明](CHANGELOG-1.1.1.md) · [1.1.1 下载页面](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.1.1)
 
 DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为**实验功能，游戏内未测试**，安装器暂未提供这两类安装选项。
 
-[完整更新说明与实测对比数据（1.1.0 Release）](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.1.0)
+[历史版本 1.1.0 功能说明与测试记录](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.1.0)
 
 ---
 
@@ -129,21 +133,27 @@ DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为
 
 ### 方式 A：图形安装器 + 完整单包 / 四分包一键整合（推荐）
 
-从 [1.1.0 Release 页面](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.1.0) 任选以下两种下载方式之一：
+**完整包**　[`2RadeonNR-1.1.1-Full.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-1.1.1-Full.zip)（530.72 MiB）。先解压到空目录，再双击其中的 `2RadeonNR-OneClick-Extract.cmd`，按提示启动安装器。
 
-- **下载方式 1（完整单包，最省心，且内含四分包便于后续增量更新）**：直接下载 **[`2RadeonNR-1.1.0-Full.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.0/2RadeonNR-1.1.0-Full.zip)**（`575.08 MB`），解压后即可看到 0/1/2/3 号四个分包与 `2RadeonNR-一键解压.cmd`，双击 `2RadeonNR-一键解压.cmd` 自动整合并启动安装器；以后发布新版本时，只需下载新的 0 号核心包放进同一目录即可增量更新。
-- **下载方式 2（按需分包下载，适合网络不稳定或仅需单一路线）**：将所需分包与 **`2RadeonNR-OneClick-Extract.cmd`** 放到**同一个文件夹**，无需手动解压，直接双击 **`2RadeonNR-OneClick-Extract.cmd`** 自动校验合并：
+#### 从 1.1.0 fix1 升级
 
-| 游戏路线 | 所需文件 |
-| --- | --- |
-| 普通 DX12 或 Vulkan（RedOtter） | `2RadeonNR-OneClick-Extract.cmd` + 第 0 包 + 第 1 包 + 第 2 包 |
-| RE 引擎（OpenNR） | `2RadeonNR-OneClick-Extract.cmd` + 第 0 包 + 第 1 包 + 第 3 包 |
+**保留了 fix1 底包压缩文件的用户只需下载新版 0 号包。** 把它与原底包和 `2RadeonNR-OneClick-Extract.cmd` 放在同一目录，双击脚本，确认显示 1.1.1，再用安装器对目标游戏重新安装。只替换压缩包不会更新游戏目录。
 
-1. **[程序核心包 · 0号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.0/2RadeonNR-0-App-Core-1.1.0.zip)**（`14.51 MB`，必下）：含安装器与最新插件，**以后日常小更新通常只需重新下载这一个包**。
-2. **[公共基础底包 · 1号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.0/2RadeonNR-1-Base-Shared-base20261222.zip)**（`187.27 MB`，必下）：含公共着色器、模型工具与核心运行时（底包更新时才需重下）。
-3. **[DX12 与 Vulkan 底包 · 2号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.0/2RadeonNR-2-Base-DX12-Vulkan-base20261222.zip)**（`212.78 MB`，按需）：含 RedOtter 2.3.3（含 OtterRR 2.0.1 RDNA3 全 7 档）和 Vulkan 专用宿主。
-4. **[RE 引擎底包 · 3号包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.0/2RadeonNR-3-Base-RE-Engine-base20261222.zip)**（`166.74 MB`，按需）：含 OpenNR 0.7.2-opennr 和 REFramework。
-5. **[`2RadeonNR-OneClick-Extract.cmd`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.0/2RadeonNR-OneClick-Extract.cmd)**（一键整合解压脚本）：与上述压缩包放同目录，双击即可防错合并（自动挑最新版、校验底包版本、跳过未变底包）。
+最初的 1.1.0 和 fix1 曾使用相同的下载文件名。请以脚本读出的底包版本为准。旧包被拦截、只剩解压目录或无法确认版本时，建议下载 `2RadeonNR-1.1.1-Full.zip`，解压到空目录后运行脚本。
+
+| 游戏路线 | 所需分包 | 最低底包版本 |
+| --- | --- | --- |
+| 普通 DX12、Vulkan | 0、1、2 | 1 和 2 均为 20261222.1 |
+| RE 引擎 | 0、1、3 | 1 为 20261222.1，3 为 20261222 |
+| 全部路线 | 0、1、2、3 | 同上 |
+
+**分包下载**　将所需压缩包与解压脚本放在同一目录，无需逐个解压。
+
+- 0 号 · 程序核心　[`2RadeonNR-0-App-Core-1.1.1.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-0-App-Core-1.1.1.zip)（14.51 MiB）
+- 1 号 · 公共基础　[`2RadeonNR-1-Base-Shared-base20261222.1.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-1-Base-Shared-base20261222.1.zip)（143.23 MiB）
+- 2 号 · DX12 与 Vulkan　[`2RadeonNR-2-Base-DX12-Vulkan-base20261222.1.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-2-Base-DX12-Vulkan-base20261222.1.zip)（209.24 MiB）
+- 3 号 · RE 引擎　[`2RadeonNR-3-Base-RE-Engine-base20261222.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-3-Base-RE-Engine-base20261222.zip)（163.72 MiB）
+- [一键解压脚本](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-OneClick-Extract.cmd) · [SHA-256 文件校验值](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/SHA256SUMS.txt)
 
 #### 安装步骤
 
@@ -252,11 +262,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `9,467,392` | `3D434644B544FDD421A3188B5B570B7CFEBA92061E12EB44A1CFDC9FBC92AB39` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `9,467,392` | `3D434644B544FDD421A3188B5B570B7CFEBA92061E12EB44A1CFDC9FBC92AB39` |
-| `prebuilt/dlssnr_core.dll` | `9,131,469` | `2342FFC52CC3EEECF10353700A2D826922230FE5462F0BFBB4905C1BE6C11E89` |
-| `prebuilt/vulkan/2radeonnr_vk.asi` | `382,976` | `EC03F99BA866638AE080502115274E8AE2F9BD602E970085FDD6CB8ECD796095` |
-| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `9,365,504` | `0FABF8C452818EBE4B479C20246F3BE1EB9B00991DAE9E45FBCBCCF3469D0B76` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `9,449,472` | `A44CA4FF1AE27A5AB2A603310A1FC0CECA07BF48B61BFBBAE7167716A76B1569` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `9,449,472` | `A44CA4FF1AE27A5AB2A603310A1FC0CECA07BF48B61BFBBAE7167716A76B1569` |
+| `prebuilt/dlssnr_core.dll` | `9,136,638` | `EFFFFD46B772675987566628B3A40964DE2EE40EB617B8AFEAC919E27CCFFF4B` |
+| `prebuilt/vulkan/2radeonnr_vk.asi` | `370,688` | `A4B22A62C8AD2CF14EF39C48B88C6C98510F20654CC9E9FACD01E211C4AF0A49` |
+| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `9,368,576` | `2594634A375B8555A5645E34A25271162A28C06B811FF7C317CC2A0F18FC92EB` |
 
 ---
 

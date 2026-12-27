@@ -11,11 +11,7 @@ static bool VkInitBResources(ID3D12Device* dev, ID3D12Resource* color) {
     auto mv = MakeTex(dev, kNetW, kNetH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COMMON, false);
     auto depth = MakeTex(dev, kNetW, kNetH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COMMON, false);
     if (!mv || !depth) return false;
-    const bool previous4k = g_bform4k;
-    g_bform4k = true;
-    const bool initialized = BformInit(dev, color, mv.Get(), depth.Get());
-    g_bform4k = previous4k;
-    if (!initialized) return false;
+    if (!BformInit(dev, color, mv.Get(), depth.Get())) return false;
     const UINT64 mvBytes = UINT64(g_upPitchM) * g_upMh;
     const UINT64 depthBytes = UINT64(g_upPitchD) * g_upDh;
     vkBNeutralDepthOffset = mvBytes;
@@ -316,9 +312,7 @@ static bool VkEnsureUnifiedWorker(ID3D12Device* render, ID3D12Device* worker, UI
 static void VkApplyModeLocked(bool nrEnabled, const char* tag) {
     vkSelectedNr = nrEnabled;
     g_nrOn = nrEnabled;
-    g_bform4k = true;
     g_bformStage = 6;
-    g_c4On = 1;
     InterlockedExchange(&g_r28Mode, 2);
     {
         std::lock_guard<std::mutex> lk(g_worker.m);
@@ -672,6 +666,7 @@ extern "C" __declspec(dllexport) void TwoRadeonNrVulkanBSetPresentAllowed(BOOL a
             now, now - lastFresh, g_vkBComposeFence.load(std::memory_order_acquire),
             g_vkBPresented.load(std::memory_order_relaxed), focused);
     }
+    if (refocused || stalled) R28BumpEpoch(refocused ? "vkBRefocus" : "vkBStalled");
     if (!enabled || refocused || stalled) BformPresentShow(false);
 }
 

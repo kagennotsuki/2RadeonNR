@@ -46,7 +46,8 @@ $reFrameworkLicDir = Get-ChildItem -LiteralPath (Join-Path $OpenNrCache 'reframe
 if (-not $reFrameworkDir -or -not $reFrameworkLicDir) { throw "OpenNR REFramework cache not found under $OpenNrCache" }
 
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$hostHash = 'A6E9D4CB342B513EF70F4ADBDA4ECC5AC9CE4E3F93D4D530176301F955A2751E'
+if (-not $VulkanHost) { $VulkanHost = Join-Path $repo 'out/vulkan-decouple-20261220/host-v2/OptiScaler.dll' }
+$hostHash = 'E9185160D00BDB3F027A74AF6B00C07C5BD605A7E692DC8AEEC6C587C4F7ADCF'
 if ($VulkanHost -and (Get-FileHash -LiteralPath $VulkanHost).Hash -ne $hostHash) { throw 'Vulkan host build hash mismatch.' }
 if (Test-Path -LiteralPath $out) { throw "Choose a new output directory: $out" }
 

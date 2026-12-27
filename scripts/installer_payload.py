@@ -53,6 +53,16 @@ def validate(manifest, dual=None):
 
 def history(manifest):
     legacy = manifest["Legacy"]
+    # A loose install of the current release must also be adoptable.
+    for row in manifest["Files"]:
+        if row["Group"] in ("host", "vkhost", "rehost"):
+            keys = [n + ".dll" for n in "dxgi d3d12 OptiScaler version winmm dbghelp wininet winhttp dinput8 xinput1_3 xinput1_4 nvngx".split()]
+        elif row["Group"] in ("dx12", "vulkan", "reframework") or row["Target"] == "dlssnr_core.dll":
+            keys = [row["Target"]]
+        else:
+            continue
+        for key in keys:
+            legacy[key] = sorted(set(legacy.get(key, [])) | {row["Hash"]})
     for target, hashes in LOCK["history"].items():
         legacy[target] = sorted(set(legacy.get(target, [])) | set(hashes))
 
@@ -65,6 +75,12 @@ def verify(root, manifest, dual):
     for src, path in files.items():
         if digest(path) != sources[src]:
             raise ValueError(f"Hash mismatch: {src}")
+    core = root / next(r["Source"] for r in manifest["Files"] if r["Target"] == "dlssnr_core.dll")
+    blob = core.read_bytes()
+    for symbol in (b"TwoRadeonNrListOpened011", b"TwoRadeonNrSetLayerExtraV1",
+                   b"TwoRadeonNrGetLastLayerNetV1", b"TwoRadeonNrGetBuildProgressV1"):
+        if symbol + b"\0" not in blob:
+            raise ValueError(f"Incomplete NR core: {symbol.decode()}")
     print(f"Verified {len(files)} payload files")
 
 
@@ -120,19 +136,16 @@ def stage_re(root, pkg, folder):
 
 
 def otter_files():
-    archive = ROOT / "out/otter7-20261220/v2.3.3.zip"
-    if digest(archive) != "C1993C306C498559D627AEC6A7CC18B5C14E39C9BDF7DCC958F13D40A826AB91":
-        raise ValueError("Unexpected RedOtter 2.3.3 archive")
+    # The upstream archive lacks the validated RDNA3 kernels. Use the pinned
+    # 1.1.0 payload for this group only, never its old Vulkan host.
+    archive = ROOT / "out/release-20261222-1.1.0/2RadeonNR-2-Base-DX12-Vulkan-base20261222.zip"
+    if digest(archive) != "0792248CA9ECBCBCA805312C6333CD36AC682E5B5963DB76388A39939F81707B":
+        raise ValueError("Unexpected RDNA3 OtterRR archive")
+    prefix = "payload/redotter/dxopenrr/"
     with ZipFile(archive) as z:
-        if json.loads(z.read("bundled-versions.json"))["openrr"] != "2.0.1":
-            raise ValueError("Unexpected OtterRR version")
         for name in z.namelist():
-            if name.endswith("/"):
-                continue
-            if name in ("OptiScaler/plugins/OtterRR.asi", "OtterRR.ini") or name.startswith("OtterRR/"):
-                yield str(PureWindowsPath(name)), z.read(name)
-        font = "lang/fonts/NotoSansCJKsc-Regular.ttf"
-        yield str(PureWindowsPath("OtterRR", font)), z.read("dlssnr-amd/" + font)
+            if name.startswith(prefix) and not name.endswith("/"):
+                yield str(PureWindowsPath(name[len(prefix):])), z.read(name)
 
 
 def stage_otter(root, pkg):
@@ -175,6 +188,13 @@ def stage_dual(args):
                 skip.add(row["Source"].replace("\\", "/"))
                 continue
             target = row["Target"]
+            if target == r"OptiScaler\amd_fidelityfx_upscaler_vk_2radeonnr.dll":
+                skip.add(row["Source"].replace("\\", "/"))
+                pkg["Legacy"].setdefault(target, []).append(row["Hash"])
+                continue
+            if row["Group"] == "vkhost":
+                skip.add(row["Source"].replace("\\", "/"))
+                row["Hash"] = digest(ROOT / "out/vulkan-decouple-20261220/host-v2/OptiScaler.dll")
             if target.startswith("dlssnr-amd\\") or target in updates:
                 skip.add(row["Source"].replace("\\", "/"))
                 pkg["Legacy"].setdefault(target, []).append(row["Hash"])
@@ -187,7 +207,11 @@ def stage_dual(args):
             if name not in skip and name != "payload.json":
                 z.extract(name, args.root)
     for row in keep:
-        if row["Target"] in updates:
+        if row["Group"] == "vkhost":
+            dest = args.root / row["Source"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "out/vulkan-decouple-20261220/host-v2/OptiScaler.dll", dest)
+        elif row["Target"] in updates:
             dest = args.root / row["Source"]
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(updates[row["Target"]], dest)
@@ -218,6 +242,10 @@ if __name__ == "__main__":
     pkg = stage_dual(args) if args.template else json.loads(path.read_bytes())
     stage_re(args.root, pkg, ROOT / "out/re6-20261220")
     stage_otter(args.root, pkg)
+    patches = args.root / "Licenses/Vulkan-Host-Patches"
+    patches.mkdir(exist_ok=True, parents=True)
+    for filename in ("cross_gpu_present.patch", "vulkan_nr_frame_limit.patch", "vulkan_upscaler_decouple.patch"):
+        shutil.copyfile(ROOT / "src/optiscaler_host" / filename, patches / filename)
     history(pkg)
     verify(args.root, pkg, bool(args.template))
     path.write_text(json.dumps(pkg, ensure_ascii=False), encoding="utf8")

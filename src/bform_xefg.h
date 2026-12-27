@@ -1075,25 +1075,28 @@ private:
 
 // Manual FPS Limiter + Continuity-Only Closed-Loop Auto FPS Cap.
 // Auto mode monitors ONLY ONE condition: whether real frames fed to XeFG are continuous.
-// - Fake discontinuity (first frame, uiEpoch/modeEpoch/modelGen change, arrival gap >= 0.25s):
-//   NEVER lowers FPS cap; only resets clean streak timer.
-// - Real drop discontinuity (frameDelta > 1 with all epochs unchanged and gap < 0.25s):
-//   Steps target FPS down once, waits cooldown (~2.0s) before checking again.
-// - Sustained continuous feed (no real drops for `probeWaitSec`):
-//   Gently probes target FPS up (+2 FPS), repeating while continuous; when hitting a real drop
-//   again, steps back down gently and lengthens the next probe-up wait interval.
+// Fake discontinuities and automatic-mode warmup never lower the cap. Outside probe-up,
+// two real drops inside three seconds lower it by 3 FPS; a probe failure retreats by 2 FPS.
+// A separate fifteen-second timer records only a target held continuously for the full interval.
 class GameFpsLimiter {
 public:
     GameFpsLimiter() = default;
     ~GameFpsLimiter() = default;
 
-    void Reset() {
+    void Reset(double nowSec = 0.0) {
+        if (nowSec <= 0.0) nowSec = NowSec();
         std::lock_guard<std::mutex> lk(mtx_);
         targetFps_ = 0.0;
-        cooldownUntilSec_ = 0.0;
-        cleanStreakStartSec_ = 0.0;
+        observing_ = true;
+        cooldownUntilSec_ = nowSec + kAutoWarmupSec;
+        cleanStreakStartSec_ = cooldownUntilSec_;
+        stableCandidateStartSec_ = cooldownUntilSec_;
+        stableAnchorFps_ = 0.0;
         probeWaitSec_ = kInitialProbeWaitSec;
+        probeBackoffLevel_ = 0;
         inProbeUp_ = false;
+        dropWindowStartSec_ = 0.0;
+        dropWindowCount_ = 0;
         dropCount_ = 0;
         probeUpCount_ = 0;
         publishedFps_.store(0.0, std::memory_order_relaxed);
@@ -1102,82 +1105,122 @@ public:
     // Call once per real frame fed to XeFG (when mult >= 2 and auto cap mode is active).
     // `isRealDrop`: true ONLY when frameDelta > 1 while all epochs/model are unchanged and gap < 0.25s.
     // `isFakeDisc`: true when first frame / uiEpoch / modeEpoch / modelGen changed / gap >= 0.25s.
-    // `srcFps`: recent measured primary-GPU source FPS (e.g. from 9-frame median).
-    void ObserveFeed(bool isRealDrop, bool isFakeDisc, double srcFps, double nowSec = 0.0) {
+    // `srcFps`: median primary-GPU source arrival FPS, measured before XeFG pacing feedback.
+    // `isOverloadDrop`: true when secondary GPU / present queue is overloaded (queue eviction or worker saturation).
+    //   When `isRealDrop && !isOverloadDrop`, the drop came from upstream game stutter/burst rather than secondary
+    //   GPU overload: pause clean/anchor streaks without stepping targetFps_ down.
+    void ObserveFeed(bool isRealDrop, bool isFakeDisc, double srcFps, double nowSec = 0.0,
+                     bool isOverloadDrop = true) {
         if (nowSec <= 0.0) nowSec = NowSec();
         std::lock_guard<std::mutex> lk(mtx_);
+        if (!observing_) {
+            observing_ = true;
+            cooldownUntilSec_ = nowSec + kAutoWarmupSec;
+            cleanStreakStartSec_ = cooldownUntilSec_;
+            stableCandidateStartSec_ = cooldownUntilSec_;
+        }
 
         if (isFakeDisc) {
-            // Fake discontinuity: NEVER step down! Just reset clean streak & give a short settle window.
-            cleanStreakStartSec_ = nowSec + 1.0;
+            cooldownUntilSec_ = (std::max)(cooldownUntilSec_, nowSec + kFakeDiscCooldownSec);
+            cleanStreakStartSec_ = cooldownUntilSec_;
+            stableCandidateStartSec_ = cooldownUntilSec_;
+            dropWindowStartSec_ = 0.0;
+            dropWindowCount_ = 0;
             inProbeUp_ = false;
             return;
         }
 
         if (isRealDrop) {
-            if (nowSec < cooldownUntilSec_) {
-                // Still inside post-step-down cooldown; let conveyor flush before deciding again.
+            if (nowSec < cooldownUntilSec_) return;
+            if (!isOverloadDrop) {
+                cleanStreakStartSec_ = nowSec;
+                stableCandidateStartSec_ = nowSec;
                 return;
             }
             ++dropCount_;
-            if (targetFps_ <= 0.5) {
-                // First real drop while uncapped: engage cap just below current source FPS
-                const double seed = (srcFps >= 24.0 && srcFps <= 240.0) ? srcFps : 60.0;
-                targetFps_ = std::clamp(std::floor(seed) - kStepDownFps, kMinFps, kMaxFps);
-                probeWaitSec_ = kInitialProbeWaitSec;
-                inProbeUp_ = false;
-            } else if (inProbeUp_) {
-                // Hit discontinuity after probing up: gently step back down & lengthen next probe wait
+            if (targetFps_ > 0.5 && inProbeUp_) {
                 targetFps_ = std::clamp(targetFps_ - kProbeBackoffFps, kMinFps, kMaxFps);
-                probeWaitSec_ = (std::min)(kMaxProbeWaitSec, probeWaitSec_ * 1.5);
+                probeBackoffLevel_ = (std::min)(probeBackoffLevel_ + 1, kMaxProbeBackoffLevel);
+                probeWaitSec_ = kProbeBackoffSec[probeBackoffLevel_];
                 inProbeUp_ = false;
+                dropWindowStartSec_ = 0.0;
+                dropWindowCount_ = 0;
             } else {
-                // Still dropping: step down once and wait cooldown
-                targetFps_ = std::clamp(targetFps_ - kStepDownFps, kMinFps, kMaxFps);
+                if (dropWindowCount_ == 0 || nowSec - dropWindowStartSec_ > kDropWindowSec) {
+                    dropWindowStartSec_ = nowSec;
+                    dropWindowCount_ = 1;
+                } else {
+                    ++dropWindowCount_;
+                }
+                cleanStreakStartSec_ = nowSec;
+                stableCandidateStartSec_ = nowSec;
+                if (dropWindowCount_ < kDropsPerStepDown) return;
+
+                const double previousTarget = targetFps_;
+                if (targetFps_ <= 0.5) {
+                    const double seed = (srcFps >= 24.0 && srcFps <= 240.0) ? srcFps : 60.0;
+                    targetFps_ = std::clamp(std::floor(seed) - kStepDownFps, kMinFps, kMaxFps);
+                } else {
+                    targetFps_ = std::clamp(targetFps_ - kStepDownFps, kMinFps, kMaxFps);
+                }
+                if (stableAnchorFps_ > 0.0 && fabs(previousTarget - stableAnchorFps_) < 0.5)
+                    stableAnchorFps_ = (std::min)(stableAnchorFps_, targetFps_);
                 probeWaitSec_ = kInitialProbeWaitSec;
+                probeBackoffLevel_ = 0;
+                inProbeUp_ = false;
+                dropWindowStartSec_ = 0.0;
+                dropWindowCount_ = 0;
             }
             cooldownUntilSec_ = nowSec + kStepDownCooldownSec;
             cleanStreakStartSec_ = cooldownUntilSec_;
+            stableCandidateStartSec_ = cooldownUntilSec_;
+            stableCandidateFps_ = targetFps_;
             publishedFps_.store(targetFps_, std::memory_order_relaxed);
             return;
         }
 
-        // Continuous frame fed to XeFG!
-        if (targetFps_ <= 0.5) {
-            // Uncapped and completely continuous: do not interfere!
-            return;
-        }
+        if (targetFps_ <= 0.5) return;
         if (nowSec < cooldownUntilSec_) {
             cleanStreakStartSec_ = cooldownUntilSec_;
+            stableCandidateStartSec_ = cooldownUntilSec_;
             return;
         }
-        if (cleanStreakStartSec_ <= 0.0) {
-            cleanStreakStartSec_ = nowSec;
-            return;
-        }
+        if (cleanStreakStartSec_ <= 0.0) cleanStreakStartSec_ = nowSec;
+        if (stableCandidateStartSec_ <= 0.0) stableCandidateStartSec_ = nowSec;
 
-        // Only probe up when the game is actually reaching near our current cap (avoid blind climb in menus)
-        if (srcFps > 1.0 && srcFps < targetFps_ - 4.0) {
+        const bool reachesTarget = srcFps > 1.0 && srcFps >= targetFps_ - 4.0;
+        if (!reachesTarget) {
             cleanStreakStartSec_ = nowSec;
+            stableCandidateStartSec_ = nowSec;
             return;
         }
-
-        const double needCleanSec = inProbeUp_ ? kProbeStepIntervalSec : probeWaitSec_;
-        if ((nowSec - cleanStreakStartSec_) >= needCleanSec) {
-            if (targetFps_ >= kMaxFps - 0.5) {
-                // Reached ceiling cleanly — release cap back to unlimited
-                targetFps_ = 0.0;
-                inProbeUp_ = false;
-                probeWaitSec_ = kInitialProbeWaitSec;
-                publishedFps_.store(0.0, std::memory_order_relaxed);
-            } else {
-                targetFps_ = std::clamp(targetFps_ + kProbeUpFps, kMinFps, kMaxFps);
-                inProbeUp_ = true;
-                ++probeUpCount_;
-                cleanStreakStartSec_ = nowSec;
-                publishedFps_.store(targetFps_, std::memory_order_relaxed);
-            }
+        if (fabs(targetFps_ - stableCandidateFps_) >= 0.5) {
+            stableCandidateFps_ = targetFps_;
+            stableCandidateStartSec_ = nowSec;
         }
+        if (nowSec - stableCandidateStartSec_ >= kStableAnchorSec)
+            stableAnchorFps_ = (std::max)(stableAnchorFps_, targetFps_);
+
+        const bool fastRecovery = stableAnchorFps_ > 0.0 && targetFps_ < stableAnchorFps_ - 2.0;
+        const double fastWait = inProbeUp_ ? kFastProbeStepIntervalSec : kFastRecoveryWaitSec;
+        const double needCleanSec = fastRecovery
+            ? (std::max)(fastWait, probeBackoffLevel_ > 0 && !inProbeUp_ ? probeWaitSec_ : 0.0)
+            : (inProbeUp_ ? kProbeStepIntervalSec : probeWaitSec_);
+        if ((nowSec - cleanStreakStartSec_) < needCleanSec) return;
+
+        if (targetFps_ >= kMaxFps - 0.5) {
+            targetFps_ = 0.0;
+            inProbeUp_ = false;
+            probeWaitSec_ = kInitialProbeWaitSec;
+            probeBackoffLevel_ = 0;
+            publishedFps_.store(0.0, std::memory_order_relaxed);
+            return;
+        }
+        targetFps_ = std::clamp(targetFps_ + (fastRecovery ? kFastRecoveryUpFps : kProbeUpFps), kMinFps, kMaxFps);
+        inProbeUp_ = true;
+        ++probeUpCount_;
+        cleanStreakStartSec_ = nowSec;
+        publishedFps_.store(targetFps_, std::memory_order_relaxed);
     }
 
     double AutoTargetFps() const {
@@ -1189,33 +1232,54 @@ public:
         return (fps > 0.5) ? (1000.0 / fps) : 0.0;
     }
 
-    void GetDiag(uint32_t& outDrops, uint32_t& outProbes, bool& outInProbeUp) const {
+    void GetDiag(uint32_t& outDrops, uint32_t& outProbes, bool& outInProbeUp,
+                 double* outStableAnchorFps = nullptr, double* outProbeWaitSec = nullptr) const {
         std::lock_guard<std::mutex> lk(mtx_);
         outDrops = dropCount_;
         outProbes = probeUpCount_;
         outInProbeUp = inProbeUp_;
+        if (outStableAnchorFps) *outStableAnchorFps = stableAnchorFps_;
+        if (outProbeWaitSec) *outProbeWaitSec = probeWaitSec_;
     }
 
 private:
     static constexpr double kMinFps = 20.0;
     static constexpr double kMaxFps = 120.0;
-    static constexpr double kStepDownFps = 4.0;
+    static constexpr double kStepDownFps = 3.0;
     static constexpr double kProbeUpFps = 2.0;
+    static constexpr double kFastRecoveryUpFps = 4.0;
     static constexpr double kProbeBackoffFps = 2.0;
     static constexpr double kStepDownCooldownSec = 2.0;
-    static constexpr double kInitialProbeWaitSec = 10.0;
+    static constexpr double kFakeDiscCooldownSec = 3.0;
+    static constexpr double kAutoWarmupSec = 6.0;
+    static constexpr double kDropWindowSec = 3.0;
+    static constexpr double kStableAnchorSec = 15.0;
+    static constexpr double kFastRecoveryWaitSec = 3.0;
+    static constexpr double kFastProbeStepIntervalSec = 1.5;
     static constexpr double kProbeStepIntervalSec = 4.0;
-    static constexpr double kMaxProbeWaitSec = 30.0;
+    static constexpr uint32_t kDropsPerStepDown = 2;
+    static constexpr int kMaxProbeBackoffLevel = 2;
+    static constexpr double kInitialProbeWaitSec = 15.0;
+    static constexpr double kProbeBackoffSec[] = {15.0, 25.0, 40.0};
 
     mutable std::mutex mtx_;
     double targetFps_ = 0.0;
+    bool observing_ = false;
     double cooldownUntilSec_ = 0.0;
     double cleanStreakStartSec_ = 0.0;
+    double stableCandidateStartSec_ = 0.0;
+    double stableCandidateFps_ = 0.0;
+    double stableAnchorFps_ = 0.0;
     double probeWaitSec_ = kInitialProbeWaitSec;
+    int probeBackoffLevel_ = 0;
     bool inProbeUp_ = false;
+    double dropWindowStartSec_ = 0.0;
+    uint32_t dropWindowCount_ = 0;
     uint32_t dropCount_ = 0;
     uint32_t probeUpCount_ = 0;
     std::atomic<double> publishedFps_{0.0};
 };
+
+inline constexpr double GameFpsLimiter::kProbeBackoffSec[];
 
 } // namespace TwoRadeonXeFg

@@ -40,7 +40,7 @@ static void PrintLog(const char* msg) {
 static bool TestContinuityAutoCap() {
     printf("\n=== Part 1: Continuity-Only Auto FPS Cap Verification ===\n");
     TwoRadeonXeFg::GameFpsLimiter lim;
-    lim.Reset();
+    lim.Reset(100.0); // Use the same simulated clock as ObserveFeed.
 
     double t = 100.0;
     // 1. Continuous clean frames at 60 FPS -> cap must stay 0 (unlimited)
@@ -66,7 +66,7 @@ static bool TestContinuityAutoCap() {
     printf("  [PASS] 2) Fake discontinuities -> NEVER lowers cap (stays 0)\n");
 
     // 3. Real drops at 70 FPS when secondary GPU capacity is 52 FPS
-    // Expect: engages at 66, steps down 62 -> 58 -> 54 -> 50 (respecting 2s cooldown)
+    // Expect 3 FPS steps after warmup, settling around the simulated capacity.
     const double trueCapacityFps = 52.0;
     double curFps = 70.0;
     std::vector<double> history;

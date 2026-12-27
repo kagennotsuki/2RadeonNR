@@ -397,7 +397,8 @@ print("Linking dlssnr_core.dll...")
 run([CXX, "-shared", "-o", str(dll_out), *objs, str(OUT / "vulkan_lazy_s.o"), str(OUT / "vulkan_lazy_c.o"), *ldflags])
 
 p_exp = run([OBJDUMP, "-p", str(dll_out)])
-for symbol in ("TwoRadeonNrBindWorker011", "TwoRadeonNrSubmitted011", "TwoRadeonNrProducedOutputV1"):
+for symbol in ("TwoRadeonNrBindWorker011", "TwoRadeonNrSubmitted011", "TwoRadeonNrProducedOutputV1",
+               "TwoRadeonNrListOpened011", "TwoRadeonNrSetLayerExtraV1", "TwoRadeonNrGetLastLayerNetV1"):
     if symbol not in p_exp.stdout:
         raise RuntimeError(f"Missing worker export: {symbol}")
 exports = sorted(set(re.findall(r"\bNVSDK_NGX_[A-Za-z0-9_]+", p_exp.stdout)))

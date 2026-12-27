@@ -137,17 +137,36 @@ DX11 的原生 OptiScaler 与 ReShade 入口，以及 Vulkan OpenRR 共存均为
 
 #### 从 1.1.0 fix1 升级
 
-**保留了 fix1 底包压缩文件的用户只需下载新版 0 号包。** 把它与原底包和 `2RadeonNR-OneClick-Extract.cmd` 放在同一目录，双击脚本，确认显示 1.1.1，再用安装器对目标游戏重新安装。只替换压缩包不会更新游戏目录。
+**如果上次下载的底包 ZIP 和一键解压脚本都还在，只需下载[新版 0 号核心包（14.51 MiB）](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-0-App-Core-1.1.1.zip)。** 不用先卸载旧版。合并分包后，还要用安装器逐个更新游戏。
 
-最初的 1.1.0 和 fix1 曾使用相同的下载文件名。请以脚本读出的底包版本为准。旧包被拦截、只剩解压目录或无法确认版本时，建议下载 `2RadeonNR-1.1.1-Full.zip`，解压到空目录后运行脚本。
+##### 第一步　找到上次下载的文件
 
-| 游戏路线 | 所需分包 | 最低底包版本 |
-| --- | --- | --- |
-| 普通 DX12、Vulkan | 0、1、2 | 1 和 2 均为 20261222.1 |
-| RE 引擎 | 0、1、3 | 1 为 20261222.1，3 为 20261222 |
-| 全部路线 | 0、1、2、3 | 同上 |
+- **还留着分包**　找到放着 `2RadeonNR-OneClick-Extract.cmd` 和各个编号 ZIP 的文件夹，把新版 0 号包放进去。旧 0 号包可以保留，脚本会自动选择新版。
+- **只留着 fix1 完整包**　先将旧的 `2RadeonNR-1.1.0-Full.zip` 解压到空文件夹，就能找到编号 ZIP 和脚本。再把新版 0 号包放到脚本旁边。
+- **只剩 `2RadeonNR-安装包` 文件夹或游戏里的插件**　建议下载[1.1.1 完整包（530.72 MiB）](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-1.1.1-Full.zip)，解压到空文件夹，直接按第三步操作。也可以按下表重新下载所需分包和[一键解压脚本](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-OneClick-Extract.cmd)。
 
-**分包下载**　将所需压缩包与解压脚本放在同一目录，无需逐个解压。
+##### 第二步　按游戏路线核对分包
+
+下表中的文件和脚本要放在**同一个文件夹**。只解压完整包的外层 ZIP，**不要解压编号分包**，也不要把 0 号包直接放进游戏目录。
+
+| 要更新的游戏 | 必备分包（点击下载缺少的包） |
+| --- | --- |
+| 普通 DX12 或 Vulkan，如《赛博朋克 2077》《终末地》 | [0 号核心包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-0-App-Core-1.1.1.zip) + [1 号公共底包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-1-Base-Shared-base20261222.1.zip) + [2 号 DX12 / Vulkan 底包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-2-Base-DX12-Vulkan-base20261222.1.zip) |
+| RE 引擎，如《生化危机 9》 | [0 号核心包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-0-App-Core-1.1.1.zip) + [1 号公共底包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-1-Base-Shared-base20261222.1.zip) + [3 号 RE 引擎底包](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-3-Base-RE-Engine-base20261222.zip) |
+| 两类都要更新 | 0、1、2、3 号全部放齐 |
+
+##### 第三步　合并并安装到游戏
+
+1. 退出游戏和旧安装器，双击 `2RadeonNR-OneClick-Extract.cmd`。
+2. 查看「扫描结果」。0 号应显示 `1.1.1`，1、2 号最低版本为 `20261222.1`，3 号最低版本为 `20261222`。看到「底包未变化，无需重复解压」属于正常情况。
+3. 等待「整合解压全部完成」，确认「程序版本」为 `1.1.1`，并核对「已就绪路线」。按回车打开安装器，或手动运行 `2RadeonNR-安装包` 里的 `2RadeonNR-Installer.exe`。
+4. 选择之前安装插件的游戏主程序，核对图形接口和原有组件，确认勾选「安装 跨卡 NR」，点击「预览并安装」。核对目标目录并确认安装。**每个要更新的游戏都要单独执行这一步。**
+
+**不确定装的是原版 1.1.0 还是 fix1？** 两版曾使用相同的下载文件名，请以脚本读出的版本为准。若提示「底包过旧」，按上表补下提示的包，再重新扫描。只玩 RE 引擎游戏且已有合格的 3 号包时，原版用户只需更新 0、1 号。若目录里还放着过旧且用不到的 2 号包，先将它移到别处，避免触发检查。
+
+#### 分包下载与校验
+
+将所需压缩包与解压脚本放在同一目录，无需逐个解压。
 
 - 0 号 · 程序核心　[`2RadeonNR-0-App-Core-1.1.1.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-0-App-Core-1.1.1.zip)（14.51 MiB）
 - 1 号 · 公共基础　[`2RadeonNR-1-Base-Shared-base20261222.1.zip`](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.1.1/2RadeonNR-1-Base-Shared-base20261222.1.zip)（143.23 MiB）

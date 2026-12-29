@@ -1,0 +1,133 @@
+diff --git a/asi/src/rr_asi_main.cpp b/asi/src/rr_asi_main.cpp
+index b3710e2..c39ccb8 100644
+--- a/asi/src/rr_asi_main.cpp
++++ b/asi/src/rr_asi_main.cpp
+@@ -129,6 +129,8 @@ bool probe_coexist_mochi() {
+     HMODULE mod = g_dlssnr_module.load(std::memory_order_acquire);
+     if (!mod) mod = GetModuleHandleW(L"dlssnr-amd.asi");
+     if (!mod) mod = GetModuleHandleW(L"dlssnr-amd-loadlate.asi");
++    if (!mod) mod = GetModuleHandleW(L"2radeonnr.dll");
++    if (!mod) mod = GetModuleHandleW(L"2radeonnr.asi");
+     if (mod) {
+         bind_dlssnr_peer_exports(mod);
+         return true;
+@@ -4254,7 +4256,8 @@ VOID NTAPI on_dll_loaded_notification(ULONG reason, const LDR_DLL_NOTIFICATION_D
+         }
+         return;
+     }
+-    if (chars >= 10 && _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"dlssnr-amd", 10) == 0) {
++    if ((chars >= 10 && _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"dlssnr-amd", 10) == 0) ||
++        (chars >= 9 && _wcsnicmp(data->Loaded.BaseDllName->Buffer, L"2radeonnr", 9) == 0)) {
+         HMODULE mod = static_cast<HMODULE>(data->Loaded.DllBase);
+         if (reason == 1) bind_dlssnr_peer_exports(mod);
+         else unbind_dlssnr_peer_exports(mod);
+@@ -4417,6 +4420,73 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, O
+     }
+ }
+ 
++// Standalone non-ASI CustomProvider (OptiScaler/custom/OtterRR/dlssd/nvngx_dlssd.dll) entry points.
++// Deferred initialization runs on first NGX call outside DllMain/loader lock, resolving the host
++// OptiScaler module from the caller's return address so RE Engine never loads ASI plugins early.
++extern "C" {
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_Init(
++    unsigned long long app_id, const wchar_t* data_path, ID3D12Device* dev,
++    const NVSDK_NGX_FeatureCommonInfo* fc_info, NVSDK_NGX_Version ver) {
++    try {
++        initialize_asi_from(__builtin_return_address(0));
++        note_feature_common_info(fc_info);
++        return provider_d3d12_init(app_id, data_path, dev, ver);
++    } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_Init_Ext(
++    unsigned long long app_id, const wchar_t* data_path, ID3D12Device* dev,
++    NVSDK_NGX_Version ver, const NVSDK_NGX_FeatureCommonInfo* fc_info) {
++    try {
++        initialize_asi_from(__builtin_return_address(0));
++        note_feature_common_info(fc_info);
++        return provider_d3d12_init_ext(app_id, data_path, dev, ver, nullptr);
++    } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_Shutdown() {
++    try { return provider_d3d12_shutdown(); } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_Shutdown1(ID3D12Device* dev) {
++    try { return provider_d3d12_shutdown1(dev); } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_GetScratchBufferSize(
++    NVSDK_NGX_Feature feature, const NVSDK_NGX_Parameter* params, size_t* out_bytes) {
++    try {
++        initialize_asi_from(__builtin_return_address(0));
++        return provider_d3d12_get_scratch(feature, params, out_bytes);
++    } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_CreateFeature(
++    ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Feature feature,
++    NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
++    try {
++        initialize_asi_from(__builtin_return_address(0));
++        return provider_d3d12_create(cmd, feature, params, out);
++    } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle* handle) {
++    try { return provider_d3d12_release(handle); } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_GetFeatureRequirements(
++    IDXGIAdapter* adapter, const NVSDK_NGX_FeatureDiscoveryInfo* info, NVSDK_NGX_FeatureRequirement* out) {
++    try {
++        initialize_asi_from(__builtin_return_address(0));
++        return provider_d3d12_get_feat_req(adapter, info, out);
++    } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_EvaluateFeature(
++    ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Handle* handle,
++    const NVSDK_NGX_Parameter* params, void* cb) {
++    try { return provider_d3d12_evaluate(cmd, handle, params, cb); } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++__declspec(dllexport) NVSDK_NGX_Result RR_NGX_MSABI NVSDK_NGX_D3D12_PopulateParameters_Impl(
++    NVSDK_NGX_Parameter* params) {
++    try {
++        initialize_asi_from(__builtin_return_address(0));
++        return provider_d3d12_populate_params(params);
++    } catch (...) { return NVSDK_NGX_Result_Fail; }
++}
++}
++
+ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
+     if (reason == DLL_PROCESS_ATTACH) {
+         g_self = module;
+diff --git a/asi/src/rr_pe_log.cpp b/asi/src/rr_pe_log.cpp
+index 5142fae..3041c50 100644
+--- a/asi/src/rr_pe_log.cpp
++++ b/asi/src/rr_pe_log.cpp
+@@ -28,6 +28,17 @@ std::string folder_of(HMODULE module) {
+     return slash == std::string::npos ? std::string{} : s.substr(0, slash);
+ }
+ 
++std::string strip_storage_tail(std::string folder) {
++    // RE9 may load dxgi.dll from <game>\_storage_\dxgi.dll; keep OtterRR.ini/log/data in <game>\.
++    if (folder.size() > 10) {
++        const size_t pos = folder.find_last_of("\\/");
++        if (pos != std::string::npos && _stricmp(folder.c_str() + pos + 1, "_storage_") == 0) {
++            return folder.substr(0, pos);
++        }
++    }
++    return folder;
++}
++
+ std::string resolve_folder() {
+     HMODULE self = self_module;
+     if (!self)
+@@ -36,11 +47,11 @@ std::string resolve_folder() {
+                            reinterpret_cast<LPCSTR>(&resolve_folder), &self);
+     if (self) {
+         std::string folder = folder_of(self);
+-        if (!folder.empty()) return folder;
++        if (!folder.empty()) return strip_storage_tail(std::move(folder));
+     }
+     // Last resort: the executable's own directory, which is where a drop-in
+     // module was copied to in the first place.
+-    return folder_of(nullptr);
++    return strip_storage_tail(folder_of(nullptr));
+ }
+ 
+ std::string resolve_path() {

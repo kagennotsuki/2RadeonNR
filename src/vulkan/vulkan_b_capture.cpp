@@ -1,4 +1,9 @@
 #include "vulkan_present_host.h"
+#include "vulkan_hud_auto.h"
+
+extern "C" __declspec(dllexport) PFN_vkVoidFunction TwoRadeonNrVkHudProc(const char* name, PFN_vkVoidFunction next) {
+    return VkHud::wrap(name,next);
+}
 #include "vulkan_present_copy.h"
 #include "vulkan_fault_trace.h"
 #include "vulkan_b_worker.h"
@@ -9,6 +14,7 @@
 #include "../nr_hotkeys.h"
 
 #include <windows.h>
+#include <d3dcompiler.h>
 #include <TraceLoggingProvider.h>
 #include <psapi.h>
 #include <algorithm>
@@ -75,6 +81,8 @@ struct WorkerApi {
     decltype(&TwoRadeonNrVulkanFrameLimit) frameLimit{};
     decltype(&TwoRadeonNrVulkanMenuPresent) menuPresent{};
     decltype(&TwoRadeonNrVulkanMenuRelease) menuRelease{};
+    decltype(&TwoRadeonNrVulkanGetHudProtectMode) getHudProtectMode{};
+    decltype(&TwoRadeonNrVulkanSetHudProtectSource) setHudProtectSource{};
 
     bool Load() {
         wchar_t exe[32768]{};
@@ -108,6 +116,10 @@ struct WorkerApi {
         frameLimit = reinterpret_cast<decltype(frameLimit)>(GetProcAddress(library, "TwoRadeonNrVulkanFrameLimit"));
         menuPresent = reinterpret_cast<decltype(menuPresent)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuPresent"));
         menuRelease = reinterpret_cast<decltype(menuRelease)>(GetProcAddress(library, "TwoRadeonNrVulkanMenuRelease"));
+        getHudProtectMode = reinterpret_cast<decltype(getHudProtectMode)>(
+            GetProcAddress(library, "TwoRadeonNrVulkanGetHudProtectMode"));
+        setHudProtectSource = reinterpret_cast<decltype(setHudProtectSource)>(
+            GetProcAddress(library, "TwoRadeonNrVulkanSetHudProtectSource"));
         if (bStart && bSubmit && bPoll && bVisible && bStop &&
             selectMode && shutdownAll && getNetDims && applyExtent && forgetExtent) {
             return true;
@@ -126,11 +138,15 @@ struct ColorLease {
     VkCommandBuffer command{};
     VkFence commandDone{};
     ComPtr<ID3D12Resource> color;
+    ComPtr<ID3D12Resource> hudless;
     ComPtr<ID3D12Fence> readyDx, retiredDx;
     SharedImage sharedImage;
+    SharedImage sharedHudless;
     SharedFence readyVk, retiredVk;
     uint64_t readyValue{};
     uint64_t retiredValue{};
+    uint64_t checkValue{};
+    bool hudlessUsed{};
     bool broken{};
 
     ~ColorLease() {
@@ -164,11 +180,303 @@ struct SwapchainCapture {
     bool broken{};
 };
 
+// Asynchronous D3D12 compute pixel-diff verifier for generic Vulkan chain capture candidates.
+// Runs on the primary render device AFTER worker g_xqQ retires a color slot, with zero GPU stalls.
+struct VkChainVerifier {
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cl;
+    ComPtr<ID3D12RootSignature> rs;
+    ComPtr<ID3D12PipelineState> psoClear;
+    ComPtr<ID3D12PipelineState> psoCount;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    ComPtr<ID3D12Resource> statsBuf;
+    ComPtr<ID3D12Resource> readbackBuf;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE fenceEvent{};
+    ID3D12Device* dev{};
+    UINT incSize{};
+    uint64_t fenceVal{};
+    bool ready{};
+    bool initFailed{};
+    bool statsInCopySrc{};
+    bool pending{};
+    uint64_t pendingVal{};
+    uint64_t pendingKey{};
+    uint32_t pendingTotal{};
+    uint64_t checkCount{};
+
+    ~VkChainVerifier() { Shutdown(); }
+
+    void Shutdown() {
+        if (pending && fence && fence->GetCompletedValue() < pendingVal && fenceEvent) {
+            if (SUCCEEDED(fence->SetEventOnCompletion(pendingVal, fenceEvent))) {
+                WaitForSingleObject(fenceEvent, 500);
+            }
+        }
+        if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
+        pending = false;
+        ready = false;
+        initFailed = false;
+        statsInCopySrc = false;
+        dev = nullptr;
+        fence.Reset();
+        readbackBuf.Reset();
+        statsBuf.Reset();
+        heap.Reset();
+        psoCount.Reset();
+        psoClear.Reset();
+        rs.Reset();
+        cl.Reset();
+        alloc.Reset();
+        queue.Reset();
+    }
+
+    bool Busy() const {
+        return pending && fence && fence->GetCompletedValue() < pendingVal;
+    }
+
+    bool Completed(uint64_t val) const {
+        if (!val || !fence) return true;
+        const uint64_t done = fence->GetCompletedValue();
+        return done != UINT64_MAX && done >= val;
+    }
+
+    bool Init(ID3D12Device* d) {
+        if (ready && dev == d) return true;
+        if (initFailed || !d) return false;
+        if (ready && dev != d) Shutdown();
+
+        HMODULE compiler = GetModuleHandleW(L"d3dcompiler_47.dll");
+        if (!compiler) compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
+                                                ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        const auto compileFn = compiler ? reinterpret_cast<PFN_D3DCompile>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
+        if (!compileFn) { initFailed = true; return false; }
+
+        static constexpr const char* kHlsl = R"(
+cbuffer P : register(b0) { uint W; uint H; float Eps; uint Pad; };
+Texture2D<float4> t0 : register(t0);
+Texture2D<float4> t1 : register(t1);
+RWBuffer<uint> u0 : register(u0);
+bool differs(float3 a, float3 b, float e) {
+    float3 d = abs(a - b);
+    float3 m = max(max(abs(a), abs(b)), float3(1.0, 1.0, 1.0));
+    return max(d.r / m.r, max(d.g / m.g, d.b / m.b)) > e;
+}
+[numthreads(1, 1, 1)]
+void CSClear() { u0[0] = 0u; u0[1] = 0u; }
+groupshared uint gHud;
+groupshared uint gCoarse;
+[numthreads(8, 8, 1)]
+void CSCount(uint3 tid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0u) { gHud = 0u; gCoarse = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid.x < W && tid.y < H) {
+        float3 a = t0.Load(int3(tid.xy, 0)).rgb;
+        float3 b = t1.Load(int3(tid.xy, 0)).rgb;
+        if (differs(a, b, Eps)) InterlockedAdd(gHud, 1u);
+        if (differs(a, b, 0.08)) InterlockedAdd(gCoarse, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        if (gHud != 0u) InterlockedAdd(u0[0], gHud);
+        if (gCoarse != 0u) InterlockedAdd(u0[1], gCoarse);
+    }
+}
+)";
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) { initFailed = true; Shutdown(); return false; }
+        if (FAILED(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) { initFailed = true; Shutdown(); return false; }
+        if (FAILED(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cl)))) { initFailed = true; Shutdown(); return false; }
+        cl->Close();
+
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 2;
+        D3D12_DESCRIPTOR_RANGE uavRange{};
+        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors = 1;
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants = {0, 0, 4};
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {1, &srvRange};
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable = {1, &uavRange};
+        D3D12_ROOT_SIGNATURE_DESC rsd{3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> sigBlob, errBlob;
+        if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)) ||
+            FAILED(d->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&rs)))) {
+            initFailed = true; Shutdown(); return false;
+        }
+
+        auto makePso = [&](const char* entry, ComPtr<ID3D12PipelineState>& outPso) -> bool {
+            ComPtr<ID3DBlob> cs, err;
+            if (FAILED(compileFn(kHlsl, std::strlen(kHlsl), "vk_chain_check.hlsl", nullptr, nullptr,
+                                 entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err)) || !cs) return false;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = rs.Get();
+            pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+            return SUCCEEDED(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&outPso)));
+        };
+        if (!makePso("CSClear", psoClear) || !makePso("CSCount", psoCount)) {
+            initFailed = true; Shutdown(); return false;
+        }
+
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = 3;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) { initFailed = true; Shutdown(); return false; }
+        incSize = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        auto makeBuf = [&](D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags,
+                           D3D12_RESOURCE_STATES initState, ComPtr<ID3D12Resource>& outBuf) -> bool {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = heapType;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = 256;
+            bd.Height = 1;
+            bd.DepthOrArraySize = 1;
+            bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bd.Flags = flags;
+            return SUCCEEDED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, initState, nullptr, IID_PPV_ARGS(&outBuf)));
+        };
+        if (!makeBuf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, statsBuf) ||
+            !makeBuf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+                     D3D12_RESOURCE_STATE_COPY_DEST, readbackBuf)) {
+            initFailed = true; Shutdown(); return false;
+        }
+
+        if (FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) { initFailed = true; Shutdown(); return false; }
+        fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        dev = d;
+        ready = true;
+        statsInCopySrc = false;
+        return true;
+    }
+
+    void Poll(LogLine log) {
+        if (!pending || !fence) return;
+        const uint64_t done = fence->GetCompletedValue();
+        if (done == UINT64_MAX || done < pendingVal) return;
+        uint32_t counts[2]{};
+        D3D12_RANGE rr{0, sizeof(counts)};
+        void* mapped = nullptr;
+        if (SUCCEEDED(readbackBuf->Map(0, &rr, &mapped)) && mapped) {
+            std::memcpy(counts, mapped, sizeof(counts));
+            D3D12_RANGE wr{0, 0};
+            readbackBuf->Unmap(0, &wr);
+        }
+        const uint64_t key = pendingKey;
+        const uint32_t total = pendingTotal;
+        pending = false;
+        const auto res = VkHud::chainChecked(key, counts[0], counts[1], total, 25.0f);
+        ++checkCount;
+        if (log && (checkCount <= 12 || res.trusted || res.refused || res.zeroDiff || (checkCount % 60) == 0)) {
+            const double hudPct = total ? (100.0 * double(counts[0]) / double(total)) : 0.0;
+            const double coarsePct = total ? (100.0 * double(counts[1]) / double(total)) : 0.0;
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "VK-HUD-CHAIN img=0x%llx hud=%.2f%% coarse=%.2f%% ok=%u mis=%u bad=%u trusted=%d refused=%d zero=%d",
+                          static_cast<unsigned long long>(key & 0xFFFFFFull), hudPct, coarsePct,
+                          res.ok, res.misfits, res.bad, res.trusted ? 1 : 0, res.refused ? 1 : 0, res.zeroDiff ? 1 : 0);
+            log(msg);
+        }
+    }
+
+    bool Submit(ID3D12Device* d, ID3D12Resource* color, ID3D12Resource* hudless, uint32_t w, uint32_t h,
+                ID3D12Fence* waitFence, uint64_t waitVal, uint64_t key, uint64_t& outCheckVal) {
+        if (!d || !color || !hudless || !w || !h || !waitFence || Busy()) return false;
+        if (!Init(d)) return false;
+
+        auto cpuAt = [&](UINT idx) {
+            D3D12_CPU_DESCRIPTOR_HANDLE hdl = heap->GetCPUDescriptorHandleForHeapStart();
+            hdl.ptr += static_cast<SIZE_T>(idx) * incSize;
+            return hdl;
+        };
+        auto gpuAt = [&](UINT idx) {
+            D3D12_GPU_DESCRIPTOR_HANDLE hdl = heap->GetGPUDescriptorHandleForHeapStart();
+            hdl.ptr += static_cast<UINT64>(idx) * incSize;
+            return hdl;
+        };
+        auto makeSrv = [&](ID3D12Resource* res, UINT idx) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
+            vd.Format = res->GetDesc().Format;
+            vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            vd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            vd.Texture2D.MipLevels = 1;
+            dev->CreateShaderResourceView(res, &vd, cpuAt(idx));
+        };
+        makeSrv(color, 0);
+        makeSrv(hudless, 1);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_UINT;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = 2;
+        dev->CreateUnorderedAccessView(statsBuf.Get(), nullptr, &ud, cpuAt(2));
+
+        if (FAILED(alloc->Reset()) || FAILED(cl->Reset(alloc.Get(), nullptr))) return false;
+        auto trans = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+            cl->ResourceBarrier(1, &b);
+        };
+        trans(color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        trans(hudless, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (statsInCopySrc) {
+            trans(statsBuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            statsInCopySrc = false;
+        }
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        cl->SetDescriptorHeaps(1, heaps);
+        cl->SetComputeRootSignature(rs.Get());
+        struct { uint32_t w, h; float eps; uint32_t pad; } rc{w, h, 0.008f, 0u};
+        cl->SetComputeRoot32BitConstants(0, 4, &rc, 0);
+        cl->SetComputeRootDescriptorTable(1, gpuAt(0));
+        cl->SetComputeRootDescriptorTable(2, gpuAt(2));
+        cl->SetPipelineState(psoClear.Get());
+        cl->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER uavB{};
+        uavB.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uavB.UAV.pResource = statsBuf.Get();
+        cl->ResourceBarrier(1, &uavB);
+        cl->SetPipelineState(psoCount.Get());
+        cl->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1);
+        trans(statsBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        statsInCopySrc = true;
+        cl->CopyBufferRegion(readbackBuf.Get(), 0, statsBuf.Get(), 0, 8);
+        trans(hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        trans(color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (FAILED(cl->Close())) return false;
+
+        if (FAILED(queue->Wait(waitFence, waitVal))) return false;
+        ID3D12CommandList* lists[] = {cl.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        const uint64_t nextVal = ++fenceVal;
+        if (FAILED(queue->Signal(fence.Get(), nextVal))) return false;
+        pending = true;
+        pendingVal = nextVal;
+        pendingKey = key;
+        pendingTotal = w * h;
+        outCheckVal = nextVal;
+        return true;
+    }
+};
+
 struct CaptureState {
     std::mutex mutex;
     std::mutex bridgeMutex;
     WorkerApi worker;
     ComPtr<ID3D12Device> render, neural;
+    VkChainVerifier chainCheck;
     VkInstance instance{};
     VkPhysicalDevice physical{};
     VkDevice vkDevice{};
@@ -383,6 +691,77 @@ float QueryWindowSdrWhiteNits(HWND window, DXGI_COLOR_SPACE_TYPE colorSpace) {
     return cachedWhite;
 }
 
+struct StreamlineHudlessState {
+    std::mutex mutex;
+    VkImage image{};
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width{};
+    uint32_t height{};
+    uint32_t frameId{};
+    int lifecycle{};
+    ULONGLONG tickMs{};
+    bool fresh{};
+};
+
+StreamlineHudlessState& SlHudlessState() {
+    static StreamlineHudlessState s;
+    return s;
+}
+
+bool CompatibleHudlessVkFormat(VkFormat hudFmt, VkFormat swapFmt) {
+    if (hudFmt == swapFmt) return true;
+    if (hudFmt == VK_FORMAT_R8G8B8A8_UNORM && swapFmt == VK_FORMAT_R8G8B8A8_SRGB) return true;
+    if (hudFmt == VK_FORMAT_R8G8B8A8_SRGB  && swapFmt == VK_FORMAT_R8G8B8A8_UNORM) return true;
+    if (hudFmt == VK_FORMAT_B8G8R8A8_UNORM && swapFmt == VK_FORMAT_B8G8R8A8_SRGB) return true;
+    if (hudFmt == VK_FORMAT_B8G8R8A8_SRGB  && swapFmt == VK_FORMAT_B8G8R8A8_UNORM) return true;
+    return false;
+}
+
+bool EnsureLeaseHudless(ColorLease& lease, const TwoRadeonNrVkPresentInfo& frame,
+                        ID3D12Device* render, DXGI_FORMAT format, CaptureState& state) {
+    if (lease.hudless && lease.sharedHudless.Image() != VK_NULL_HANDLE) return true;
+    if (!render) return false;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = frame.extent.width;
+    desc.Height = frame.extent.height;
+    desc.MipLevels = desc.DepthOrArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    ComPtr<ID3D12Resource> res;
+    const HRESULT hr = render->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,
+                                                       D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res));
+    if (FAILED(hr) || !res) {
+        state.Report("create shared D3D12 hudless capture resource", hr);
+        return false;
+    }
+    HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+    const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        GetProcAddress(loader, "vkGetPhysicalDeviceMemoryProperties"));
+    if (!properties) return false;
+    InteropDevice access{frame.device, frame.deviceProc, {}};
+    properties(frame.physical, &access.memoryProperties);
+    SharedImage img;
+    auto imported = img.Open(access, res.Get(), frame.format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!imported && frame.format == VK_FORMAT_B8G8R8A8_SRGB) {
+        imported = img.Open(access, res.Get(), VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    } else if (!imported && frame.format == VK_FORMAT_R8G8B8A8_SRGB) {
+        imported = img.Open(access, res.Get(), VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    }
+    if (!imported) {
+        state.Report(imported.operation, FAILED(imported.dx) ? imported.dx : imported.vk);
+        return false;
+    }
+    lease.hudless = std::move(res);
+    lease.sharedHudless = std::move(img);
+    lease.hudlessUsed = false;
+    return true;
+}
+
 std::unique_ptr<ColorLease> CreateLease(const TwoRadeonNrVkPresentInfo& frame, ID3D12Device* render,
                                         DXGI_FORMAT format, CaptureState& state) {
     const auto createPool = Proc<PFN_vkCreateCommandPool>(frame, "vkCreateCommandPool");
@@ -474,6 +853,7 @@ ColorLease* AcquireColorSlot(SwapchainCapture& swap, const TwoRadeonNrVkPresentI
     if (!status) return nullptr;
     for (auto& slot : swap.colorSlots) {
         if (slot->broken || (slot->readyValue && status(frame.device, slot->commandDone) != VK_SUCCESS)) continue;
+        if (!state.chainCheck.Completed(slot->checkValue)) continue;
         const uint64_t retired = slot->retiredDx->GetCompletedValue();
         if (retired != UINT64_MAX && retired >= slot->retiredValue) return slot.get();
     }
@@ -630,11 +1010,22 @@ void QueryNetDims(CaptureState& state, uint32_t refW, uint32_t refH, uint32_t& o
 }
 
 VkSemaphore CaptureColor(CaptureState& state, const TwoRadeonNrVkPresentInfo& frame, bool focused) {
+    // Consume before any early return, including skipped frames under memory pressure.
+    struct Tag {VkImage image; VkImageLayout layout;VkFormat format; uint32_t width,height;
+        int lifecycle; ULONGLONG tickMs; bool fresh;};
+    auto tag=[](){
+        auto& x=SlHudlessState();std::lock_guard lock(x.mutex);
+        Tag t{x.image,x.layout,x.format,x.width,x.height,x.lifecycle,x.tickMs,x.fresh};
+        x.fresh=false; return t;
+    }();
+    state.chainCheck.Poll(state.log);
+    auto pick=VkHud::take(frame);
     const auto window = static_cast<HWND>(frame.window);
 
     const bool allowed = frame.captureAllowed && state.nrEnabled && frame.present &&
         frame.present->swapchainCount == 1 && frame.present->pImageIndices && frame.deviceProc && frame.queue;
     if (!allowed || state.setupError) {
+        if(VkHud::st.armed)VkHud::disarm();
         if (state.nrEnabled && state.log) {
             static uint64_t s_blockedLogs = 0;
             if ((s_blockedLogs++ % 300) == 0) {
@@ -735,6 +1126,37 @@ VkSemaphore CaptureColor(CaptureState& state, const TwoRadeonNrVkPresentInfo& fr
         return VK_NULL_HANDLE;
     }
 
+    const int hudMode = state.worker.getHudProtectMode ? state.worker.getHudProtectMode() : 0;
+    const bool validTag=tag.fresh && tag.image &&
+        tag.lifecycle==1 && tag.layout!=VK_IMAGE_LAYOUT_UNDEFINED && tag.tickMs &&
+        GetTickCount64()-tag.tickMs<=200 && tag.width==frame.extent.width && tag.height==frame.extent.height &&
+        CompatibleHudlessVkFormat(tag.format,frame.format);
+    const auto route=VkHud::choose(hudMode,validTag);
+    const bool native=route==VkHud::Source::native;
+    const bool seek=route==VkHud::Source::search;
+    const bool armed=seek && VkHud::arm(frame,swap->images);
+    if(armed && VkHud::st.chainActive) VkHud::ensureChainPool(frame);
+    if(!seek && VkHud::st.armed)VkHud::disarm();
+    const bool directCaptured = !native && armed && pick.image != VK_NULL_HANDLE && !pick.chain;
+    const bool chainTrusted = !native && armed && pick.image != VK_NULL_HANDLE && pick.chain && pick.chainTrusted;
+    const bool chainProbing = !native && armed && pick.image != VK_NULL_HANDLE && pick.chain && !pick.chainTrusted;
+    static unsigned long long s_chainVerifyTick = 0;
+    const bool wantChainCheck = !native && armed && pick.image != VK_NULL_HANDLE && pick.chain &&
+        (chainProbing || ((++s_chainVerifyTick % 30) == 0)) && !state.chainCheck.Busy();
+    VkImage slHudImg=native ? tag.image : (armed?pick.image:VK_NULL_HANDLE);
+    VkImageLayout slHudLayout=native ? tag.layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    bool copyHudless = false;
+    if (slHudImg != VK_NULL_HANDLE &&
+        (native || directCaptured || chainTrusted || wantChainCheck) &&
+        EnsureLeaseHudless(slot, frame, state.render.Get(), swap->format, state)) {
+        copyHudless = true;
+    }
+    const bool sendHudlessToWorker = copyHudless && (native || directCaptured || chainTrusted);
+    const int activeHudSrc = hudMode == 0 ? 0 : (sendHudlessToWorker ? (native ? 1 : (chainTrusted ? 3 : 2)) : 4);
+    if (state.worker.setHudProtectSource) {
+        state.worker.setHudProtectSource(activeHudSrc);
+    }
+
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -743,7 +1165,12 @@ VkSemaphore CaptureColor(CaptureState& state, const TwoRadeonNrVkPresentInfo& fr
     if (vk == VK_SUCCESS) {
         RecordPresentCopy(commands, slot.command,
                           {swap->images[index], slot.sharedImage.Image(), frame.extent, frame.queueFamily,
-                           slot.readyValue != 0});
+                           slot.readyValue != 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR});
+        if (copyHudless) {
+            RecordPresentCopy(commands, slot.command,
+                              {slHudImg, slot.sharedHudless.Image(), frame.extent, frame.queueFamily,
+                               slot.hudlessUsed, slHudLayout});
+        }
         vk = end(slot.command);
     }
     if (vk == VK_SUCCESS) vk = resetFences(frame.device, 1, &slot.commandDone);
@@ -763,8 +1190,33 @@ VkSemaphore CaptureColor(CaptureState& state, const TwoRadeonNrVkPresentInfo& fr
     }
 
     ++slot.readyValue;
+    if (copyHudless) {
+        slot.hudlessUsed = true;
+        static bool s_loggedVkSlCapture = false;
+        if (native && !s_loggedVkSlCapture) {
+            s_loggedVkSlCapture = true;
+            state.Note("B-Capture: Vulkan Native Streamline HUDLess capture active");
+        }
+    }
+    if (state.log && hudMode) {
+        static unsigned long long total{}, tagged{}, captured{}, chained{}, missed{}, copies{};
+        static int last=-1;
+        ++total;
+        copies+=pick.copies+pick.chainCopies;
+        const int source=activeHudSrc;
+        if(source==1)++tagged;else if(source==2)++captured;else if(source==3)++chained;else ++missed;
+        if(total%300==0 || (source!=last && (total<30 || (source==2 && captured==1) || (source==3 && chained==1) || total%30==0)) || (armed && source==4 && missed<=3)) {
+            char msg[440];
+            std::snprintf(msg,sizeof(msg),"VK-HUD mode=%d armed=%d src=%d frames=%llu native=%llu captured=%llu chain=%llu fallback=%llu copies=%llu splits=%u cands=%u passes=%u draws=%u submits=%u reason=%.90s",
+                hudMode,int(armed),source,total,tagged,captured,chained,missed,copies,pick.splits,pick.candidates,pick.passes,pick.draws,pick.submits,
+                sendHudlessToWorker?"ok":!armed?"inactive or unsupported":pick.why.empty()?"warmup or no hooks":pick.why.c_str());
+            state.log(msg);
+        }
+        last=source;
+    }
     TwoRadeonNrVulkanBInput input{};
     input.color = slot.color.Get();
+    input.hudless = sendHudlessToWorker ? slot.hudless.Get() : nullptr;
     input.ready = slot.readyDx.Get();
     input.readyValue = slot.readyValue;
     input.retired = slot.retiredDx.Get();
@@ -826,6 +1278,11 @@ VkSemaphore CaptureColor(CaptureState& state, const TwoRadeonNrVkPresentInfo& fr
     }
     if (hr == S_OK) {
         slot.retiredValue = input.retiredValue;
+        if (copyHudless && wantChainCheck) {
+            state.chainCheck.Submit(state.render.Get(), slot.color.Get(), slot.hudless.Get(),
+                                    frame.extent.width, frame.extent.height,
+                                    slot.retiredDx.Get(), slot.retiredValue, pick.chainKey, slot.checkValue);
+        }
         static uint64_t unfocusedCaptures = 0;
         if (!focused && (unfocusedCaptures++ % 300) == 0) state.Note("B-Capture queued color while unfocused");
         state.lastBHadMv = hasMv;
@@ -996,6 +1453,7 @@ void Release(VkDevice device, VkSwapchainKHR swapchain) {
     }
     if (!swapchain && workerDevice) {
         state.bridge.Shutdown(device);
+        state.chainCheck.Shutdown();
         for (const auto& [context, flags] : state.ffxCreateFlags)
             if (state.worker.forgetExtent) state.worker.forgetExtent(context);
         state.ffxCreateFlags.clear();
@@ -1005,6 +1463,7 @@ void Release(VkDevice device, VkSwapchainKHR swapchain) {
         state.deviceProc = nullptr;
     }
     if (!swapchain && state.lostDevice == device) state.lostDevice = VK_NULL_HANDLE;
+    VkHud::release(device,swapchain);
     std::erase_if(state.swaps, leaseOnDevice);
 }
 
@@ -1310,6 +1769,36 @@ void GetRuntimeStatus(bool& outNrEnabled, bool& outBReady,
     outBReady = state.bStarted;
     outPresented = state.worker.bPresented ? state.worker.bPresented() : 0;
     outFfxDispatches = state.ffxDispatches;
+}
+
+void OnStreamlineHudless(void* resource, uint32_t layout, uint32_t width, uint32_t height,
+                         uint32_t format, uint32_t frameId, int lifecycle) {
+    auto& slh = SlHudlessState();
+    std::lock_guard lock(slh.mutex);
+    // Deferred Present-time vkCmdCopyImage requires eValidUntilPresent (lifecycle == 1) and a valid layout.
+    // Empty-tag invalidation (resource == nullptr / lifecycle < 0) or unsupported lifecycle immediately clears state.
+    if (!resource || !width || !height || lifecycle != 1 ||
+        static_cast<VkImageLayout>(layout) == VK_IMAGE_LAYOUT_UNDEFINED) {
+        slh.image = VK_NULL_HANDLE;
+        slh.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        slh.format = VK_FORMAT_UNDEFINED;
+        slh.width = 0;
+        slh.height = 0;
+        slh.frameId = frameId;
+        slh.lifecycle = lifecycle;
+        slh.fresh = false;
+        slh.tickMs = 0;
+        return;
+    }
+    slh.image = reinterpret_cast<VkImage>(resource);
+    slh.layout = static_cast<VkImageLayout>(layout);
+    slh.format = static_cast<VkFormat>(format);
+    slh.width = width;
+    slh.height = height;
+    slh.frameId = frameId;
+    slh.lifecycle = lifecycle;
+    slh.tickMs = GetTickCount64();
+    slh.fresh = true;
 }
 
 } // namespace TwoRadeonNrVk

@@ -65,6 +65,8 @@ static bool VkWorkerEnsureNetDims(UINT w, UINT h, ID3D12Resource* sample = nullp
         g_bAuxReady = false;
         R28BumpEpoch("vkNetResize");
         g_upBuf.Reset(); g_upBufW.Reset(); g_upHeap.Reset(); g_upHeapW.Reset();
+        g_upHudBuf.Reset(); g_upHudBufW.Reset(); g_upHudHeap.Reset(); g_upHudHeapW.Reset();
+        g_upHudSlotBytes = 0;
         g_bformReady = false;
         if (!VkInitBResources(g_dev.Get(), sample)) return false;
     }
@@ -102,6 +104,15 @@ extern "C" void TwoRadeonNrVulkanOnPostPresent() {
     if (InterlockedCompareExchange(&g_overlayApplied, 0, 0) == 0) {
         g_hudInFps.Tick();
     }
+}
+
+extern "C" int TwoRadeonNrVulkanGetHudProtectMode() {
+    EnsureStartupSavedParamsLoaded();
+    return g_hudProtectMode.load(std::memory_order_relaxed);
+}
+
+extern "C" void TwoRadeonNrVulkanSetHudProtectSource(int src) {
+    g_hudProtectSource.store(src, std::memory_order_relaxed);
 }
 
 extern "C" float TwoRadeonNrVulkanFrameLimit() {
@@ -176,6 +187,7 @@ UINT64 vkBLastWake = 0;
 
 struct VkBCopyLease {
     ComPtr<ID3D12Resource> color;
+    ComPtr<ID3D12Resource> hudless;
     ComPtr<ID3D12Resource> mv;
     ComPtr<ID3D12Resource> depth;
     ComPtr<ID3D12Fence> ready;
@@ -447,7 +459,7 @@ extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBSubmit(const TwoRadeo
         desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 ||
         desc.Format != g_upFmtC) return E_INVALIDARG;
 
-    if (input->size >= sizeof(TwoRadeonNrVulkanBInput)) {
+    if (input->size >= offsetof(TwoRadeonNrVulkanBInput, windowsWhiteNits) + sizeof(float)) {
         const bool outHdr = (input->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
                              input->colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
         AmdNrSetSwapChainHdrInfo(0, input->colorSpace, outHdr ? 1u : 0u);
@@ -513,6 +525,18 @@ extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBSubmit(const TwoRadeo
                    dd.SampleDesc.Count == 1 && dd.Format == g_upFmtD);
     }
 
+    bool copyHudless = false;
+    ID3D12Resource* inHudless = (input->size >= offsetof(TwoRadeonNrVulkanBInput, hudless) + sizeof(ID3D12Resource*))
+        ? input->hudless : nullptr;
+    if (inHudless && g_hudProtectMode.load(std::memory_order_relaxed) != 0) {
+        const auto hd = inHudless->GetDesc();
+        if (hd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hd.Width == g_upW && hd.Height == g_upH &&
+            hd.MipLevels == 1 && hd.DepthOrArraySize == 1 && hd.SampleDesc.Count == 1 &&
+            hd.Format == g_upFmtC && BformEnsureHudlessXfer()) {
+            copyHudless = true;
+        }
+    }
+
     ID3D12GraphicsCommandList* list = g_xqCl[batch].Get();
     HRESULT hr = g_xqAl[batch]->Reset();
     if (SUCCEEDED(hr)) hr = list->Reset(g_xqAl[batch].Get(), nullptr);
@@ -529,6 +553,17 @@ extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBSubmit(const TwoRadeo
         dst.pResource = g_upBuf.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         dst.PlacedFootprint.Offset = static_cast<UINT64>(claim.slot) * g_upSlotBytes + g_upOffC;
+        dst.PlacedFootprint.Footprint = {g_upFmtC, g_upW, g_upH, 1, g_upPitchC};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    if (copyHudless) {
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = inHudless;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = g_upHudBuf.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = static_cast<UINT64>(claim.slot) * g_upHudSlotBytes;
         dst.PlacedFootprint.Footprint = {g_upFmtC, g_upW, g_upH, 1, g_upPitchC};
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     }
@@ -577,6 +612,7 @@ extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBSubmit(const TwoRadeo
 
     auto& lease = vkBLeases[batch];
     lease.color = input->color;
+    lease.hudless = copyHudless ? inHudless : nullptr;
     lease.mv = copyMv ? input->mv : nullptr;
     lease.depth = copyDep ? input->depth : nullptr;
     lease.ready = input->ready;
@@ -589,6 +625,16 @@ extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBSubmit(const TwoRadeo
                                                 : AdapterFloat2{};
     g_r28[slot].mvOk = copyMv ? 1 : 0;
     g_r28[slot].depOk = copyDep ? 1 : 0;
+    g_r28[slot].hudlessOk = copyHudless ? 1 : 0;
+    g_r28[slot].uiOk = (copyHudless && (input->flags & TWO_RADEON_NR_VK_FLAG_HUD_ALPHA_MASK)) ? 1u : 0u;
+    if (copyHudless) {
+        static bool s_loggedVkHudless = false;
+        if (!s_loggedVkHudless) {
+            s_loggedVkHudless = true;
+            Log("VK-B: 首帧无HUD底图已跨卡入槽 slot=%d frame=%d (%ux%u fmt=%d)",
+                slot, input->frame, g_upW, g_upH, static_cast<int>(g_upFmtC));
+        }
+    }
     const UINT64 producer = ++g_xqFv2;
     g_r28[slot].bvProducer = producer;
     g_xqFvUsed[batch] = producer;

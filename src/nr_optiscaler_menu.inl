@@ -828,6 +828,55 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
             tip("此开关控制 xess_proxy.log、ngx_backend.log 的诊断写入及 2radeonnr_perf.csv 遥测；仅 xess_proxy.log 严守 100MB，遥测另有独立 100MB 上限，ngx_backend.log 的体积由后端自行管理。");
         }
 
+        if (BeginMenuSection(api, "游戏 HUD 保护（HUD FIX · 防文字涂抹与插帧撕裂）", false)) {
+            static const char* kHudProtectModes[] = {
+                "关闭 (Off · 单图零额外带宽)",
+                "仅原生 (NativeOnly · 仅截获原生无界面图)",
+                "自动 (Auto · 原生优先 + 启发式捕获兜底)"
+            };
+            int32_t hudMode = std::clamp(g_hudProtectMode.load(std::memory_order_relaxed), 0, 2);
+            if (api->Combo && api->Combo("HUD 保护模式", &hudMode, kHudProtectModes, 3, nullptr)) {
+                g_hudProtectMode.store(hudMode, std::memory_order_relaxed);
+                g_xefgSc.SetPreferredUiMode(hudMode != 0
+                    ? XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS
+                    : XEFG_SWAPCHAIN_UI_MODE_AUTO);
+                Log("菜单(HUD保护): 模式 -> %d", hudMode);
+            }
+            tip("开启后主卡额外单向传输无游戏 HUD 底图，副卡仅对纯场景跑 NR 后经 hudfix.comp 残差还原锐利 UI，并同步供 XeFG 插帧保护文字。");
+
+            bool showMask = g_hudProtectShowMask.load(std::memory_order_relaxed);
+            if (api->Checkbox && api->Checkbox("显示 HUD 掩码调试视图 (ShowMask)", &showMask)) {
+                g_hudProtectShowMask.store(showMask, std::memory_order_relaxed);
+            }
+            tip("白色区域为识别出的游戏 HUD/文字（原样保留），黑色区域为执行 NR 的 3D 场景。");
+
+            float epsilon = g_hudProtectEpsilon.load(std::memory_order_relaxed);
+            if (api->SliderFloat && api->SliderFloat("HUD 颜色差异阈值", &epsilon, 0.0f, 0.300f, "%.3f")) {
+                g_hudProtectEpsilon.store(std::clamp(epsilon, 0.0f, 0.300f), std::memory_order_relaxed);
+            }
+            tip("默认 0.008。仅影响颜色差分，独立透明度掩码不受影响。调高可缩小保护范围，过高可能漏掉文字和半透明界面。");
+            if (api->Button && api->Button("恢复颜色差异阈值 (0.008)")) {
+                g_hudProtectEpsilon.store(0.008f, std::memory_order_relaxed);
+            }
+
+            float limitPct = g_hudProtectLimitPct.load(std::memory_order_relaxed);
+            if (api->SliderFloat && api->SliderFloat("全屏菜单保护阈值 (HudLimit %)", &limitPct, 5.0f, 60.0f, "%.0f%%")) {
+                g_hudProtectLimitPct.store(std::clamp(limitPct, 5.0f, 60.0f), std::memory_order_relaxed);
+            }
+            tip("当差异像素占比超过此阈值（如打开全屏暂停菜单/地图）时自动安全回退原图，防止菜单消失。");
+
+            if (api->TextDisabled) {
+                static const char* kHudSrcNames[] = {
+                    "关闭 (Off)", "原生无界面资源 (Native)", "启发式捕获 (Captured)",
+                    "链式捕获 (Chain)", "已回退单图 (Fallback)", "同帧配对 (Paired)"
+                };
+                const int srcIdx = std::clamp(g_hudProtectSource.load(std::memory_order_relaxed), 0, 5);
+                char hudBuf[128];
+                snprintf(hudBuf, sizeof(hudBuf), "当前状态: %s", kHudSrcNames[srcIdx]);
+                api->TextDisabled(hudBuf);
+            }
+        }
+
         if (BeginMenuSection(api, "XeFG 帧生成（官方完整交换链 · 2x-6x）", true)) {
             Timing::TabDrawn();
             bool nrBypass = g_nrBypass.load(std::memory_order_relaxed);

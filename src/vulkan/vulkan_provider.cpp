@@ -4,7 +4,9 @@
 #include "vulkan_present_host.h"
 
 #include <windows.h>
+#include <intrin.h>
 #include <cstring>
+#pragma intrinsic(_ReturnAddress)
 
 namespace {
 
@@ -39,6 +41,19 @@ void* Resolve(void*, const char* name) {
     return nullptr;
 }
 
+using PFN_CoGpuSlHudlessCallback = void(__cdecl*)(int api, void* resource, void* cmdBuffer,
+                                                  uint32_t resState, uint32_t width, uint32_t height,
+                                                  uint32_t format, uint32_t frameId, int lifecycle);
+using PFN_OptiRegisterCoGpuSlHudlessCallback = void(__cdecl*)(PFN_CoGpuSlHudlessCallback cb);
+
+void __cdecl OnCoGpuSlHudlessThunk(int api, void* resource, void* cmdBuffer,
+                                   uint32_t resState, uint32_t width, uint32_t height,
+                                   uint32_t format, uint32_t frameId, int lifecycle) {
+    (void)cmdBuffer;
+    if (api != 1) return; // Vulkan only; forward null resource so empty-tag invalidation clears stale HUDLess
+    TwoRadeonNrVk::OnStreamlineHudless(resource, resState, width, height, format, frameId, lifecycle);
+}
+
 } // namespace
 
 extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
@@ -47,6 +62,17 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, O
     if (!api || !OPTI_API_HAS(api, RegisterProvider) || !api->RegisterProvider) {
         Log(OptiLog_Error, "[2RadeonNR Vulkan] OptiScaler does not offer the provider API");
         return false;
+    }
+
+    HMODULE caller = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller) && caller) {
+        auto regSl = reinterpret_cast<PFN_OptiRegisterCoGpuSlHudlessCallback>(
+            GetProcAddress(caller, "OptiRegisterCoGpuSlHudlessCallback"));
+        if (regSl) {
+            regSl(&OnCoGpuSlHudlessThunk);
+            Log(OptiLog_Info, "[2RadeonNR Vulkan] registered OptiRegisterCoGpuSlHudlessCallback");
+        }
     }
 
     const bool registered = api->RegisterProvider(plugin, providerName, OptiProvider_FfxVk, Resolve, nullptr);

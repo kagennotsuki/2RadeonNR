@@ -19,7 +19,7 @@ $csc = & $vswhere -latest -products '*' -find 'MSBuild\Current\Bin\Roslyn\csc.ex
 if (-not $csc) { throw 'Visual Studio Roslyn compiler not found.' }
 $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
 $references = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Management.dll',
-    'System.Web.Extensions.dll', 'System.Windows.Forms.dll') | ForEach-Object { '/r:' + (Join-Path $framework $_) }
+    'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll', 'System.Web.Extensions.dll', 'System.Windows.Forms.dll') | ForEach-Object { '/r:' + (Join-Path $framework $_) }
 
 [void][IO.Directory]::CreateDirectory($out)
 $exe = Join-Path $out '2RadeonNR-Installer.exe'

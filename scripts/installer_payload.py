@@ -39,10 +39,11 @@ def validate(manifest, dual=None):
         rows[group].append("\t".join((src, dst, sources[src])))
     # Host, OptiScaler.ini and eight libraries overlap across mutually exclusive routes.
     # Exact group digests also reject cross-group aliases and extra plugins.
-    expected = LOCK["dual"].copy()
+    lock_data = json.loads((ROOT / "installer/payload-lock.json").read_bytes())
+    expected = lock_data["dual"].copy()
     if not (dual if dual is not None else "nvbackend" in rows):
         del expected["nvbackend"]
-        expected.update(LOCK["base_overrides"])
+        expected.update(lock_data.get("base_overrides", {}))
     if rows.keys() != expected.keys():
         raise ValueError(f"Unexpected or missing groups: {rows.keys() ^ expected.keys()}")
     for group, entries in rows.items():
@@ -51,19 +52,27 @@ def validate(manifest, dual=None):
     return sources
 
 
+def compute_group_hashes(manifest):
+    rows = defaultdict(list)
+    for item in manifest["Files"]:
+        rows[item["Group"]].append("\t".join((item["Source"], item["Target"], item["Hash"].upper())))
+    return {group: sha256("\n".join(sorted(entries)).encode()).hexdigest() for group, entries in sorted(rows.items())}
+
+
 def history(manifest):
     legacy = manifest["Legacy"]
+    lock_data = json.loads((ROOT / "installer/payload-lock.json").read_bytes())
     # A loose install of the current release must also be adoptable.
     for row in manifest["Files"]:
         if row["Group"] in ("host", "vkhost", "rehost"):
             keys = [n + ".dll" for n in "dxgi d3d12 OptiScaler version winmm dbghelp wininet winhttp dinput8 xinput1_3 xinput1_4 nvngx".split()]
-        elif row["Group"] in ("dx12", "vulkan", "reframework") or row["Target"] == "dlssnr_core.dll":
+        elif row["Group"] in ("dx12", "dx11", "vulkan", "vkworker", "reframework", "reotterrr") or row["Target"] == "dlssnr_core.dll":
             keys = [row["Target"]]
         else:
             continue
         for key in keys:
             legacy[key] = sorted(set(legacy.get(key, [])) | {row["Hash"]})
-    for target, hashes in LOCK["history"].items():
+    for target, hashes in lock_data["history"].items():
         legacy[target] = sorted(set(legacy.get(target, [])) | set(hashes))
 
 
@@ -232,20 +241,157 @@ def stage_dual(args):
     return pkg
 
 
+def stage_dual_from_dir(args):
+    base_dir = args.from_dual
+    pkg = json.loads((base_dir / "payload.json").read_bytes())
+    redotter_host = args.redotter_host or (ROOT / "out/vk-hud-auto/host/OptiScaler.dll")
+    if not redotter_host.is_file():
+        raise FileNotFoundError(f"Missing host binary: {redotter_host}")
+
+    updates_by_target = {
+        "dlssnr_core.dll": ROOT / "prebuilt/dlssnr_core.dll",
+        r"OptiScaler\plugins\2radeonnr.asi": ROOT / "prebuilt/OptiScaler/plugins/2radeonnr.asi",
+        r"reframework\plugins\2radeonnr.dll": ROOT / "prebuilt/reframework/plugins/2radeonnr.dll",
+        "2radeonnr_vulkan_worker.dll": ROOT / "prebuilt/vulkan/2radeonnr_vulkan_worker.dll",
+        r"OptiScaler\plugins\2radeonnr_vk.asi": ROOT / "prebuilt/vulkan/2radeonnr_vk.asi",
+        "dlssnr-amd.ini": ROOT / "configs/dlssnr-amd.ini",
+        "xess_proxy.gpu.txt": ROOT / "configs/xess_proxy.gpu.txt",
+        "2radeonnr.backend.ini": ROOT / "configs/2radeonnr.backend.ini",
+    }
+    dx11_asi = ROOT / "prebuilt/dx11/2radeonnr_dx11.asi"
+    re_otter_dll = ROOT / "prebuilt/re-otterrr/nvngx_dlssd.dll"
+    for p in list(updates_by_target.values()) + [dx11_asi, re_otter_dll]:
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing required payload binary: {p}")
+
+    args.root.mkdir(parents=True, exist_ok=False)
+    for item in base_dir.iterdir():
+        if item.name in ("payload.json", "2RadeonNR-Installer.exe", "2RadeonNR-Installer.exe.config",
+                         "目录说明.md", "来源目录说明.md", "使用帮助.txt"):
+            continue
+        dest = args.root / item.name
+        if item.is_dir():
+            shutil.copytree(item, dest)
+        else:
+            shutil.copy2(item, dest)
+
+    # Remove deprecated OpenNR base payload and license directory (keep REFramework relocated under payload\2radeonnr\).
+    old_opennr_dir = args.root / "payload/opennr"
+    old_refw_dir = old_opennr_dir / "reframework_fw"
+    new_refw_dir = args.root / "payload/2radeonnr/reframework_fw"
+    if old_refw_dir.is_dir():
+        new_refw_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(old_refw_dir, new_refw_dir)
+    if old_opennr_dir.is_dir():
+        shutil.rmtree(old_opennr_dir)
+    old_opennr_lic = args.root / "Licenses/OpenNR"
+    if old_opennr_lic.is_dir():
+        ref_lic = old_opennr_lic / "REFramework-LICENSE.txt"
+        if ref_lic.is_file():
+            new_ref_lic = args.root / "Licenses/REFramework/REFramework-LICENSE.txt"
+            new_ref_lic.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ref_lic, new_ref_lic)
+        shutil.rmtree(old_opennr_lic)
+
+    lock_path = ROOT / "installer/payload-lock.json"
+    lock_data = json.loads(lock_path.read_bytes())
+    hist = lock_data["history"]
+    proxies = [n + ".dll" for n in "dxgi d3d12 OptiScaler version winmm dbghelp wininet winhttp dinput8 xinput1_3 xinput1_4 nvngx".split()]
+
+    def record_old_hash(row):
+        h = row["Hash"].upper()
+        if row["Group"] in ("host", "vkhost", "rehost"):
+            for px in proxies:
+                hist[px] = sorted(set(hist.get(px, [])) | {h})
+        else:
+            t = row["Target"]
+            hist[t] = sorted(set(hist.get(t, [])) | {h})
+
+    new_files = []
+    for row in pkg["Files"]:
+        grp = row["Group"]
+        tgt = row["Target"]
+        src_rel = row["Source"]
+        if grp in RE_GROUPS:
+            # Preserve historical hashes for seamless legacy upgrade/uninstall cleanup, then drop from active payload.
+            if grp != "reoptiini":
+                record_old_hash(row)
+            continue
+        if grp == "reframework_fw":
+            row["Source"] = r"payload\2radeonnr\reframework_fw\\" + tgt
+            row["Source"] = row["Source"].replace("\\\\", "\\")
+            src_rel = row["Source"]
+        dest = args.root / src_rel
+        if grp in ("host", "vkhost"):
+            record_old_hash(row)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(redotter_host, dest)
+            row["Hash"] = digest(dest)
+        elif tgt in updates_by_target:
+            record_old_hash(row)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(updates_by_target[tgt], dest)
+            row["Hash"] = digest(dest)
+            if tgt == "2radeonnr_vulkan_worker.dll":
+                row["Group"] = "vkworker"
+        elif grp in ("dx11", "reotterrr"):
+            continue
+        new_files.append(row)
+
+    def add_new(path, src_rel, target, group):
+        dest = args.root / src_rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
+        new_files.append(dict(Source=src_rel, Target=target, Hash=digest(dest), Group=group))
+
+    add_new(dx11_asi, r"payload\2radeonnr\dx11\OptiScaler\plugins\2radeonnr_dx11.asi",
+            r"OptiScaler\plugins\2radeonnr_dx11.asi", "dx11")
+    add_new(re_otter_dll, r"payload\2radeonnr\reotterrr\OptiScaler\custom\OtterRR\dlssd\nvngx_dlssd.dll",
+            r"OptiScaler\custom\OtterRR\dlssd\nvngx_dlssd.dll", "reotterrr")
+
+    # Verify NVIDIA forwarder integrity (never ship proprietary NVIDIA model weights).
+    fwd_path = args.root / r"payload\2radeonnr\nr\2radeonnr-nvidia\nvngx.dll_dlssnr.dll"
+    if not fwd_path.is_file() or digest(fwd_path) != FORWARDER:
+        raise ValueError("NVIDIA forwarder missing or hash mismatch")
+
+    pkg["Files"] = new_files
+    pkg["Version"] = args.version or "2RadeonNR 1.2.0 · Dual Backend (DX12 / RE / Vulkan / DX11)"
+
+    patches = args.root / "Licenses/Vulkan-Host-Patches"
+    patches.mkdir(exist_ok=True, parents=True)
+    for pf in sorted((ROOT / "src/optiscaler_host").glob("*.patch")):
+        if pf.name == "re_opennr_dlssg_hudless.patch":
+            continue
+        shutil.copyfile(pf, patches / pf.name)
+
+    if args.update_lock:
+        lock_data["dual"] = compute_group_hashes(pkg)
+        lock_path.write_text(json.dumps(lock_data, indent=2, ensure_ascii=False) + "\n", encoding="utf8")
+    return pkg
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("root", type=Path)
-    for name in ("template", "nvidia", "assets", "build"):
+    for name in ("template", "nvidia", "assets", "build", "from-dual", "redotter-host", "re-host"):
         cli.add_argument("--" + name, type=Path)
+    cli.add_argument("--version", type=str, default=None)
+    cli.add_argument("--update-lock", action="store_true")
     args = cli.parse_args()
     path = args.root / "payload.json"
-    pkg = stage_dual(args) if args.template else json.loads(path.read_bytes())
-    stage_re(args.root, pkg, ROOT / "out/re6-20261220")
-    stage_otter(args.root, pkg)
-    patches = args.root / "Licenses/Vulkan-Host-Patches"
-    patches.mkdir(exist_ok=True, parents=True)
-    for filename in ("cross_gpu_present.patch", "vulkan_nr_frame_limit.patch", "vulkan_upscaler_decouple.patch"):
-        shutil.copyfile(ROOT / "src/optiscaler_host" / filename, patches / filename)
-    history(pkg)
-    verify(args.root, pkg, bool(args.template))
-    path.write_text(json.dumps(pkg, ensure_ascii=False), encoding="utf8")
+    if args.from_dual:
+        pkg = stage_dual_from_dir(args)
+        history(pkg)
+        verify(args.root, pkg, True)
+        path.write_text(json.dumps(pkg, ensure_ascii=False), encoding="utf8")
+    else:
+        pkg = stage_dual(args) if args.template else json.loads(path.read_bytes())
+        stage_re(args.root, pkg, ROOT / "out/re6-20261220")
+        stage_otter(args.root, pkg)
+        patches = args.root / "Licenses/Vulkan-Host-Patches"
+        patches.mkdir(exist_ok=True, parents=True)
+        for filename in ("cross_gpu_present.patch", "vulkan_nr_frame_limit.patch", "vulkan_upscaler_decouple.patch"):
+            shutil.copyfile(ROOT / "src/optiscaler_host" / filename, patches / filename)
+        history(pkg)
+        verify(args.root, pkg, bool(args.template))
+        path.write_text(json.dumps(pkg, ensure_ascii=False), encoding="utf8")

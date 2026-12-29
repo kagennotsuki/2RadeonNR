@@ -36,5 +36,7 @@ void AfterFfxDispatch(void* ctx, ffxDispatchDescUpscale& desc, const DispatchRes
 void DrawPluginTabHost(const void* optiApi, void* optiPlugin);
 void GetRuntimeStatus(bool& outNrEnabled, bool& outBReady,
                       uint64_t& outPresented, uint64_t& outFfxDispatches);
+void OnStreamlineHudless(void* resource, uint32_t layout, uint32_t width, uint32_t height,
+                         uint32_t format, uint32_t frameId, int lifecycle);
 
 } // namespace TwoRadeonNrVk

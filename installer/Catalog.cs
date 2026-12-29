@@ -21,8 +21,33 @@ namespace RadeonInstaller
         public bool IsReframework;
         public string Root { get { return Path.GetDirectoryName(Executable); } }
         public bool Supported { get { return !string.IsNullOrWhiteSpace(Executable); } }
-        public bool IsPreset { get { return Id == "2077" || Id == "endfield" || Id == "re9"; } }
+        public bool IsPreset { get { return Id == "2077" || Id == "endfield" || Id == "re9" || Id == "bg3_dx11"; } }
         public override string ToString() { return Name + "  ·  " + (IsReframework ? "RE 引擎 / " + Api : Api); }
+
+        public static bool IsPe32(string file)
+        {
+            try
+            {
+                string lp = Paths.Long(file);
+                if (!File.Exists(lp)) return false;
+                using (var fs = File.OpenRead(lp))
+                {
+                    if (fs.Length < 0x40) return false;
+                    var hdr = new byte[0x40];
+                    if (fs.Read(hdr, 0, hdr.Length) != hdr.Length) return false;
+                    if (hdr[0] != (byte)'M' || hdr[1] != (byte)'Z') return false;
+                    int peOff = BitConverter.ToInt32(hdr, 0x3C);
+                    if (peOff < 0 || peOff + 6 > fs.Length) return false;
+                    fs.Seek(peOff, SeekOrigin.Begin);
+                    var pe = new byte[6];
+                    if (fs.Read(pe, 0, pe.Length) != pe.Length) return false;
+                    if (pe[0] != (byte)'P' || pe[1] != (byte)'E' || pe[2] != 0 || pe[3] != 0) return false;
+                    ushort machine = BitConverter.ToUInt16(pe, 4);
+                    return machine == 0x014C;
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return false; }
+        }
 
         public static Game FromExe(string file)
         {
@@ -42,6 +67,8 @@ namespace RadeonInstaller
                     return new Game { Id = "endfield", Name = "明日方舟：终末地", Api = "Vulkan", Executable = exe, Proxy = "d3d12.dll" };
                 case "re9.exe":
                     return new Game { Id = "re9", Name = "生化危机 9：安魂曲", Api = "DX12", Executable = exe, Proxy = "dxgi.dll", IsReframework = true };
+                case "bg3_dx11.exe":
+                    return new Game { Id = "bg3_dx11", Name = "博德之门 3 (DX11)", Api = "DX11", Executable = exe, Proxy = "dxgi.dll" };
                 default:
                     return new Game { Id = "custom", Name = Path.GetFileNameWithoutExtension(exe), Api = "DX12", Executable = exe, Proxy = "dxgi.dll" };
             }

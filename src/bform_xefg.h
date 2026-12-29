@@ -429,7 +429,7 @@ public:
                 xefg_swapchain_d3d12_init_params_t ip{};
                 ip.maxInterpolatedFrames = maxSupportedInterp_;
                 ip.initFlags = invertedDepth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : XEFG_SWAPCHAIN_INIT_FLAG_NONE;
-                ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+                ip.uiMode = preferredUiMode_.load(std::memory_order_relaxed);
 
                 if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
                     RealVendor::Scope rv(dev);
@@ -482,7 +482,7 @@ public:
                         ip.pApplicationSwapChain = rawSc3.Get();
                         ip.maxInterpolatedFrames = maxSupportedInterp_;
                         ip.initFlags = invertedDepth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : XEFG_SWAPCHAIN_INIT_FLAG_NONE;
-                        ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+                        ip.uiMode = preferredUiMode_.load(std::memory_order_relaxed);
 
                         if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
                             RealVendor::Scope rv(dev);
@@ -512,7 +512,7 @@ public:
                 xefg_swapchain_d3d12_init_params_t ip{};
                 ip.maxInterpolatedFrames = maxSupportedInterp_;
                 ip.initFlags = invertedDepth ? XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH : XEFG_SWAPCHAIN_INIT_FLAG_NONE;
-                ip.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+                ip.uiMode = preferredUiMode_.load(std::memory_order_relaxed);
 
                 if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
                     RealVendor::Scope rv(dev);
@@ -564,9 +564,23 @@ public:
         format_ = fmt;
         invertedDepth_ = invertedDepth;
         presentId_ = 0;
+        prevHadHudless_ = false;
+        prevHudlessValid_ = false;
+        initUiMode_ = preferredUiMode_.load(std::memory_order_relaxed);
+        uiHudTagOk_ = 0;
+        uiHudTagErr_ = 0;
+        uiHudTagLastErr_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        uiStateOk_ = 0;
+        uiStateErr_ = 0;
+        uiStateLastErr_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        uiStateLastWant_ = -1;
+        uiCompositionApplied_ = -1;
+        uiObsCalls_ = 0;
         lastFgResult_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
         lastFramesPresented_ = 1;
         periodFilter_.Reset();
+        EmitLog("XeFG-UI: init uiMode=%d hasSetUiState=%d",
+                (int)initUiMode_, fg_.setUiCompositionState ? 1 : 0);
 
         // Install internal Execute MinHook for NetworkPort + GPU Timing
         if (void* execAddr = XeFG::InternalExecuteAddress()) {
@@ -617,6 +631,7 @@ public:
             if (enabled_) {
                 fg_.setEnabled(fgCtx_, 0);
                 enabled_ = false;
+                uiCompositionApplied_ = -1;
                 EmitLog("XeFG: 已即时切换至 1x 原生直出");
             }
             status_.store(StatusCode::Bypassed1x, std::memory_order_relaxed);
@@ -637,12 +652,20 @@ public:
             const xefg_swapchain_result_t r = fg_.setEnabled(fgCtx_, 1);
             if (r == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                 enabled_ = true;
+                uiCompositionApplied_ = -1;
                 EmitLog("XeFG: 已开启官方补帧 (%ux)", curNumInterp_ + 1);
             } else {
                 EmitLog("XeFG: SetEnabled(1) 失败 (%d)", (int)r);
             }
         }
         status_.store(enabled_ ? StatusCode::Active : StatusCode::Bypassed1x, std::memory_order_relaxed);
+    }
+
+    void SetPreferredUiMode(xefg_swapchain_ui_mode_t mode) {
+        preferredUiMode_.store(mode, std::memory_order_relaxed);
+    }
+    xefg_swapchain_ui_mode_t PreferredUiMode() const {
+        return preferredUiMode_.load(std::memory_order_relaxed);
     }
 
     // Feeds XeLL markers + tags frame constants and resources before calling proxy sc3->Present().
@@ -672,10 +695,15 @@ public:
 
         if (fg_.setPresentId) fg_.setPresentId(fgCtx_, presentId_);
 
+        const bool hasHudlessNow = (hudlessColor != nullptr);
+        const bool hudlessToggled = prevHudlessValid_ && (hasHudlessNow != prevHadHudless_);
+        prevHadHudless_ = hasHudlessNow;
+        prevHudlessValid_ = true;
+
         xefg_swapchain_frame_constant_data_t fc{};
         fc.motionVectorScaleX = (std::isfinite(mvScaleX) && fabsf(mvScaleX) > 1e-6f) ? mvScaleX : 1.0f;
         fc.motionVectorScaleY = (std::isfinite(mvScaleY) && fabsf(mvScaleY) > 1e-6f) ? mvScaleY : 1.0f;
-        fc.resetHistory = discontinuity ? 1u : 0u;
+        fc.resetHistory = (discontinuity || hudlessToggled) ? 1u : 0u;
         fc.frameRenderTime = outMedianMs;
         if (fg_.tagFrameConstants) fg_.tagFrameConstants(fgCtx_, presentId_, &fc);
 
@@ -701,6 +729,10 @@ public:
                 rm.incomingState = mvState;
                 fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &rm);
             }
+            bool logNow = false;
+            xefg_swapchain_result_t curHudRc = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+            xefg_swapchain_result_t curUiRc = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+            const int wantUiState = hudlessColor ? 1 : 0;
             if (hudlessColor) {
                 xefg_swapchain_d3d12_resource_data_t rh{};
                 rh.type = XEFG_SWAPCHAIN_RES_HUDLESS_COLOR;
@@ -708,7 +740,13 @@ public:
                 rh.resourceSize = { width_, height_ };
                 rh.pResource = hudlessColor;
                 rh.incomingState = colorState;
-                fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &rh);
+                curHudRc = fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &rh);
+                if (curHudRc == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                    if (++uiHudTagOk_ == 1) logNow = true;
+                } else {
+                    if (++uiHudTagErr_ == 1 || curHudRc != uiHudTagLastErr_) logNow = true;
+                    uiHudTagLastErr_ = curHudRc;
+                }
 
                 if (uiTex) {
                     xefg_swapchain_d3d12_resource_data_t ru{};
@@ -719,10 +757,32 @@ public:
                     ru.incomingState = uiState;
                     fg_.tagFrameResource(fgCtx_, nullptr, presentId_, &ru);
                 }
-
-                if (fg_.setUiCompositionState) fg_.setUiCompositionState(fgCtx_, 1);
-            } else {
-                if (fg_.setUiCompositionState) fg_.setUiCompositionState(fgCtx_, 0);
+            }
+            // Only invoke xefgSwapChainSetUiCompositionState on state transition (cache only on SUCCESS; retry on failure;
+            // invalidated on Init, Shutdown, and ApplyRuntimeOptions FG disable/re-enable).
+            if (fg_.setUiCompositionState && wantUiState != uiCompositionApplied_) {
+                curUiRc = fg_.setUiCompositionState(
+                    fgCtx_,
+                    wantUiState ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED
+                                : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
+                if (curUiRc == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                    uiCompositionApplied_ = wantUiState;
+                    ++uiStateOk_;
+                    logNow = true;
+                } else {
+                    if (++uiStateErr_ == 1 || curUiRc != uiStateLastErr_) logNow = true;
+                    uiStateLastErr_ = curUiRc;
+                }
+            }
+            if (wantUiState != uiStateLastWant_) {
+                uiStateLastWant_ = wantUiState;
+                logNow = true;
+            }
+            if (++uiObsCalls_ == 1 || logNow || (uiObsCalls_ % 600) == 0) {
+                EmitLog("XeFG-UI: calls=%llu uiMode=%d want=%d applied=%d | tagHudless ok=%llu err=%llu rc=%d lastErr=%d | setUiState ok=%llu err=%llu rc=%d lastErr=%d",
+                        (unsigned long long)uiObsCalls_, (int)initUiMode_, wantUiState, uiCompositionApplied_,
+                        (unsigned long long)uiHudTagOk_, (unsigned long long)uiHudTagErr_, (int)curHudRc, (int)uiHudTagLastErr_,
+                        (unsigned long long)uiStateOk_, (unsigned long long)uiStateErr_, (int)curUiRc, (int)uiStateLastErr_);
             }
         }
     }
@@ -783,6 +843,17 @@ public:
         height_ = 0;
         format_ = DXGI_FORMAT_UNKNOWN;
         presentId_ = 0;
+        prevHadHudless_ = false;
+        prevHudlessValid_ = false;
+        uiHudTagOk_ = 0;
+        uiHudTagErr_ = 0;
+        uiHudTagLastErr_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        uiStateOk_ = 0;
+        uiStateErr_ = 0;
+        uiStateLastErr_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+        uiStateLastWant_ = -1;
+        uiCompositionApplied_ = -1;
+        uiObsCalls_ = 0;
         lastDebugLines_ = false;
         activeWmPath_ = WaveMatrix::Path::None;
         periodFilter_.Reset();
@@ -853,7 +924,7 @@ private:
         using PfnSetPresentId = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint32_t);
         using PfnTagConstants = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint32_t, const xefg_swapchain_frame_constant_data_t*);
         using PfnTagResource = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, ID3D12CommandList*, uint32_t, const xefg_swapchain_d3d12_resource_data_t*);
-        using PfnSetUiState = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, uint8_t);
+        using PfnSetUiState = decltype(&xefgSwapChainSetUiCompositionState);
         using PfnGetLastPresentStatus = xefg_swapchain_result_t(*)(xefg_swapchain_handle_t, xefg_swapchain_present_status_t*);
         using PfnSetLoggingCallback = xefg_swapchain_result_t(*)(
             xefg_swapchain_handle_t, xefg_swapchain_logging_level_t, xefg_swapchain_app_log_callback_t, void*);
@@ -1068,6 +1139,19 @@ private:
     uint32_t height_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     uint32_t presentId_ = 0;
+    bool prevHadHudless_ = false;
+    bool prevHudlessValid_ = false;
+    std::atomic<xefg_swapchain_ui_mode_t> preferredUiMode_{XEFG_SWAPCHAIN_UI_MODE_AUTO};
+    xefg_swapchain_ui_mode_t initUiMode_ = XEFG_SWAPCHAIN_UI_MODE_AUTO;
+    uint64_t uiHudTagOk_ = 0;
+    uint64_t uiHudTagErr_ = 0;
+    xefg_swapchain_result_t uiHudTagLastErr_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    uint64_t uiStateOk_ = 0;
+    uint64_t uiStateErr_ = 0;
+    xefg_swapchain_result_t uiStateLastErr_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
+    int uiStateLastWant_ = -1;
+    int uiCompositionApplied_ = -1;
+    uint64_t uiObsCalls_ = 0;
     uint32_t lastFramesPresented_ = 1;
     xefg_swapchain_result_t lastFgResult_ = XEFG_SWAPCHAIN_RESULT_SUCCESS;
     SourcePeriodFilter periodFilter_;

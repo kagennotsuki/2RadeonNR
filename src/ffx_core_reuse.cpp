@@ -14,6 +14,7 @@
 
 #include <windows.h>
 #include "nr_r3_trace.h"
+#include "nr_hud_capture.h"
 #include <dxgi1_6.h>
 #include <dxcore.h>
 #include <d3d12.h>
@@ -49,6 +50,7 @@
 #include "b_ui_trace.h"
 #include "bform_xefg.h"
 #include "bform_hud.h"
+#include "nr_hudfix_d3d12.h"
 #include "nr_hotkeys.h"
 #include "nr_input_capture.h"
 #include "nr_d3d12_direct_state.h"
@@ -603,6 +605,7 @@ static const UINT kSrvDepCur    = kSrvCount4 + 6u;   // current frame depth SRV
 static const UINT kSrvDepPacked = kSrvCount4 + 7u;   // packed depth (kNetW x kNetH R32F) UAV
 static const UINT kSrvA2Dep     = kSrvCount4 + 8u;   // dedicated A2 depth scratch UAV
 static const UINT kSrvRrGuides  = kSrvA2Dep + 1u;     // four descriptors per Present command list
+static const UINT kSrvBbHudBase = kSrvRrGuides + 3u * 4u; // 3 dedicated Hudless SRV slots (1 per C4 ai, never clobbering C4BbSrcSlot)
 #include <memory>
 #include "adapter_frame_desc.h"
 #include "nr_c4_color_reuse.h"
@@ -1361,10 +1364,13 @@ static void BformToggleXeFgHotkey(int vk) {
 }
 static int  g_upSlot = 0;
 static ComPtr<ID3D12Resource> g_upBufW;
-static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot = 0);   // ★ v4fix2：返回是否"真的解出了有效新帧"
+static DXGI_FORMAT BformCompFormat();
+static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot = 0, bool* outHudlessOk = nullptr);   // ★ v4fix2：返回是否"真的解出了有效新帧"
+static bool BformEnsureHudlessComp(ID3D12Device* dev, int slot);
 static bool BformBEnsureDS(ID3D12Device* dev);
 static bool BformBDownsample(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst1080,
-                            D3D12_RESOURCE_STATES dstState, bool rawUpstreamHdr = false);
+                            D3D12_RESOURCE_STATES dstState, bool rawUpstreamHdr = false,
+                            ID3D12Resource* srcColorOverride = nullptr);
 // ★ 2026-10-31 N2：把槽位解出的 MV（g_bTexM[bSlot]，普通纹理）拷进共享纹理 W.vel（核心要 import 到 Vulkan）
 //   curDst = velDst 当前所处的状态（由调用方跟踪，核心 eval 之后它会停在 SRV 态）
 static bool BformSlotMvToShared(ID3D12GraphicsCommandList* cl, ID3D12Resource* velDst,
@@ -1377,11 +1383,41 @@ static int  g_bformStage = 6;   // 1..5：只开到第 N 步
 static bool g_diagSkipNgxEval = false; // 离线分阶段排查 T3 用：保留解码/下采样，仅跳过 NR 推理（默认关闭）
 static int  g_diagForceFifo = -1;      // 离线 T7 取帧策略对照用：-1 默认，0 强制最新帧优先，1 强制 FIFO
 static bool BformBEnsureComp(ID3D12Device* dev);
-static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot = 0, bool rawUpstreamHdr = false);
-static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot = 0);
+static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot = 0,
+                          bool rawUpstreamHdr = false, ID3D12Resource* srcColorOverride = nullptr);
+static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot = 0, ID3D12Resource* srcColorOverride = nullptr);
 static bool BformBEnsureUp(ID3D12Device* dev);
 static UINT g_diagCnt = 1;
-static ComPtr<ID3D12Resource> g_bUp4k[kBCompSlots], g_bTexC, g_bTexM[kBCompSlots], g_bTexD[kBCompSlots];
+static ComPtr<ID3D12Resource> g_bUp4k[kBCompSlots], g_bTexC, g_bTexHudless, g_bTexM[kBCompSlots], g_bTexD[kBCompSlots];
+static ComPtr<ID3D12Resource> g_bCompWithHud[kBCompSlots];
+static TwoRadeonHudFix::Engine g_hudFixEngine;
+static std::atomic<int>   g_hudProtectMode{0};        // 0=Off, 1=NativeOnly, 2=Auto
+static std::atomic<bool>  g_hudProtectShowMask{false};
+static std::atomic<float> g_hudProtectLimitPct{25.0f};
+static std::atomic<float> g_hudProtectEpsilon{0.008f};
+static std::atomic<int>   g_hudProtectSource{0};      // TwoRadeonHudFix::ActiveSource
+static ComPtr<ID3D12Heap>     g_upHudHeap, g_upHudHeapW;
+static ComPtr<ID3D12Resource> g_upHudBuf, g_upHudBufW;
+static UINT64 g_upHudSlotBytes = 0;
+static std::mutex g_bbHudlessMtx;
+static ID3D12Resource* g_bbHudlessPendingTex = nullptr;
+static unsigned g_bbHudlessPendingTag = 0;
+static ID3D12Resource* g_bbPairedHudlessTex = nullptr; // guarded by g_c4Lock, paired with g_bbTex by frameTag
+
+extern "C" int AmdNrGetHudProtectMode() {
+    return g_hudProtectMode.load(std::memory_order_relaxed);
+}
+extern "C" float AmdNrGetHudProtectLimitPct() {
+    return g_hudProtectLimitPct.load(std::memory_order_relaxed);
+}
+extern "C" void AmdNrSetHudProtectSource(int src) {
+    g_hudProtectSource.store(src, std::memory_order_relaxed);
+}
+extern "C" void AmdNrHudlessHandoff(void* tex, unsigned frameTag) {
+    std::lock_guard<std::mutex> lk(g_bbHudlessMtx);
+    g_bbHudlessPendingTex = reinterpret_cast<ID3D12Resource*>(tex);
+    g_bbHudlessPendingTag = tex ? frameTag : 0u;
+}
 static void BformDiagEnqueue(Worker& W, ID3D12Resource* ans, int slot = 0, bool upWritten = true);   // 五源同块对照（挂 worker 自己的 list）
 static void BformDiagReadback(Worker& W);   // 回读 + 打一行数字
 static bool BformBUpscale(ID3D12GraphicsCommandList* cl, int slot = 0);
@@ -1428,6 +1464,8 @@ struct R28Slot {
     std::atomic<UINT64> leaseRv; // B worker 本轮 W.fv+1；B 的拷贝完成 = W.fe >= leaseRv
     UINT    mvOk;            // 块4：MV 段与 T 同帧 = 1；块2/3 恒为 0
     UINT    depOk;           // 深度段与 T 同帧 = 1
+    UINT    hudlessOk;       // HUD 保护：本槽带有效无游戏 HUD 底图 = 1
+    UINT    uiOk;            // HUD 保护：本槽带独立 UI 纹理 = 1（预留）
     std::atomic<INT64> pubQpc; // 主卡封槽（真实游戏出帧）QPC 时间戳，供 XeFG PhaseClock 准确跟踪原生帧率
     AdapterFloat2 guideMvScale;
 };
@@ -1907,6 +1945,7 @@ static int R28Claim(int frame, LONG* colwGate) {
         const LONG want = R28MakeGate(ep16, newGen, R_RESV);
         if (InterlockedCompareExchange(&g_r28[i].gate, want, gate) != gate) return false;
         g_r28[i].T = frame; g_r28[i].fvColor = 0; g_r28[i].leaseRv = 0; g_r28[i].mvOk = 0; g_r28[i].depOk = 0;
+        g_r28[i].hudlessOk = 0; g_r28[i].uiOk = 0;
         InterlockedExchange(&g_r28LastPubT, (LONG)frame);
         *colwGate = R28MakeGate(ep16, newGen, R_COLW);
         InterlockedExchange(&g_r28[i].gate, *colwGate);
@@ -2110,6 +2149,7 @@ struct BCompStamp {
     int hdrMode = 0;
     bool mvOk = false;
     bool depOk = false;
+    bool hasGameHudless = false;
     UINT depW = 0, depH = 0;
     UINT mvW = 0, mvH = 0;
 };
@@ -2399,6 +2439,7 @@ static ID3D12Resource* RecordDetailStability(Worker& W, ID3D12Resource* input, I
     return W.detOut.Get();
 }
 
+static std::atomic<bool> g_guidelessActive{false};
 static void QueueWorkerFrame(int frame, int slot) {
     std::lock_guard<std::mutex> lock(g_worker.m);
     if (g_worker.pauseReq || g_netRebuilding.load() || g_hardFail) return;
@@ -2410,6 +2451,7 @@ static void QueueWorkerFrame(int frame, int slot) {
 }
 
 static void WorkerMain() {
+    nr::hudcap::WorkerScope excludeFromGameCapture;
     Worker& W = g_worker;
     int lastCompSlot = kBCompSlots - 1;
     NrInputCapture::Recorder inputCapture(std::filesystem::path(ModuleDir()) / "dlssnr-amd-capture", Log);
@@ -2627,12 +2669,17 @@ static void WorkerMain() {
             static bool s_lastNrBypass = false;
             if (s_lastNrBypass && !nrBypass) W.forceHistoryReset = true;
             s_lastNrBypass = nrBypass;
-            decOk = BformBDecode(W.cl.Get(), decSlot, bSlot);
+            const bool hudProtectOn = g_hudProtectMode.load(std::memory_order_relaxed) != 0;
+            bool bHudlessOk = false;
+            decOk = BformBDecode(W.cl.Get(), decSlot, bSlot, &bHudlessOk);
+            if (!hudProtectOn) bHudlessOk = false;
+            const bool dx11Alpha = bHudlessOk && (g_r28[decSlot].uiOk != 0);
             if (decOk) g_hudInFps.Tick();
-            if (!nrBypass && decOk && g_bTexC) {
+            ID3D12Resource* nrColorSrc = (bHudlessOk && g_bTexHudless) ? g_bTexHudless.Get() : g_bTexC.Get();
+            if (!nrBypass && decOk && nrColorSrc) {
                 ID3D12Resource* bDsDst = bUsePqNgx ? W.colorPq.Get() : (bUseFp16 ? W.colorFp16.Get() : W.color.Get());
                 D3D12_RESOURCE_STATES& bDsState = bUsePqNgx ? W.ngxColPqState : (bUseFp16 ? W.ngxColFp16State : W.ngxColState);
-                if (BformBDownsample(W.cl.Get(), bDsDst, bDsState, bRawUpstreamHdr)) {
+                if (BformBDownsample(W.cl.Get(), bDsDst, bDsState, bRawUpstreamHdr, nrColorSrc)) {
                     bDsState = D3D12_RESOURCE_STATE_COMMON;
                     bPrep = true;
                 }
@@ -3401,16 +3448,18 @@ static void WorkerMain() {
                         break;
                     }
                     bool recorded = false;
+                    ID3D12Resource* composeBaseColor = (bHudlessOk && g_bTexHudless) ? g_bTexHudless.Get() : g_bTexC.Get();
                     if (nrBypass) {
-                        recorded = BformBDirectCopyToComp(W.cl.Get(), slot);
+                        recorded = BformBDirectCopyToComp(W.cl.Get(), slot, composeBaseColor);
                     } else {
                         ID3D12Resource* bAnsTex = fastPostOk ? g_fastEngine.FastOutTex() : po;
                         const D3D12_RESOURCE_STATES bAnsRestState = fastPostOk ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                         Barrier(W.cl.Get(), bAnsTex, bAnsRestState, D3D12_RESOURCE_STATE_COMMON);
-                        recorded = BformBCompose(W.cl.Get(), bAnsTex, slot, bRawUpstreamHdr && upstreamProcessing);
+                        recorded = BformBCompose(W.cl.Get(), bAnsTex, slot, bRawUpstreamHdr && upstreamProcessing, composeBaseColor);
                         if (recorded) BformDiagEnqueue(W, bAnsTex, slot, false);
                         Barrier(W.cl.Get(), bAnsTex, D3D12_RESOURCE_STATE_COMMON, bAnsRestState);
                     }
+                    bool hudComposed = false;
                     if (recorded) {
                         if (ID3D12Resource* cfTarget = BformPresentSrc(slot, direct4k)) {
                             const int bOutHdr = g_bOutHdrMode.load(std::memory_order_relaxed);
@@ -3420,6 +3469,34 @@ static void WorkerMain() {
                                                D3D12_RESOURCE_STATE_COMMON, slot,
                                                (int)g_bHdrMode, bOutHdr, cfPeakNits, true,
                                                cfDepth, D3D12_RESOURCE_STATE_COMMON, -1);
+                            if (bHudlessOk && g_bTexC && g_bTexHudless && BformEnsureHudlessComp(W.dev.Get(), slot)) {
+                                const D3D12_RESOURCE_DESC cfDesc = cfTarget->GetDesc();
+                                TwoRadeonHudFix::Params hp{};
+                                hp.hudMode  = dx11Alpha ? 1u : 2u;
+                                hp.showMask = g_hudProtectShowMask.load(std::memory_order_relaxed) ? 1u : 0u;
+                                hp.residual = 1u;
+                                hp.epsilon  = g_hudProtectEpsilon.load(std::memory_order_relaxed);
+                                hp.limitPct = g_hudProtectLimitPct.load(std::memory_order_relaxed);
+                                hudComposed = g_hudFixEngine.Apply(
+                                    W.dev.Get(), W.cl.Get(),
+                                    g_bTexC.Get(), g_bTexHudless.Get(), cfTarget, dx11Alpha ? g_bTexHudless.Get() : nullptr,
+                                    g_bCompWithHud[slot].Get(), cfDesc.Format,
+                                    static_cast<uint32_t>(cfDesc.Width), cfDesc.Height,
+                                    hp, static_cast<uint32_t>(slot),
+                                    D3D12_RESOURCE_STATE_COMMON);
+                                static bool s_loggedDx11Alpha = false;
+                                if (dx11Alpha && !s_loggedDx11Alpha) {
+                                    Log("DX11 HUD alpha compose ok=%d slot=%d showMask=%u", int(hudComposed), slot, hp.showMask);
+                                    s_loggedDx11Alpha = hudComposed;
+                                }
+                                static bool s_loggedHudApply = false;
+                                if (!s_loggedHudApply) {
+                                    s_loggedHudApply = true;
+                                    Log("BFORM-HUD: 副卡 hudfix.comp 首次执行 %s (slot=%d %ux%u fmt=%d showMask=%u)",
+                                        hudComposed ? "成功" : "失败", slot,
+                                        (unsigned)cfDesc.Width, (unsigned)cfDesc.Height, (int)cfDesc.Format, hp.showMask);
+                                }
+                            }
                         }
                     }
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
@@ -3470,6 +3547,7 @@ static void WorkerMain() {
                         stamp.hdrMode = g_bOutHdrMode.load(std::memory_order_relaxed);
                         stamp.mvOk = bMvOk;
                         stamp.depOk = bDepOk;
+                        stamp.hasGameHudless = hudComposed;
                         lastCompSlot = slot;
                         if (g_bformOn && g_bformStage >= 6 && g_bpReady &&
                             UiGateAllowsNr() && uiEpoch == BformUiEpoch() &&
@@ -5606,13 +5684,15 @@ static int BformResolveInputHdrMode() {
     return 0;
 }
 
+extern "C" bool AmdNrHudInputIsPq() {
+    return BformResolveInputHdrMode()==2;
+}
+
 static bool BformInit(ID3D12Device* dev, ID3D12Resource* color, ID3D12Resource* mv, ID3D12Resource* dep) {
-    if (g_mvPackReady && g_mvPacked) mv = g_mvPacked.Get();   // 传的是打包后的 1080p MV
-    if (g_depthPackReady && g_depthPacked) dep = g_depthPacked.Get(); // 传的是打包后的 1080p R32F 深度
-    if (!color || !mv || !dep) { Log("BFORM: 缺输入纹理，跳过初始化"); return false; }
+    if (mv && g_mvPackReady && g_mvPacked) mv = g_mvPacked.Get();       // 传的是打包后的 1080p MV
+    if (dep && g_depthPackReady && g_depthPacked) dep = g_depthPacked.Get(); // 传的是打包后的 1080p R32F 深度
+    if (!color) { Log("BFORM: 缺颜色纹理，跳过初始化"); return false; }
     D3D12_RESOURCE_DESC cd = color->GetDesc();
-    D3D12_RESOURCE_DESC md = mv->GetDesc();
-    D3D12_RESOURCE_DESC dd = dep->GetDesc();
 
     g_bHdrMode = BformResolveInputHdrMode();
     g_upW = (UINT)cd.Width; g_upH = cd.Height; g_upFmtC = cd.Format;
@@ -5621,19 +5701,30 @@ static bool BformInit(ID3D12Device* dev, ID3D12Resource* color, ID3D12Resource* 
         D3D12_RESOURCE_DESC od = g_outpRes->GetDesc();
         g_upW = (UINT)od.Width; g_upH = od.Height;
         g_upFmtC = (g_bHdrMode != 0) ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-        Log("BFORM: B4K+C4 模式 → 底图 %ux%u（%s，hdrMode=%d）",
-            g_upW, g_upH, (g_bHdrMode != 0) ? "HDR 10bit PQ" : "8bit", (int)g_bHdrMode);
+        Log("BFORM: B4K+C4 模式 → 底图 %ux%u（%s，hdrMode=%d%s）",
+            g_upW, g_upH, (g_bHdrMode != 0) ? "HDR 10bit PQ" : "8bit", (int)g_bHdrMode,
+            (!mv && !dep) ? "，无超分 Guide-less" : "");
     }
-    g_upMw = (UINT)md.Width; g_upMh = md.Height; g_upFmtM = md.Format;
-    g_upDw = (UINT)dd.Width; g_upDh = dd.Height; g_upFmtD = dd.Format;
+    if (mv) {
+        D3D12_RESOURCE_DESC md = mv->GetDesc();
+        g_upMw = (UINT)md.Width; g_upMh = md.Height; g_upFmtM = md.Format;
+    } else {
+        g_upMw = 0; g_upMh = 0; g_upFmtM = DXGI_FORMAT_UNKNOWN;
+    }
+    if (dep) {
+        D3D12_RESOURCE_DESC dd = dep->GetDesc();
+        g_upDw = (UINT)dd.Width; g_upDh = dd.Height; g_upFmtD = dd.Format;
+    } else {
+        g_upDw = 0; g_upDh = 0; g_upFmtD = DXGI_FORMAT_UNKNOWN;
+    }
 
     // 逐路检查"能不能用 PlacedFootprint 拷进 buffer"；不能就整路跳过（不发非法调用）
     UINT bppC = FmtBytesCopyable(g_upFmtC);
-    UINT bppM = FmtBytesCopyable(g_upFmtM);
-    UINT bppD = FmtBytesCopyable(g_upFmtD);
+    UINT bppM = g_upMw ? FmtBytesCopyable(g_upFmtM) : 0;
+    UINT bppD = g_upDw ? FmtBytesCopyable(g_upFmtD) : 0;
     if (!bppC) { Log("BFORM: 颜色格式 %d 不可拷，B 形态不可用", (int)g_upFmtC); return false; }
-    if (!bppM) { Log("BFORM: MV 格式 %d 不可拷 → 跳过 MV 这一路", (int)g_upFmtM); g_upMw = g_upMh = 0; }
-    if (!bppD) { Log("BFORM: 深度格式 %d 不可拷（typeless/深度）→ 跳过深度这一路", (int)g_upFmtD); g_upDw = g_upDh = 0; }
+    if (g_upMw && !bppM) { Log("BFORM: MV 格式 %d 不可拷 → 跳过 MV 这一路", (int)g_upFmtM); g_upMw = g_upMh = 0; }
+    if (g_upDw && !bppD) { Log("BFORM: 深度格式 %d 不可拷（typeless/深度）→ 跳过深度这一路", (int)g_upFmtD); g_upDw = g_upDh = 0; }
 
     g_upPitchC = UpPitch(g_upW, bppC);
     g_upPitchM = g_upMw ? UpPitch(g_upMw, bppM) : 0;
@@ -5690,7 +5781,9 @@ static bool BformBEnsure(ID3D12Device* dev) {
     };
     if (!mk(g_upW, g_upH, g_upFmtC, g_bTexC, "色", D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return false;
     for (int i = 0; i < kBCompSlots; ++i) {
-        if (!mk(g_upMw, g_upMh, g_upFmtM, g_bTexM[i], "MV")) return false;
+        if (g_upMw && g_upMh) {
+            if (!mk(g_upMw, g_upMh, g_upFmtM, g_bTexM[i], "MV")) return false;
+        }
         if (g_upDw && g_upDh) {
             if (!mk(g_upDw, g_upDh, g_upFmtD, g_bTexD[i], "深度")) return false;
         }
@@ -5720,9 +5813,65 @@ static void BformPublishDecodeIdentity(int slot) {
     InterlockedIncrement(&g_bDecSeq);
 }
 
-// 记在 B 的命令列表上：共享 buffer 当前槽 → 三张本地纹理
+static bool BformEnsureHudlessXfer() {
+    if (g_upHudBuf && g_upHudBufW && g_upHudSlotBytes > 0) return true;
+    if (!g_bformReady || !g_upW || !g_upH || !g_upPitchC) return false;
+    UINT64 slotBytes = (UINT64)g_upPitchC * g_upH;
+    slotBytes = (slotBytes + 65535ull) & ~65535ull;
+    if(g_bHdrMode==2) Log("HUD-HDR10: allocate cross-adapter input pitch=%u slots=%d",g_upPitchC,K);
+    if (!MakeXBuf(slotBytes * (UINT64)K, "B形态Hudless输入(K槽)", g_upHudHeap, g_upHudBuf, g_upHudHeapW, g_upHudBufW)) {
+        Log("BFORM-HUD: 建跨卡 Hudless buffer 失败");
+        return false;
+    }
+    g_upHudSlotBytes = slotBytes;
+    Log("BFORM-HUD: 跨卡 Hudless 缓冲就绪 %ux%u fmt=%d pitch=%u (%.1f MB × %d)",
+        g_upW, g_upH, (int)g_upFmtC, g_upPitchC, (double)slotBytes / (1024.0 * 1024.0), (int)K);
+    return true;
+}
+
+static bool BformEnsureHudlessTex(ID3D12Device* dev) {
+    if (g_bTexHudless) return true;
+    if (!dev || !g_bformReady || !g_upW || !g_upH) return false;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = g_upW; td.Height = g_upH;
+    td.DepthOrArraySize = 1; td.MipLevels = 1;
+    td.Format = g_upFmtC; td.SampleDesc.Count = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_bTexHudless));
+    if (FAILED(hr)) { Log("BFORM-HUD: 建 B 侧 Hudless 纹理失败 0x%08X", (unsigned)hr); return false; }
+    return true;
+}
+
+static bool BformEnsureHudlessComp(ID3D12Device* dev, int slot) {
+    if (slot < 0 || slot >= kBCompSlots || !dev || !g_upW || !g_upH) return false;
+    const DXGI_FORMAT fmt = BformCompFormat();
+    if (g_bCompWithHud[slot]) {
+        const auto d = g_bCompWithHud[slot]->GetDesc();
+        if (d.Width == g_upW && d.Height == g_upH && d.Format == fmt) return true;
+        g_bCompWithHud[slot].Reset();
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = g_upW; td.Height = g_upH;
+    td.DepthOrArraySize = 1; td.MipLevels = 1;
+    td.Format = fmt; td.SampleDesc.Count = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_bCompWithHud[slot]));
+    if (FAILED(hr)) { Log("BFORM-HUD: 建 B 侧 WithHud 输出纹理失败 0x%08X", (unsigned)hr); return false; }
+    return true;
+}
+
+// 记在 B 的命令列表上：共享 buffer 当前槽 → 三张本地纹理（+ 可选 Hudless）
 // ★ v4fix2：返回 bool（false = 本轮没有解出有效新帧：未开启 / 未就绪 / 令牌不匹配 / 资源失败）。
-static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot) {
+static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot, bool* outHudlessOk) {
+    if (outHudlessOk) *outHudlessOk = false;
     if (!g_bformOn || !g_bformReady || !cl || !g_upBufW || bSlot < 0 || bSlot >= kBCompSlots) return false;
     // 消费端令牌三字段校验（epoch + attempt + frame 下限），不匹配则本槽不消费。
     if (!UiTokenValid(slot)) {
@@ -5773,6 +5922,31 @@ static bool BformBDecode(ID3D12GraphicsCommandList* cl, int slot, int bSlot) {
     if (g_upDw && g_upDh && g_bTexD[bSlot])
         one(g_bTexD[bSlot].Get(), g_upFmtD, g_upDw, g_upDh, g_upPitchD, g_upOffD);
     Barrier(cl, g_upBufW.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+    if (outHudlessOk && g_hudProtectMode.load(std::memory_order_relaxed) != 0 &&
+        slot >= 0 && slot < K && g_r28[slot].hudlessOk && g_upHudBufW && g_upHudSlotBytes > 0 &&
+        BformEnsureHudlessTex(g_worker.dev.Get())) {
+        const UINT64 hudBase = (UINT64)slot * g_upHudSlotBytes;
+        Barrier(cl, g_upHudBufW.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(cl, g_bTexHudless.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION d{};
+        d.pResource = g_bTexHudless.Get();
+        d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        d.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION s{};
+        s.pResource = g_upHudBufW.Get();
+        s.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        s.PlacedFootprint.Offset = hudBase;
+        s.PlacedFootprint.Footprint.Format = g_upFmtC;
+        s.PlacedFootprint.Footprint.Width = g_upW;
+        s.PlacedFootprint.Footprint.Height = g_upH;
+        s.PlacedFootprint.Footprint.Depth = 1;
+        s.PlacedFootprint.Footprint.RowPitch = g_upPitchC;
+        cl->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+        Barrier(cl, g_bTexHudless.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(cl, g_upHudBufW.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        *outHudlessOk = true;
+    }
 
     // ★ v4fix2：拷贝命令都排进 list 之后登记本轮身份 → 供出画闸门判定"这一次 Present 是不是新帧"
     BformPublishDecodeIdentity(slot);
@@ -6016,13 +6190,15 @@ static bool BformBEnsureDS(ID3D12Device* dev) {
     return true;
 }
 
-// B 侧：收到的 pColor → 1080p → 写进 NR 的输入纹理
+// B 侧：收到的 pColor（或 Hudless）→ 1080p → 写进 NR 的输入纹理
 static bool BformBDownsample(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst1080,
-                            D3D12_RESOURCE_STATES dstState, bool rawUpstreamHdr) {
+                            D3D12_RESOURCE_STATES dstState, bool rawUpstreamHdr,
+                            ID3D12Resource* srcColorOverride) {
     const bool usePqTarget = rawUpstreamHdr && g_bHdrMode == 2 && g_bDs1080Pq != nullptr;
     ID3D12Resource* dsTex = usePqTarget ? g_bDs1080Pq.Get() : g_bDs1080.Get();
-    if (!g_bDsReady || !g_bTexC || !dst1080 || !dsTex) return false;
-    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* srcTex = srcColorOverride ? srcColorOverride : g_bTexC.Get();
+    if (!g_bDsReady || !srcTex || !dst1080 || !dsTex) return false;
+    Barrier(cl, srcTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, dsTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     cl->SetComputeRootSignature(g_bDsRs.Get());
     cl->SetPipelineState(g_bDsPso.Get());
@@ -6045,7 +6221,7 @@ static bool BformBDownsample(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst1
         };
         const DXGI_FORMAT dsFmt = usePqTarget ? DXGI_FORMAT_R10G10B10A2_UNORM
             : ((g_bHdrMode != 0) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
-        mkS(g_bTexC.Get(), g_upFmtC, 0);
+        mkS(srcTex, g_upFmtC, 0);
         mkU(dsTex, dsFmt, 1);
         ID3D12DescriptorHeap* hs[] = { g_bAuxHeap.Get() };
         cl->SetDescriptorHeaps(1, hs);
@@ -6075,7 +6251,7 @@ static bool BformBDownsample(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst1
     cl->CopyResource(dst1080, dsTex);
     Barrier(cl, dst1080, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     Barrier(cl, dsTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, srcTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     static int c = 0;
     if ((c++ % 300) == 0) Log("BFORM-B: 已本地降采样 %d 次", c);
     return true;
@@ -6409,11 +6585,15 @@ static bool BformBEnsureComp(ID3D12Device* dev) {
     return true;
 }
 
-// 在 B 的列表上：合成 pColor + 残差 → g_bComp
-static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot, bool rawUpstreamHdr) {
+// 在 B 的列表上：合成 pColor（或 Hudless）+ 残差 → g_bComp
+static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex, int slot,
+                          bool rawUpstreamHdr, ID3D12Resource* srcColorOverride) {
     const bool usePqFed = rawUpstreamHdr && g_bHdrMode == 2 && g_bDs1080Pq != nullptr;
     ID3D12Resource* fedTex = usePqFed ? g_bDs1080Pq.Get() : g_bDs1080.Get();
-    if (!g_bCompReady || !ansTex || !g_bTexC || slot < 0 || slot >= kBCompSlots || !g_bTexM[slot] || !fedTex) return false;
+    ID3D12Resource* srcTex = srcColorOverride ? srcColorOverride : g_bTexC.Get();
+    if (!g_bCompReady || !ansTex || !srcTex || slot < 0 || slot >= kBCompSlots || !fedTex) return false;
+    auto* motion = g_bTexM[slot].Get();
+    if (!motion && !g_guidelessActive.load(std::memory_order_acquire)) return false;
     BtTrace("COMPOSE_RECORD", g_tlFrame, "compose",
             "iter=%ld dst=0x%llx input=0x%llx list=0x%llx slot=%d",
             g_tlIter, BtPtr(g_bComp[slot].Get()), BtPtr(ansTex), BtPtr(cl), slot);
@@ -6448,15 +6628,16 @@ static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex,
         sd.Texture2D.MipLevels = 1;
         g_worker.dev->CreateShaderResourceView(r, &sd, cpu(i));
     };
-    mksrv(g_bTexC.Get(), g_upFmtC, 0);
-    mksrv(g_bTexC.Get(), g_upFmtC, 1);          // 占位
-    mksrv(g_bTexM[slot].Get(), g_upFmtM, 2);
+    mksrv(srcTex, g_upFmtC, 0);
+    mksrv(srcTex, g_upFmtC, 1);          // 占位
+    // A typed null SRV returns zero motion for guide-less composition.
+    mksrv(motion, motion ? g_upFmtM : DXGI_FORMAT_R16G16_FLOAT, 2);
     mksrv(fedTex, netFmt, 3);
     mksrv(ansTex, ansFmt, 4);
-    mksrv(g_bTexC.Get(), g_upFmtC, 5);          // 占位
+    mksrv(srcTex, g_upFmtC, 5);          // 占位
 
-    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Barrier(cl, g_bTexM[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Barrier(cl, srcTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (motion) Barrier(cl, motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, fedTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, ansTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -6506,23 +6687,24 @@ static bool BformBCompose(ID3D12GraphicsCommandList* cl, ID3D12Resource* ansTex,
     Barrier(cl, g_bState.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     Barrier(cl, fedTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     Barrier(cl, ansTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(cl, g_bTexM[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    if (motion) Barrier(cl, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, srcTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 
     if ((g_bCompCnt++ % 300) == 0) Log("BFORM-B: 已合成第 %u 次（%ux%u）", g_bCompCnt, g_upW, g_upH);
     return true;
 }
 
-// NR 环节直通：跳过副卡网络推理，直接把解码后的原画 g_bTexC 拷贝/转换到 g_bComp[slot] 供后续 XeFG/Present 使用。
-static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot) {
-    if (!g_bCompReady || !g_bTexC || slot < 0 || slot >= kBCompSlots || !g_bComp[slot]) return false;
+// NR 环节直通：跳过副卡网络推理，直接把解码后的原画拷贝/转换到 g_bComp[slot] 供后续 XeFG/Present 使用。
+static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot, ID3D12Resource* srcColorOverride) {
+    ID3D12Resource* srcTex = srcColorOverride ? srcColorOverride : g_bTexC.Get();
+    if (!g_bCompReady || !srcTex || slot < 0 || slot >= kBCompSlots || !g_bComp[slot]) return false;
     const DXGI_FORMAT compFmt = BformCompFormat();
     if (g_upFmtC == compFmt) {
-        Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(cl, srcTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        cl->CopyResource(g_bComp[slot].Get(), g_bTexC.Get());
+        cl->CopyResource(g_bComp[slot].Get(), srcTex);
         Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-        Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        Barrier(cl, srcTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         return true;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE c = g_bHeap->GetCPUDescriptorHandleForHeapStart();
@@ -6535,13 +6717,13 @@ static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot) {
         sd.Texture2D.MipLevels = 1;
         g_worker.dev->CreateShaderResourceView(r, &sd, cpu(i));
     };
-    mksrv(g_bTexC.Get(), g_upFmtC, 0);
-    mksrv(g_bTexC.Get(), g_upFmtC, 1);
-    mksrv(g_bTexM[slot] ? g_bTexM[slot].Get() : g_bTexC.Get(), g_bTexM[slot] ? g_upFmtM : g_upFmtC, 2);
-    mksrv(g_bTexC.Get(), g_upFmtC, 3);
-    mksrv(g_bTexC.Get(), g_upFmtC, 4);
-    mksrv(g_bTexC.Get(), g_upFmtC, 5);
-    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    mksrv(srcTex, g_upFmtC, 0);
+    mksrv(srcTex, g_upFmtC, 1);
+    mksrv(g_bTexM[slot] ? g_bTexM[slot].Get() : srcTex, g_bTexM[slot] ? g_upFmtM : g_upFmtC, 2);
+    mksrv(srcTex, g_upFmtC, 3);
+    mksrv(srcTex, g_upFmtC, 4);
+    mksrv(srcTex, g_upFmtC, 5);
+    Barrier(cl, srcTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Barrier(cl, g_bState.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12DescriptorHeap* hs[] = { g_bHeap.Get() };
@@ -6564,7 +6746,7 @@ static bool BformBDirectCopyToComp(ID3D12GraphicsCommandList* cl, int slot) {
     cl->Dispatch((g_upW + 7) / 8, (g_upH + 7) / 8, 1);
     Barrier(cl, g_bComp[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     Barrier(cl, g_bState.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(cl, g_bTexC.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+    Barrier(cl, srcTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     return true;
 }
 
@@ -7014,6 +7196,7 @@ static LRESULT CALLBACK BformOverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
 }
 
 static DWORD WINAPI BformOverlayThreadProc(LPVOID) {
+    nr::hudcap::WorkerScope excludeFromGameCapture;
     static const wchar_t* kCls = L"TwoRadeonNrHwndOverlay";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -7194,14 +7377,15 @@ static bool BformResetWorkerResources() {
     g_bpFv = 0; g_bpAi = 0; g_bpBufCount = 2;
     g_bpFmt = DXGI_FORMAT_UNKNOWN;
     g_bOutHdrMode.store(0, std::memory_order_relaxed);
-    g_bTexReady = false; g_bTexC.Reset();
+    g_bTexReady = false; g_bTexC.Reset(); g_bTexHudless.Reset();
     for (int i = 0; i < kBCompSlots; ++i) { g_bTexM[i].Reset(); g_bTexD[i].Reset(); }
     g_bDsReady = false; g_bDs1080.Reset(); g_bDs1080Pq.Reset();
     g_bCompReady = false;
     for (int i = 0; i < kBCompSlots; ++i) {
-        g_bComp[i].Reset(); g_bCompStamp[i] = {}; g_bUp4k[i].Reset();
+        g_bComp[i].Reset(); g_bCompWithHud[i].Reset(); g_bCompStamp[i] = {}; g_bUp4k[i].Reset();
         g_bSlotPin[i].store(0, std::memory_order_relaxed);
     }
+    g_hudFixEngine.Shutdown();
     g_bState.Reset(); g_bCompFailNgx = false;
     g_bBlackRestore.blockMean.Reset(); g_bBlackRestoreBindings = {};
     g_bUpReady = false;
@@ -7627,6 +7811,7 @@ struct BformXeFgTagInfo {
     int64_t srcArrivalQpc = 0;
     ID3D12Resource* depth = nullptr;
     ID3D12Resource* mv = nullptr;
+    ID3D12Resource* gameHudless = nullptr;
     float mvScaleX = 1.0f;
     float mvScaleY = 1.0f;
     int64_t presentStartQpc = 0;
@@ -7803,7 +7988,9 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
         if (officialFgOn && fgTag && fgTag->depth && fgTag->mv) {
             const D3D12_RESOURCE_DESC dd = fgTag->depth->GetDesc();
             const D3D12_RESOURCE_DESC md = fgTag->mv->GetDesc();
-            ID3D12Resource* hudless = (hasUiOverlay || hudDrawn) ? src : nullptr;
+            ID3D12Resource* hudless = fgTag->gameHudless
+                ? fgTag->gameHudless
+                : ((hasUiOverlay || hudDrawn) ? src : nullptr);
             g_xefgSc.PrepareFrame(fgTag->srcArrivalQpc, fgTag->resetHistory,
                                   fgTag->depth, (uint32_t)dd.Width, dd.Height, D3D12_RESOURCE_STATE_COMMON,
                                   fgTag->mv, (uint32_t)md.Width, md.Height, D3D12_RESOURCE_STATE_COMMON,
@@ -7963,7 +8150,9 @@ static bool BformPresentFrame(int slot, UINT64 composeFv, bool keepalive) {
         stamp.modeEpoch != InterlockedCompareExchange(&g_r28Epoch, 0, 0))) {
         return false;
     }
-    ID3D12Resource* src = BformPresentSrc(slot, stamp.direct4k);
+    ID3D12Resource* src = (stamp.hasGameHudless && g_bCompWithHud[slot])
+        ? g_bCompWithHud[slot].Get()
+        : BformPresentSrc(slot, stamp.direct4k);
     if (!src) return false;
     if (g_xefgSc.IsReady()) {
         g_xefgSc.ApplyRuntimeOptions(0, false);
@@ -8322,7 +8511,10 @@ static void BformPresProcessJob(const BformPresJob& job) {
         return;
     }
 
-    ID3D12Resource* curColor = BformPresentSrc(curSlot, cur.direct4k);
+    ID3D12Resource* baseColor = BformPresentSrc(curSlot, cur.direct4k);
+    ID3D12Resource* curColor = (cur.hasGameHudless && g_bCompWithHud[curSlot])
+        ? g_bCompWithHud[curSlot].Get()
+        : baseColor;
     if (!curColor) {
         releaseCurrentSlot();
         return;
@@ -8361,6 +8553,7 @@ static void BformPresProcessJob(const BformPresJob& job) {
     fgTag.srcArrivalQpc = cur.srcArrivalQpc;
     fgTag.depth = curDepth;
     fgTag.mv = curMv;
+    fgTag.gameHudless = (cur.hasGameHudless && baseColor) ? baseColor : nullptr;
     if (curMv) {
         const D3D12_RESOURCE_DESC md = curMv->GetDesc();
         auto toPxScale = [](float uvScale, UINT dim) -> float {
@@ -8446,6 +8639,7 @@ static void BformPresProcessJob(const BformPresJob& job) {
 }
 
 static void BformBpPresThreadMain() {
+    nr::hudcap::WorkerScope excludeFromGameCapture;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     for (;;) {
         BformPresJob job{};
@@ -8664,7 +8858,7 @@ static bool BuildResources(ID3D12Device* dev, ID3D12Resource* color,
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kSrvRrGuides + 3u * 4u;
+    hd.NumDescriptors = kSrvBbHudBase + 3u;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(g_heap.ReleaseAndGetAddressOf())))) return false;
     g_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -8709,14 +8903,14 @@ static bool BuildResources(ID3D12Device* dev, ID3D12Resource* color,
     {   // 深度打包：R32_TYPELESS/深度格式 → kNetW×kNetH R32_FLOAT(4B)
         g_depthPacked = MakeTex(dev, kNetW, kNetH, DXGI_FORMAT_R32_FLOAT,
                                 D3D12_RESOURCE_STATE_COMMON, true);
-        if (g_depthPacked && g_psoDepthPack) {
+        if (dep && g_depthPacked && g_psoDepthPack) {
             mkUav(g_depthPacked.Get(), DXGI_FORMAT_R32_FLOAT, kSrvDepPacked);
-            if (dep && !(dep->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+            if (!(dep->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
                 mkSrv(dep, UnwrapDepthSrvFormat(dep->GetDesc().Format), kSrvDepCur);
             }
             g_depthPackReady = true;
             Log("深度打包: 就绪（%ux%u R32F），原始深度格式 %d",
-                kNetW, kNetH, dep ? (int)dep->GetDesc().Format : -1);
+                kNetW, kNetH, (int)dep->GetDesc().Format);
         } else {
             Log("深度打包: 不可用（跳过跨卡深度传输）");
         }
@@ -9231,6 +9425,7 @@ static void ClearC4State() {
     // g_bbTex 是 addon 交来的原生句柄，本文件从未 AddRef 它
     // ⇒ 只能断引用，不能像设计伪代码那样 Release()（那会过度释放别人的资源）。
     g_bbTex = nullptr;
+    g_bbPairedHudlessTex = nullptr;
     ReleaseSRWLockExclusive(&g_c4Lock);
     LogInfo("C4 state cleared");
 }
@@ -9247,7 +9442,12 @@ static bool CaptureStopBoundary() {
     ULONGLONG t0 = GetTickCount64();
     for (;;) {
         const UINT64 done = g_worker.fe->GetCompletedValue();
-        if (done == UINT64_MAX) { NrHardFail("Fence device lost (stop boundary)"); return false; }
+        if (done == UINT64_MAX) {
+            Log("Stop boundary: device status game=0x%08X worker=0x%08X",
+                unsigned(g_dev ? g_dev->GetDeviceRemovedReason() : E_POINTER),
+                unsigned(g_worker.dev ? g_worker.dev->GetDeviceRemovedReason() : E_POINTER));
+            NrHardFail("Fence device lost (stop boundary)"); return false;
+        }
         if (done >= need) break;
         if ((GetTickCount64() - t0) > (ULONGLONG)g_uiDrainWarnMs) {
             LogWarn("Stop boundary: worker 围栏等待超时 %llu ms（completed=%llu need=%llu）→ 继续切 STOPPED",
@@ -10146,6 +10346,7 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     if (!XferEnsure()) { C4DiagEarly(1, "xfer_ensure"); return; }   // 建 g_xqFe2（共享围栏）
     AcquireSRWLockShared(&g_c4Lock);
     ID3D12Resource* tex = (ID3D12Resource*)g_bbTex;
+    ID3D12Resource* pairedHudTex = g_bbPairedHudlessTex;
     const LONG capturedFrame = g_bbFrame;
     const bool rayReconstruction = g_bbRayReconstruction;
     ReleaseSRWLockShared(&g_c4Lock);
@@ -10199,6 +10400,7 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     // ★ step2wm r2：发布时的 T 与颜色必须来自同一次采集。
     int frame = rayReconstruction ? capturedFrame : (int)g_frame - 1;
     std::unique_lock rrLock(g_rrGuideMutex, std::defer_lock);
+    const bool guidelessFrame = g_guidelessActive.load(std::memory_order_acquire);
     RrGuideFrame* rr = nullptr;
     MvFenceRec rrCapture{};
     if (rayReconstruction) {
@@ -10398,7 +10600,74 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
     cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     // r28 块4：MV 入槽 —— g_mvHist[frame%8] → g_upBuf(slot, g_upOffM)
     // 在录入 MV 拷贝前用同一帧的专用 fence 排 GPU Wait；失败则只发布颜色，B 取零 MV。
-    if (r28Live) { g_r28[slot].mvOk = 0; g_r28[slot].depOk = 0; }
+    if (r28Live) { g_r28[slot].mvOk = 0; g_r28[slot].depOk = 0; g_r28[slot].hudlessOk = 0; g_r28[slot].uiOk = 0; }
+    if (r28Live && g_hudProtectMode.load(std::memory_order_relaxed) != 0) {
+        ID3D12Resource* hudTex = pairedHudTex;
+        if (hudTex && BformEnsureHudlessXfer()) {
+            const D3D12_RESOURCE_DESC hd = hudTex->GetDesc();
+            if (hd.Width == g_upW && hd.Height == g_upH) {
+                ID3D12Resource* copySrc = nullptr;
+                if (hd.Format == g_upFmtC) {
+                    Barrier(cl, hudTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    copySrc = hudTex;
+                } else {
+                    // Convert hudTex through g_psoFmt8 into g_outp8[ai] using a dedicated SRV slot
+                    // (NEVER overwrite srcSlot in the same command list, or BackBuffer's earlier dispatch reads hudTex!).
+                    const UINT hudSrcSlot = kSrvBbHudBase + (UINT)ai;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                    sd.Format = hd.Format;
+                    if (sd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || sd.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
+                        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    else if (sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || sd.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS)
+                        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    else if (sd.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+                        sd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                    else if (sd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
+                        sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    sd.Texture2D.MipLevels = 1;
+                    D3D12_CPU_DESCRIPTOR_HANDLE sh = g_heap->GetCPUDescriptorHandleForHeapStart();
+                    sh.ptr += (SIZE_T)hudSrcSlot * g_inc;
+                    dev->CreateShaderResourceView(hudTex, &sd, sh);
+                    Barrier(cl, g_outp8[ai].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    Barrier(cl, hudTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    SetPass(cl, g_psoFmt8.Get(), hudSrcSlot, hudSrcSlot, hudSrcSlot, hudSrcSlot, hudSrcSlot, uavSlot, uavSlot, g_outW, g_outH);
+                    Barrier(cl, hudTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                    Barrier(cl, g_outp8[ai].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    copySrc = g_outp8[ai].Get();
+                }
+                if (copySrc) {
+                    Barrier(cl, g_upHudBuf.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    D3D12_TEXTURE_COPY_LOCATION hDst{};
+                    hDst.pResource = g_upHudBuf.Get();
+                    hDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    hDst.PlacedFootprint.Offset = (UINT64)slot * g_upHudSlotBytes;
+                    hDst.PlacedFootprint.Footprint.Format = g_upFmtC;
+                    hDst.PlacedFootprint.Footprint.Width = g_upW;
+                    hDst.PlacedFootprint.Footprint.Height = g_upH;
+                    hDst.PlacedFootprint.Footprint.Depth = 1;
+                    hDst.PlacedFootprint.Footprint.RowPitch = g_upPitchC;
+                    D3D12_TEXTURE_COPY_LOCATION hSrc{};
+                    hSrc.pResource = copySrc;
+                    hSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    hSrc.SubresourceIndex = 0;
+                    cl->CopyTextureRegion(&hDst, 0, 0, 0, &hSrc, nullptr);
+                    Barrier(cl, g_upHudBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                    if (copySrc == hudTex) {
+                        Barrier(cl, hudTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                    }
+                    g_r28[slot].hudlessOk = 1;
+                    static bool s_loggedHudUpload = false;
+                    if (!s_loggedHudUpload) {
+                        s_loggedHudUpload = true;
+                        Log("BFORM-HUD: 首帧无HUD底图已跨卡入槽 slot=%d frame=%d (%ux%u fmt=%d -> %d)",
+                            slot, frame, (unsigned)hd.Width, (unsigned)hd.Height, (int)hd.Format, (int)g_upFmtC);
+                    }
+                }
+            }
+        }
+    }
     if (r28Live && InterlockedCompareExchange(&g_r28MvEn, 0, 0)) {
         const MvFenceRec mv = rr ? rrCapture : MvFenceFor((LONG)frame);
         bool mvReady = rr != nullptr;
@@ -10533,6 +10802,13 @@ static void C4KickLocked(ID3D12CommandQueue* q) {
             Log("HOTDIAG C4OK n=%ld frame=%d slot=%d v2=%llu hrSigFe2=0x%08X",
                 n, frame, slot, (unsigned long long)v2, (unsigned)hrSigFe2);
     }
+    // Without a super-resolution callback this is the sole worker producer.
+    if (guidelessFrame && !rr && SUCCEEDED(hrSigFe2) &&
+        g_guidelessActive.load(std::memory_order_acquire)) {
+        QueueWorkerFrame(frame, slot);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) Log("DX12 Guide-less: C4 queued worker frame=%d slot=%d", frame, slot);
+    }
     if (rr && SUCCEEDED(hrSigFe2)) {
         QueueWorkerFrame(frame, slot);
         static unsigned rrPublishes = 0;
@@ -10644,14 +10920,75 @@ extern "C" __declspec(dllexport) void AmdNrSetPresentQueue(void* queue) {
 }
 
 // ===== C4 方案A · S2：三导出（NeedFinal 门 / BbHandoff 交接 / BbSlotFree 归还）=====
+static std::mutex g_coreInitMtx;
+static std::atomic<bool> g_coreInited{false};
+static std::atomic<bool> g_coreGaveUp{false};
+static std::atomic<bool> g_evalEverSeen{false};
+
+static uint32_t g_guidelessPresentStreak = 0;
+
+static void EnsureStartupSavedParamsLoaded();
+static void ApplyMissingPipelineDefaults();
+static bool RebuildNetResolution(UINT wantW, UINT wantH, ID3D12Resource* color,
+                                 ID3D12Resource* mvRes, ID3D12Resource* depRes, ID3D12Resource* outp,
+                                 bool forceBformReset = false);
+
+static bool EnsureGuidelessInitLocked(ID3D12Resource* tex) {
+    if (g_coreInited.load(std::memory_order_acquire)) return true;
+    if (g_coreGaveUp.load(std::memory_order_acquire) || !tex) return false;
+    UiGateBusyGuard initBusyGuard;
+    NrStartFromFile();
+    R28ReadCfg();
+    EnsureStartupSavedParamsLoaded();
+    if (FAILED(tex->GetDevice(__uuidof(ID3D12Device), (void**)g_dev.GetAddressOf())) || !g_dev) {
+        g_coreGaveUp.store(true, std::memory_order_release);
+        return false;
+    }
+    g_outpRes = tex;
+    const D3D12_RESOURCE_DESC td = tex->GetDesc();
+    ComputeNetDims((int)g_nrScaleMode, (UINT)td.Width, td.Height, kNetW, kNetH);
+    Log("DX12 无超分 Guide-less 启动 NR 推理尺寸: %ux%u (nr_scale_mode=%d, backbuffer=%ux%u fmt=%d)",
+        kNetW, kNetH, (int)g_nrScaleMode, (UINT)td.Width, td.Height, (int)td.Format);
+    if (!BuildResources(g_dev.Get(), tex, nullptr, nullptr, tex) || !WorkerInit(g_dev.Get())) {
+        InterlockedCompareExchange(&nrStartupError, 3, 0);
+        g_nrOn = false;
+        g_coreGaveUp.store(true, std::memory_order_release);
+        Log("!! DX12 Guide-less 初始化失败，永久放弃");
+        return false;
+    }
+    ApplyMissingPipelineDefaults();
+    g_bformStage = 6;
+    if (!g_gameHwnd) ResolveGameHwnd();
+    BformInit(g_dev.Get(), tex, nullptr, nullptr);
+    g_worker.th = std::thread(WorkerMain);
+    g_guidelessActive.store(true, std::memory_order_release);
+    g_coreInited.store(true, std::memory_order_release);
+    Log("DX12 Guide-less 初始化完成（无超分 B4K+C4 形态：跨卡 NR + D3D12 HUD 保护，XeFG 自动保持 1x）");
+    return true;
+}
+
 // S2 仍是观察级：只记录 + log，不录 compute（compute 在 S3）。
 extern "C" __declspec(dllexport) int AmdNrNeedFinal() {
     return 1;
 }
 extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigned frameTag) {
-    ResizeR1::Capture lease(ResizeR1::epoch.load());
-    if (!lease.active) return 1;
+    std::optional<ResizeR1::Capture> lease;
+    lease.emplace(ResizeR1::epoch.load());
+    if (!lease->active) return 1;
     g_c4HandoffSeen.store(true, std::memory_order_release);
+    if (!g_evalEverSeen.load(std::memory_order_acquire) && tex && g_guidelessPresentStreak < 60u) {
+        ++g_guidelessPresentStreak;
+    }
+    // DX12 无超分 Guide-less 模式：心跳时间戳必须在 C4GateAllows 闸门前刷新。
+    // 否则一旦因首次编译着色器、切屏或加载卡顿 >800ms 进入 UIG_STOPPED，闸门拦住后续帧会
+    // 导致 g_g0LastTick 永不更新，UiCloseDetected 永远无法自动恢复（手动关 NR 时 g_nrOn=false 不受影响）。
+    if (!g_evalEverSeen.load(std::memory_order_acquire) &&
+        g_guidelessActive.load(std::memory_order_acquire) &&
+        g_coreInited.load(std::memory_order_acquire) &&
+        tex && g_bformOn && !g_disabled && g_nrOn) {
+        InterlockedExchange64(&g_g0LastTick, (LONGLONG)GetTickCount64());
+        InterlockedExchange(&g_uiPresentsSinceProxy, 0);
+    }
     // ★ v4 P13：BbHandoff 闸门（第一道）。UI 停止期间不再登记 pending，并清掉可能残留的旧 pending。
     //   返回 1 而不是 0：addon 侧把返回值当"交接是否被接受"，这里拒收只在内部生效，
     //   不能让它以为链路出错（否则 addon 会走自己的失败路径，行为反而不可控）。
@@ -10660,6 +10997,48 @@ extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigne
         static int sk = 0;
         if ((sk++ % 60) == 0) Log("C4-S2: BbHandoff 被 UI 闸门拒绝（state 停止/禁用），本帧不登记 pending，累计 %d", sk);
         return 1;
+    }
+    // DX12 无超分 Guide-less 模式：若游戏从未调用超分接口，则在 Present 侧自动懒初始化并驱动帧号与自适应重建。
+    if (!g_evalEverSeen.load(std::memory_order_acquire) && tex && g_bformOn && !g_disabled && g_nrOn) {
+        auto* d3dTex = reinterpret_cast<ID3D12Resource*>(tex);
+        if (!g_coreInited.load(std::memory_order_acquire)) {
+            if (g_guidelessPresentStreak >= 30u) {
+                std::lock_guard<std::mutex> initLk(g_coreInitMtx);
+                if (!g_evalEverSeen.load(std::memory_order_acquire) && !g_coreInited.load(std::memory_order_acquire)) {
+                    EnsureGuidelessInitLocked(d3dTex);
+                }
+            }
+        }
+        if (g_guidelessActive.load(std::memory_order_acquire) && g_coreInited.load(std::memory_order_acquire)) {
+            InterlockedExchange64(&g_g0LastTick, (LONGLONG)GetTickCount64());
+            InterlockedExchange(&g_uiPresentsSinceProxy, 0);
+            if (!g_gameHwnd && (frameTag % 60u) == 0u) ResolveGameHwnd();
+            g_outpRes = d3dTex;
+            const D3D12_RESOURCE_DESC td = d3dTex->GetDesc();
+            UINT wantW = 0, wantH = 0;
+            ComputeNetDims((int)g_nrScaleMode, (UINT)td.Width, td.Height, wantW, wantH);
+            const bool hdrChg = g_bformReady && (BformResolveInputHdrMode() != g_bHdrMode);
+            const bool dimChg = (UINT(td.Width) != g_outW || td.Height != g_outH || wantW != kNetW || wantH != kNetH);
+            if (dimChg || hdrChg) {
+                // 释放本次采集租约后再执行 RebuildNetResolution，避免 ResizeR1::stop 自等
+                lease.reset();
+                if (RebuildNetResolution(wantW, wantH, d3dTex, nullptr, nullptr, d3dTex, true)) {
+                    BformInit(g_dev.Get(), d3dTex, nullptr, nullptr);
+                }
+                return 1;
+            }
+            if (!g_bformReady && g_dev) {
+                BformInit(g_dev.Get(), d3dTex, nullptr, nullptr);
+            }
+            ++g_frame;
+        }
+    }
+    ID3D12Resource* pairedHudless = nullptr;
+    {
+        std::lock_guard<std::mutex> hlk(g_bbHudlessMtx);
+        if (g_bbHudlessPendingTex && g_bbHudlessPendingTag == frameTag) {
+            pairedHudless = g_bbHudlessPendingTex;
+        }
     }
     // v4 P13：pending 三字段的写必须在 g_c4Lock 独占下（与 ClearC4State / C4TakePending 互斥）
     AcquireSRWLockExclusive(&g_c4Lock);
@@ -10684,6 +11063,7 @@ extern "C" __declspec(dllexport) int AmdNrBbHandoff(void* cl, void* tex, unsigne
     g_rrMissRun = 0;
     g_rrEvalSeen = false;
     g_bbTex = tex;
+    g_bbPairedHudlessTex = pairedHudless;
     const bool useLegacyRrC4 = g_rrActive && !g_rrDirectPacked;
     g_bbRayReconstruction = useLegacyRrC4;
     g_bbFrame = useLegacyRrC4 ? g_rrPresentFrame : (LONG)(g_frame - 1);
@@ -10934,9 +11314,13 @@ static void resume() {
 }
 
 static bool RebuildNetResolution(UINT wantW, UINT wantH, ID3D12Resource* color,
-                                 ID3D12Resource* mvRes, ID3D12Resource* depRes, ID3D12Resource* outp) {
+                                 ID3D12Resource* mvRes, ID3D12Resource* depRes, ID3D12Resource* outp,
+                                 bool forceBformReset) {
     UiGateBusyGuard busy;
     const bool net = wantW!=kNetW || wantH!=kNetH;
+    const bool outChg = outp && (UINT(outp->GetDesc().Width) != g_outW || outp->GetDesc().Height != g_outH);
+    const bool guideUpgrade = (!g_upMw && mvRes != nullptr) || (!g_upDw && depRes != nullptr);
+    const bool resetBform = net || forceBformReset || outChg || guideUpgrade;
     NrR3::log("r1.begin render=%llux%u oldNet=%ux%u newNet=%ux%u",color->GetDesc().Width,color->GetDesc().Height,kNetW,kNetH,wantW,wantH);
     OverlayGateCancel("resize");
     HideOverlay();
@@ -10948,16 +11332,21 @@ static bool RebuildNetResolution(UINT wantW, UINT wantH, ID3D12Resource* color,
     }
     NrR3::log("r1.drained release.begin rs=%p heap=%p",g_rs.Get(),g_heap.Get());
     ResizeR1::invalidate();
-    if (net) {
+    if (resetBform) {
         for (auto& mh : g_mvHist) mh.Reset();
         for (auto& dh : g_depthHist) dh.Reset();
         g_depthPacked.Reset(); g_depthPackReady = false;
         g_bformReady = false; g_bTexReady = false;
-        g_bTexC.Reset();
-        for (int i = 0; i < kBCompSlots; ++i) { g_bTexM[i].Reset(); g_bTexD[i].Reset(); }
+        g_bTexC.Reset(); g_bTexHudless.Reset();
+        for (int i = 0; i < kBCompSlots; ++i) { g_bTexM[i].Reset(); g_bTexD[i].Reset(); g_bCompWithHud[i].Reset(); }
         g_upBuf.Reset(); g_upBufW.Reset(); g_upHeap.Reset(); g_upHeapW.Reset();
+        g_upHudBuf.Reset(); g_upHudBufW.Reset(); g_upHudHeap.Reset(); g_upHudHeapW.Reset();
+        g_upHudSlotBytes = 0;
+        g_hudFixEngine.Shutdown();
         g_bDsReady = false; g_bDs1080.Reset(); g_bDs1080Pq.Reset();
         g_bCompReady = false; g_bState.Reset(); g_bStateCleared = false;
+    }
+    if (net) {
         g_worker.color.Reset(); g_worker.colorFp16.Reset(); g_worker.vel.Reset(); g_worker.depth.Reset();
         g_worker.up.Reset(); g_worker.upPtr = nullptr;
         g_worker.detHist[0].Reset(); g_worker.detHist[1].Reset(); g_worker.detOut.Reset();
@@ -11057,6 +11446,11 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     if (!evaluation.acquired || g_netRebuilding.load() || g_hardFail) {
         auto forward = (Fn)g_realDispatchFn;
         return forward ? forward(ctx,cmdList,params) : errRc;
+    }
+    g_evalEverSeen.store(true, std::memory_order_release);
+    const bool upgradedFromGuideless = g_guidelessActive.exchange(false, std::memory_order_acq_rel);
+    if (upgradedFromGuideless) {
+        Log("DX12 Guide-less -> Guides: 检测到游戏调用超分接口，自动无缝升级至完整引导图模式");
     }
     AcquireSRWLockExclusive(&g_c4Lock);
     const bool sourceChanged = g_rrActive != rr;
@@ -11224,33 +11618,35 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
     memcpy(&jx, (const char*)params + 48, 4);
     memcpy(&jy, (const char*)params + 52, 4);
 
-    static bool inited = false, gaveUp = false;
-    if (gaveUp) return real ? real(ctx, cmdList, params) : errRc;
-    if (!inited) {
+    if (g_coreGaveUp.load(std::memory_order_acquire)) return real ? real(ctx, cmdList, params) : errRc;
+    if (!g_coreInited.load(std::memory_order_acquire)) {
         if (!color || !outp) return real ? real(ctx, cmdList, params) : errRc;
-        UiGateBusyGuard initBusyGuard;
-        if (FAILED(color->GetDevice(__uuidof(ID3D12Device), (void**)g_dev.GetAddressOf())) || !g_dev) {
-            gaveUp = true; return real ? real(ctx, cmdList, params) : errRc;
+        std::lock_guard<std::mutex> initLk(g_coreInitMtx);
+        if (!g_coreInited.load(std::memory_order_acquire)) {
+            UiGateBusyGuard initBusyGuard;
+            if (FAILED(color->GetDevice(__uuidof(ID3D12Device), (void**)g_dev.GetAddressOf())) || !g_dev) {
+                g_coreGaveUp.store(true, std::memory_order_release); return real ? real(ctx, cmdList, params) : errRc;
+            }
+            {
+                D3D12_RESOURCE_DESC cdInit = color->GetDesc();
+                const AdapterExtent initRenderSize = ResolveEffectiveRenderSize(adapterDesc, params, cdInit);
+                ComputeNetDims((int)g_nrScaleMode, initRenderSize.width, initRenderSize.height, kNetW, kNetH);
+                Log("启动 NR 推理尺寸: %ux%u (nr_scale_mode=%d, render=%ux%u, phys=%ux%u)",
+                    kNetW, kNetH, (int)g_nrScaleMode, initRenderSize.width, initRenderSize.height,
+                    (UINT)cdInit.Width, cdInit.Height);
+            }
+            if (!BuildResources(g_dev.Get(), color, mvRes, depRes, outp) || !WorkerInit(g_dev.Get())) {
+                InterlockedCompareExchange(&nrStartupError,3,0); g_nrOn=false; g_coreGaveUp.store(true, std::memory_order_release); Log("!! 初始化失败，永久放弃"); return real ? real(ctx, cmdList, params) : errRc;
+            }
+            ApplyMissingPipelineDefaults();
+            g_bformStage = 6;
+            g_worker.th = std::thread(WorkerMain);
+            g_coreInited.store(true, std::memory_order_release);
+            Log("初始化完成（纯 B4K+C4 形态：R28 %d 槽环形队列 / 异步解耦出画与步调）", K);
         }
-        {
-            D3D12_RESOURCE_DESC cdInit = color->GetDesc();
-            const AdapterExtent initRenderSize = ResolveEffectiveRenderSize(adapterDesc, params, cdInit);
-            ComputeNetDims((int)g_nrScaleMode, initRenderSize.width, initRenderSize.height, kNetW, kNetH);
-            Log("启动 NR 推理尺寸: %ux%u (nr_scale_mode=%d, render=%ux%u, phys=%ux%u)",
-                kNetW, kNetH, (int)g_nrScaleMode, initRenderSize.width, initRenderSize.height,
-                (UINT)cdInit.Width, cdInit.Height);
-        }
-        if (!BuildResources(g_dev.Get(), color, mvRes, depRes, outp) || !WorkerInit(g_dev.Get())) {
-            InterlockedCompareExchange(&nrStartupError,3,0); g_nrOn=false; gaveUp = true; Log("!! 初始化失败，永久放弃"); return real ? real(ctx, cmdList, params) : errRc;
-        }
-        ApplyMissingPipelineDefaults();
-        g_bformStage = 6;
-        g_worker.th = std::thread(WorkerMain);
-        inited = true;
-        Log("初始化完成（纯 B4K+C4 形态：R28 %d 槽环形队列 / 异步解耦出画与步调）", K);
     }
     // ★ 自适应：目标尺寸/格式变化（游戏内切超分档位、切全屏、改分辨率）→ 重建尺寸相关资源
-    if (inited && color && outp) {
+    if (g_coreInited.load(std::memory_order_acquire) && color && outp) {
         // BuildResources also runs on network resolution changes. Always compare
         // against the actual allocation, including after a rebuild on an FP16 frame.
         const UINT lw = g_cw, lh = g_ch, low = g_outW, loh = g_outH;
@@ -11309,10 +11705,13 @@ extern "C" int ProxyExecute(void* ctx, void* cmdList, const void* params, float 
         const UINT netRefW = confirmedRender.width ? confirmedRender.width : renderSize.width;
         const UINT netRefH = confirmedRender.height ? confirmedRender.height : renderSize.height;
         ComputeNetDims(int(g_nrScaleMode), netRefW, netRefH, wantW, wantH);
-        if (chg || wantW!=kNetW || wantH!=kNetH) {
-            if (!RebuildNetResolution(wantW,wantH,color,mvRes,depRes,outp)) {
-                gaveUp=true;
+        if (chg || upgradedFromGuideless || wantW!=kNetW || wantH!=kNetH) {
+            if (!RebuildNetResolution(wantW,wantH,color,mvRes,depRes,outp,upgradedFromGuideless)) {
+                g_coreGaveUp.store(true, std::memory_order_release);
                 return real ? real(ctx,cmdList,params) : errRc;
+            }
+            if (upgradedFromGuideless && g_bformOn && !g_bformReady && color && mvRes && depRes) {
+                BformInit(g_dev.Get(), color, mvRes, depRes);
             }
             if (chg) NrR3::log("resize.done render=%ux%u net=%ux%u",g_cw,g_ch,kNetW,kNetH);
         }
@@ -13181,4 +13580,5 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID lpvReserved) {
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
 #include "vulkan/vulkan_menu.inl"
 #include "vulkan/vulkan_b_worker.inl"
+#include "dx11/dx11_worker.inl"
 #endif

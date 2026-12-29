@@ -26,6 +26,7 @@ $incs = @(
     $imgui,
     (Join-Path $imgui 'backends'),
     $src,
+    (Join-Path $src 'dx11'),
     (Join-Path $src 'camera_filters'),
     (Join-Path $src 'xefg'),
     (Join-Path $src 'xefg\inc'),
@@ -43,6 +44,7 @@ $cSrcs = @(
 
 $cppSrcs = @(
     (Join-Path $src 'ffx_core_reuse.cpp'),
+    (Join-Path $src 'dx11\imgui_impl_dx11.cpp'),
     (Join-Path $src 'ngx_f18_backend.cpp'),
     (Join-Path $src 'ngx_nvidia_backend.cpp'),
     (Join-Path $src 'camera_filters\auto_exposure.cpp'),

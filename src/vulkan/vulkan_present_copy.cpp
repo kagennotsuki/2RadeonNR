@@ -50,7 +50,7 @@ void RecordPresentCopy(const PresentCopyCommands& commands, VkCommandBuffer comm
     VkImageMemoryBarrier source{};
     source.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     source.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    source.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    source.oldLayout = region.sourceLayout;
     source.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     source.srcQueueFamilyIndex = source.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     source.image = region.source;
@@ -79,7 +79,7 @@ void RecordPresentCopy(const PresentCopyCommands& commands, VkCommandBuffer comm
     source.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     source.dstAccessMask = 0;
     source.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    source.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    source.newLayout = region.sourceLayout;
     destination.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     destination.dstAccessMask = 0;
     destination.oldLayout = VK_IMAGE_LAYOUT_GENERAL;

@@ -31,12 +31,20 @@
 #include "MinHook.h"
 #include "../third_party/optiscaler-plugin-sdk/optiscaler_plugin.h"
 #include "adapter_frame_desc.h"
+#include "nr_hudfix_d3d12.h"
+#include "nr_d3d12_hudcap.h"
+#include "nr_re9_pair.h"
 
 extern "C" int  ProxyExecute(void* ctx, void* cmdList, const void* params, float adapterMvScale,
                              const AdapterFrameDesc* adapterDesc);
 extern "C" void CoreSetRuntimeBaseModule(HMODULE mod);
 extern "C" int  AmdNrNeedFinal();
 extern "C" int  AmdNrBbHandoff(void* cl, void* tex, unsigned frameTag);
+extern "C" int  AmdNrGetHudProtectMode();
+extern "C" float AmdNrGetHudProtectLimitPct();
+extern "C" void AmdNrSetHudProtectSource(int src);
+extern "C" bool AmdNrHudInputIsPq();
+extern "C" void AmdNrHudlessHandoff(void* tex, unsigned frameTag);
 extern "C" void AmdNrSetPresentQueue(void* queue);
 extern "C" void AmdNrSetSwapChainHdrInfo(uint32_t bbFmt, int colorSpace, uint32_t outputHdr);
 void AmdNrDrawHudOnPresent(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuffer);
@@ -434,6 +442,8 @@ static int RealNgxDispatchTrampoline(void* /*ctx*/, void* cmdList, const void* p
 namespace Step2bDxgi {
     static void Install();
     static void OnEvaluateCmd(ID3D12GraphicsCommandList* cmd);
+    static void OnNativeHudless(ID3D12GraphicsCommandList* cmd, ID3D12Resource* hl,
+                                D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
 // ---- Detours ----
@@ -520,6 +530,11 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
 
     const bool rr = tCopy.feature == NVSDK_NGX_Feature_RayReconstruction;
     if (!rr && tCopy.feature != NVSDK_NGX_Feature_SuperSampling) {
+        if (AmdNrGetHudProtectMode() != 0) {
+            if (ID3D12Resource* nativeHl = GetRes(p, "DLSSG.HUDLess")) {
+                Step2bDxgi::OnNativeHudless(cmd, nativeHl);
+            }
+        }
         return g_realEval(cmd, h, p, callback);
     }
 
@@ -780,6 +795,34 @@ namespace Step2bDxgi {
         ComPtr<ID3D12CommandAllocator> al[2];
         ComPtr<ID3D12GraphicsCommandList> cl[2];
         ComPtr<ID3D12Resource> staging[2];
+        ComPtr<ID3D12Resource> hudlessStaging[2];
+        ComPtr<ID3D12Resource> nativeHudless[2];
+        ComPtr<ID3D12Resource> pqLease[2];
+        unsigned pqMissing=0,pqSamples=0,pqStatsTag[2]{};
+        TwoRadeonHudFix::Engine chainCheckEngine;
+        ComPtr<ID3D12Resource> chainReadback[2];
+        Re9Pair::Capture pair;
+        HudCandidates::Capture candidates;
+        TwoRadeonD3D12HudCap::Detail::PairHistory history;
+        struct PairPending {
+            TwoRadeonD3D12HudCap::Detail::PairKey key{};
+            unsigned tag=0, limit=0, learnTotal=0;
+            bool pq=false;
+        } pending[2];
+        uint64_t chainPendingImage[2]{};
+        uint64_t chainPendingKey[2]{};
+        uint32_t chainPendingTotal[2]{};
+        std::shared_ptr<void> chainHold[2];
+        uint32_t nativeW = 0, nativeH = 0;
+        DXGI_FORMAT nativeFmt = DXGI_FORMAT_UNKNOWN;
+        int nativeIdx = 0;
+        ULONGLONG nativeTickMs = 0;
+        bool nativeFreshReady = false;
+        ComPtr<ID3D12Resource> deferredHudless;
+        D3D12_RESOURCE_STATES deferredState = D3D12_RESOURCE_STATE_COMMON;
+        uint32_t deferredW = 0, deferredH = 0;
+        DXGI_FORMAT deferredFmt = DXGI_FORMAT_UNKNOWN;
+        bool deferredReady = false;
         uint32_t w = 0, h = 0;
         DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
         uint32_t frameTag = 0;
@@ -787,8 +830,120 @@ namespace Step2bDxgi {
         uint64_t okCount = 0;
     } g_bb;
 
+    static DXGI_FORMAT TypelessToTypedHudlessFmt(DXGI_FORMAT fmt) {
+        switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:                                return fmt;
+        }
+    }
+
+    static void OnNativeHudless(ID3D12GraphicsCommandList* cmd, ID3D12Resource* hl,
+                                D3D12_RESOURCE_STATES srcState) {
+        if (!cmd || !hl) return;
+        const D3D12_RESOURCE_DESC d = hl->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || !d.Width || !d.Height) return;
+        const DXGI_FORMAT typedFmt = TypelessToTypedHudlessFmt(d.Format);
+        ComPtr<ID3D12Device> dev;
+        if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
+        std::lock_guard<std::mutex> lk(g_bb.mtx);
+        if (!g_bb.nativeHudless[0] || g_bb.nativeW != static_cast<uint32_t>(d.Width) ||
+            g_bb.nativeH != d.Height || g_bb.nativeFmt != typedFmt) {
+            g_bb.nativeHudless[0].Reset(); g_bb.nativeHudless[1].Reset();
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC td{};
+            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            td.Width = d.Width; td.Height = d.Height; td.DepthOrArraySize = 1; td.MipLevels = 1;
+            td.Format = typedFmt; td.SampleDesc.Count = 1; td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            for (int i = 0; i < 2; ++i) {
+                if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                                                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                        IID_PPV_ARGS(&g_bb.nativeHudless[i])))) {
+                    g_bb.nativeHudless[0].Reset(); g_bb.nativeHudless[1].Reset();
+                    return;
+                }
+            }
+            g_bb.nativeW = static_cast<uint32_t>(d.Width);
+            g_bb.nativeH = d.Height;
+            g_bb.nativeFmt = typedFmt;
+            Logf("SL-HUDLESS: allocated nativeHudless[2] %ux%u srcFmt=%u -> typedFmt=%u srcState=0x%x",
+                 g_bb.nativeW, g_bb.nativeH, (unsigned)d.Format, (unsigned)typedFmt, (unsigned)srcState);
+        }
+        const int idx = g_bb.nativeIdx ^ 1;
+        TwoRadeonD3D12HudCap::OwnScope own;
+        if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+            TransitionRes(cmd, hl, srcState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        TransitionRes(cmd, g_bb.nativeHudless[idx].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (typedFmt==DXGI_FORMAT_R16G16B16A16_FLOAT && AmdNrHudInputIsPq()) {
+            // The native tag can refer to a mip chain. Our snapshot has only mip zero.
+            D3D12_TEXTURE_COPY_LOCATION dst{},src{};
+            dst.pResource=g_bb.nativeHudless[idx].Get(); src.pResource=hl;
+            dst.Type=src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        } else cmd->CopyResource(g_bb.nativeHudless[idx].Get(), hl);
+        TransitionRes(cmd, g_bb.nativeHudless[idx].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+            TransitionRes(cmd, hl, D3D12_RESOURCE_STATE_COPY_SOURCE, srcState);
+        }
+        g_bb.nativeIdx = idx;
+        g_bb.nativeTickMs = GetTickCount64();
+        g_bb.nativeFreshReady = true;
+        g_bb.deferredReady = false;
+        g_bb.deferredHudless.Reset();
+    }
+
+    static void InvalidateNativeHudless() {
+        std::lock_guard<std::mutex> lk(g_bb.mtx);
+        g_bb.nativeFreshReady = false;
+        g_bb.nativeTickMs = 0;
+        g_bb.deferredReady = false;
+        g_bb.deferredHudless.Reset();
+    }
+
+    static void OnDeferredNativeHudless(ID3D12Resource* hl, D3D12_RESOURCE_STATES srcState) {
+        if (!hl) return;
+        const D3D12_RESOURCE_DESC d = hl->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || !d.Width || !d.Height) return;
+        const DXGI_FORMAT typedFmt = TypelessToTypedHudlessFmt(d.Format);
+        std::lock_guard<std::mutex> lk(g_bb.mtx);
+        g_bb.deferredHudless = hl;
+        g_bb.deferredState = srcState;
+        g_bb.deferredW = static_cast<uint32_t>(d.Width);
+        g_bb.deferredH = d.Height;
+        g_bb.deferredFmt = typedFmt;
+        g_bb.deferredReady = true;
+        g_bb.nativeTickMs = GetTickCount64();
+        static bool s_loggedDeferred = false;
+        if (!s_loggedDeferred) {
+            s_loggedDeferred = true;
+            Logf("SL-HUDLESS: deferred eValidUntilPresent capture armed %ux%u srcFmt=%u -> typedFmt=%u srcState=0x%x",
+                 g_bb.deferredW, g_bb.deferredH, (unsigned)d.Format, (unsigned)typedFmt, (unsigned)srcState);
+        }
+    }
+
     static void ResetBbCapResources() {
+        g_bb.pair.reset();
+        g_bb.candidates.reset();
+        g_bb.history={};
+        g_bb.pending[0]={}; g_bb.pending[1]={};
         g_bb.staging[0].Reset(); g_bb.staging[1].Reset();
+        g_bb.hudlessStaging[0].Reset(); g_bb.hudlessStaging[1].Reset();
+        g_bb.nativeHudless[0].Reset(); g_bb.nativeHudless[1].Reset();
+        g_bb.chainReadback[0].Reset(); g_bb.chainReadback[1].Reset();
+        g_bb.chainHold[0].reset(); g_bb.chainHold[1].reset();
+        g_bb.chainPendingImage[0] = 0; g_bb.chainPendingImage[1] = 0;
+        g_bb.chainPendingKey[0] = 0; g_bb.chainPendingKey[1] = 0;
+        g_bb.chainPendingTotal[0] = 0; g_bb.chainPendingTotal[1] = 0;
+        g_bb.chainCheckEngine.Shutdown();
+        for(auto& lease:g_bb.pqLease) lease.Reset();
+        g_bb.pqMissing=g_bb.pqSamples=g_bb.pqStatsTag[0]=g_bb.pqStatsTag[1]=0;
+        g_bb.nativeW = 0; g_bb.nativeH = 0; g_bb.nativeFmt = DXGI_FORMAT_UNKNOWN; g_bb.nativeTickMs = 0;
+        g_bb.nativeFreshReady = false;
+        g_bb.deferredHudless.Reset(); g_bb.deferredReady = false;
+        g_bb.deferredW = 0; g_bb.deferredH = 0; g_bb.deferredFmt = DXGI_FORMAT_UNKNOWN;
         g_bb.cl[0].Reset();      g_bb.cl[1].Reset();
         g_bb.al[0].Reset();      g_bb.al[1].Reset();
         g_bb.fence.Reset();
@@ -898,7 +1053,7 @@ namespace Step2bDxgi {
 
         const D3D12_RESOURCE_DESC bd = bb->GetDesc();
         if (bd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || bd.SampleDesc.Count != 1 ||
-            bd.Width < 1920 || bd.Height < 1000) {
+            bd.Width < 640 || bd.Height < 360) {
             return true;
         }
 
@@ -953,24 +1108,443 @@ namespace Step2bDxgi {
             pi = static_cast<int>(g_bb.frameTag & 1u);
             const UINT64 done = g_bb.fence->GetCompletedValue();
             if (done == UINT64_MAX) { ResetBbCapResources(); return true; }
+            g_bb.pair.pump(done, g_baseDir, &Logf);
+            g_bb.candidates.pump(done, &Logf);
             if (done < g_bb.fv[pi] && g_bb.fenceEv) {
                 g_bb.fence->SetEventOnCompletion(g_bb.fv[pi], g_bb.fenceEv);
                 WaitForSingleObject(g_bb.fenceEv, 100);
             }
+            if (done < g_bb.fv[pi]) {
+                const auto completed = g_bb.fence->GetCompletedValue();
+                if (completed == UINT64_MAX || completed < g_bb.fv[pi]) return true;
+            }
+            // Slot `pi` is now GPU-complete: harvest async Chain Capture stats & release prior snapshot lease.
+            g_bb.chainHold[pi].reset();
+            g_bb.pqLease[pi].Reset();
+            if(g_bb.pqStatsTag[pi] && g_bb.chainReadback[pi]) {
+                D3D12_RANGE rr{0,12},wr{0,0};
+                void* ptr=nullptr;
+                if(SUCCEEDED(g_bb.chainReadback[pi]->Map(0,&rr,&ptr))) {
+                    const auto* n=static_cast<const UINT*>(ptr);
+                    Logf("HUD-HDR10: completed tag=%u mode=%u PQ=%u linear=%u /4096",
+                         g_bb.pqStatsTag[pi],n[0],n[1],n[2]);
+                    g_bb.chainReadback[pi]->Unmap(0,&wr);
+                }
+                g_bb.pqStatsTag[pi]=0;
+            }
+            if (g_bb.chainPendingImage[pi] && g_bb.chainReadback[pi]) {
+                uint32_t* mapped = nullptr;
+                D3D12_RANGE rr{ 0, 8 * sizeof(uint32_t) };
+                if (SUCCEEDED(g_bb.chainReadback[pi]->Map(0, &rr, reinterpret_cast<void**>(&mapped))) && mapped) {
+                    const uint32_t hudPx = mapped[0];
+                    const uint32_t coarsePx = mapped[1];
+                    const uint32_t votesB=mapped[2], bad=mapped[3];
+                    const uint32_t nAgree=mapped[4], nCoarse=mapped[5], cA=mapped[6], cB=mapped[7];
+                    D3D12_RANGE wr{ 0, 0 };
+                    g_bb.chainReadback[pi]->Unmap(0, &wr);
+                    const auto pending=g_bb.pending[pi];
+                    if(pending.tag) {
+                        auto& st=TwoRadeonD3D12HudCap::Detail::S();
+                        auto& hist=g_bb.history;
+                        if(pending.key.epoch==st.armEpoch.load() && pending.key.trial==st.trace.pairTrial.load()) {
+                            const bool useCoarse=(hudPx>pending.limit) && pending.learnTotal &&
+                                (uint64_t(nAgree)*4ull >= uint64_t(pending.learnTotal)*3ull);
+                            const uint32_t effN = useCoarse ? nCoarse : hudPx;
+                            const uint32_t effA = useCoarse ? cA : coarsePx;
+                            const uint32_t effB = useCoarse ? cB : votesB;
+                            const unsigned agreePct = pending.learnTotal ? unsigned(100ull * nAgree / pending.learnTotal) : 0u;
+                            const auto prev=hist.approved(pending.key,pending.tag,pending.pq);
+                            const bool rotate=hist.observe(pending.key,pending.tag,effN,effA,effB,bad,
+                                g_bb.chainPendingTotal[pi],pending.limit,pending.pq);
+                            const auto approved=hist.approved(pending.key,pending.tag,pending.pq);
+                            if(rotate || prev!=approved || hist.streak==1 || pending.tag%300==0)
+                                Logf("HUD-PAIR tag=%u trial=%u candidates=%u slots=%u,%u fmt=%u mode=%s agree=%u%% diff=%u votes=%u/%u mismatch=%u streak=%u direction=%u rotate=%u",
+                                    pending.tag,pending.key.trial,pending.key.count,pending.key.left,pending.key.right,pending.key.format,
+                                    useCoarse?"coarse":"exact",agreePct,effN,effA,effB,bad,hist.streak,approved,unsigned(rotate));
+                            if(rotate) ++st.trace.pairTrial;
+                        }
+                    } else {
+                    static uint64_t s_lastChkImg = 0;
+                    static uint32_t s_sameImgCnt = 0;
+                    const uint64_t curImg = g_bb.chainPendingImage[pi];
+                    if (g_bb.pair.fenceValue && g_bb.pair.fenceValue == g_bb.fv[pi])
+                        Logf("HUDPAIR-PRE-VS-FINAL tag=%u image=%p mask=%u coarse=%u", g_bb.pair.tag, (void*)curImg, hudPx, coarsePx);
+                    if (curImg != s_lastChkImg) {
+                        s_lastChkImg = curImg;
+                        s_sameImgCnt = 0;
+                    }
+                    if ((++s_sameImgCnt <= 3) || (s_sameImgCnt % 60) == 0) {
+                        const double tot = g_bb.chainPendingTotal[pi] ? double(g_bb.chainPendingTotal[pi]) : 1.0;
+                        const double pct = 100.0 * double(hudPx) / tot;
+                        const double cpct = 100.0 * double(coarsePx) / tot;
+                        Logf("HUDCAP-CHK: image=0x%llx hudPx=%u (%.2f%%) coarsePx=%u (%.2f%%)",
+                             (unsigned long long)curImg, hudPx, pct, coarsePx, cpct);
+                    }
+                    TwoRadeonD3D12HudCap::ChainChecked(g_bb.chainPendingKey[pi], hudPx, coarsePx, g_bb.chainPendingTotal[pi],
+                                                       AmdNrGetHudProtectLimitPct());
+                    }
+                }
+                g_bb.pending[pi]={};
+                g_bb.chainPendingImage[pi] = 0;
+                g_bb.chainPendingKey[pi] = 0;
+                g_bb.chainPendingTotal[pi] = 0;
+            }
             if (FAILED(g_bb.al[pi]->Reset()) || FAILED(g_bb.cl[pi]->Reset(g_bb.al[pi].Get(), nullptr))) return true;
 
             auto* cl = g_bb.cl[pi].Get();
+            TwoRadeonD3D12HudCap::OwnScope own;
             TransitionRes(cl, bb.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
             TransitionRes(cl, g_bb.staging[pi].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
             cl->CopyResource(g_bb.staging[pi].Get(), bb.Get());
             TransitionRes(cl, g_bb.staging[pi].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             TransitionRes(cl, bb.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+
+            // Game HUD protection (Stage 2): Path A native DLSSG.HUDLess -> Path B upstream D3D12 direct + Chain Capture
+            const int hudMode = AmdNrGetHudProtectMode();
+            ID3D12Resource* hudSrc = nullptr;
+            ComPtr<ID3D12Resource> deferredKeep;
+            D3D12_RESOURCE_STATES hudSrcState = D3D12_RESOURCE_STATE_COMMON;
+            bool isChain = false;
+            bool validateOnly = false;
+            bool pairRecorded = false, probeRecorded = false;
+            std::shared_ptr<TwoRadeonD3D12HudCap::Detail::ProbeBatch> renderPair;
+            unsigned direction=0;
+            uint64_t chainImage = 0;
+            uint64_t validationKey = 0;
+            bool preDispatch = false;
+            std::shared_ptr<void> chainKeep;
+            int hudSrcKind = 0; // 0=Off, 1=Native, 2=Captured, 3=Chain, 4=Fallback
+            const bool pqSwap=g_bb.fmt==DXGI_FORMAT_R10G10B10A2_UNORM && AmdNrHudInputIsPq();
+            if (hudMode == 0) {
+                g_bb.pqMissing=0;
+                g_bb.nativeFreshReady = false;
+                g_bb.deferredReady = false;
+                g_bb.deferredHudless.Reset();
+                TwoRadeonD3D12HudCap::OnPresent(qDev.Get(), sc, bb.Get(), g_bb.fmt, g_bb.w, g_bb.h, false);
+                hudSrcKind = 0;
+            } else {
+                const ULONGLONG nowMs = GetTickCount64();
+                const bool nativeFresh = g_bb.nativeFreshReady &&
+                    g_bb.nativeTickMs != 0 && (nowMs - g_bb.nativeTickMs) <= 200 &&
+                    g_bb.nativeHudless[g_bb.nativeIdx] &&
+                    g_bb.nativeW == g_bb.w && g_bb.nativeH == g_bb.h;
+                const bool deferredFresh = !nativeFresh && g_bb.deferredReady && g_bb.deferredHudless &&
+                    g_bb.nativeTickMs != 0 && (nowMs - g_bb.nativeTickMs) <= 200 &&
+                    g_bb.deferredW == g_bb.w && g_bb.deferredH == g_bb.h;
+                g_bb.nativeFreshReady = false;
+                if(nativeFresh || deferredFresh) g_bb.pqMissing=0;
+                if (nativeFresh) {
+                    g_bb.deferredReady = false;
+                    g_bb.deferredHudless.Reset();
+                    TwoRadeonD3D12HudCap::OnPresent(qDev.Get(), sc, bb.Get(), g_bb.fmt, g_bb.w, g_bb.h, false);
+                    hudSrc = g_bb.nativeHudless[g_bb.nativeIdx].Get();
+                    hudSrcState = D3D12_RESOURCE_STATE_COMMON;
+                    hudSrcKind = 1;
+                    static uint64_t s_nativeLogCnt = 0;
+                    if ((++s_nativeLogCnt == 1) || (s_nativeLogCnt % 300) == 0) {
+                        Logf("HUDCAP: Path A Native HUDLess active (count=%llu fmt=%u %ux%u)",
+                             (unsigned long long)s_nativeLogCnt, (unsigned)g_bb.nativeFmt, g_bb.nativeW, g_bb.nativeH);
+                    }
+                } else if (deferredFresh) {
+                    deferredKeep = std::move(g_bb.deferredHudless);
+                    hudSrcState = g_bb.deferredState;
+                    g_bb.deferredReady = false;
+                    TwoRadeonD3D12HudCap::OnPresent(qDev.Get(), sc, bb.Get(), g_bb.fmt, g_bb.w, g_bb.h, false);
+                    hudSrc = deferredKeep.Get();
+                    hudSrcKind = 1;
+                    static uint64_t s_deferredLogCnt = 0;
+                    if ((++s_deferredLogCnt == 1) || (s_deferredLogCnt % 300) == 0) {
+                        Logf("HUDCAP: Path A Native HUDLess (deferred) active (count=%llu fmt=%u %ux%u state=0x%x)",
+                             (unsigned long long)s_deferredLogCnt, (unsigned)g_bb.deferredFmt, g_bb.deferredW, g_bb.deferredH,
+                             (unsigned)hudSrcState);
+                    }
+                } else if (hudMode == 2 && pqSwap && g_bb.pqMissing<3) {
+                    // Enabling HUD in Present can postdate this frame's native tag.
+                    // Do not arm intrusive draw capture for a single untagged frame.
+                    ++g_bb.pqMissing;
+                    TwoRadeonD3D12HudCap::OnPresent(qDev.Get(),sc,bb.Get(),g_bb.fmt,g_bb.w,g_bb.h,false);
+                    hudSrcKind=4;
+                } else if (hudMode == 2) {
+                    g_bb.deferredReady = false;
+                    g_bb.deferredHudless.Reset();
+                    auto& hs = TwoRadeonD3D12HudCap::Detail::S();
+                    static const std::string dumpDir = std::string(g_baseDir) + "dlssnr-amd-capture\\";
+                    static const std::string marker = dumpDir + "hud_candidates.once";
+                    static bool enabled = GetFileAttributesA(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
+                    static unsigned warm = 0, wait = 0;
+                    if (enabled && ++warm >= 300 && !g_bb.candidates.buffer) {
+                        auto& requested = hs.trace.requestProbe;
+                        if (!requested.exchange(true)) Logf("HUD-DUMP armed after %u auto frames",warm);
+                        std::shared_ptr<TwoRadeonD3D12HudCap::Detail::ProbeBatch> batch;
+                        {
+                            std::lock_guard<std::mutex> lock(hs.execMtx);
+                            batch.swap(hs.submittedProbe);
+                        }
+                        if (batch && !batch->key.count && batch->queue == queue.Get() && batch->back == reinterpret_cast<uint64_t>(bb.Get()) &&
+                            batch->epoch == hs.armEpoch.load() && batch->present == hs.presents.load()) {
+                            std::vector<HudCandidates::Input> inputs;
+                            inputs.push_back({g_bb.staging[pi].Get(),batch->back,"final"});
+                            for (const auto& item : batch->images)
+                                inputs.push_back({item.snapshot->dst.Get(),item.address,item.before?"pre":"readable"});
+                            const std::string prefix=dumpDir+"HUD_"+std::to_string(GetCurrentProcessId())+"_"+
+                                std::to_string(GetTickCount64())+"_"+std::to_string(g_bb.frameTag);
+                            probeRecorded=g_bb.candidates.record(qDev.Get(),cl,inputs,prefix,&Logf);
+                            if (probeRecorded) {
+                                g_bb.candidates.leases=batch;
+                                if (!MoveFileA(marker.c_str(),(prefix+".request").c_str()))
+                                    Logf("HUD-DUMP could not consume marker");
+                            } else Logf("HUD-DUMP allocation or input check failed");
+                            enabled=false;
+                        }
+                        if (++wait>=900 && enabled) {Logf("HUD-DUMP timeout: no submitted matching batch");enabled=false;}
+                        if (!enabled) requested.store(false);
+                    }
+                    // Consume only the batch submitted on this queue for this exact
+                    // back buffer, before OnPresent advances the present counter.
+                    std::shared_ptr<TwoRadeonD3D12HudCap::Detail::ProbeBatch> sameFrame;
+                    {
+                        std::lock_guard<std::mutex> lock(hs.execMtx);
+                        sameFrame.swap(hs.submittedProbe);
+                    }
+                    if (sameFrame && (sameFrame->queue!=queue.Get() ||
+                        sameFrame->back!=reinterpret_cast<uint64_t>(bb.Get()) ||
+                        sameFrame->epoch!=hs.armEpoch.load() || sameFrame->present!=hs.presents.load() ||
+                        sameFrame->images.size()!=2 || !sameFrame->key.count ||
+                        sameFrame->key.trial!=hs.trace.pairTrial.load())) sameFrame.reset();
+                    const auto cap = TwoRadeonD3D12HudCap::OnPresent(qDev.Get(), sc, bb.Get(), g_bb.fmt, g_bb.w, g_bb.h, true);
+                    TwoRadeonD3D12HudCap::TracePresent(queue.Get(), qDev.Get(), bb.Get());
+                    if (!cap.hookDiag.empty()) {
+                        Logf("HUDCAP-HOOK: %s", cap.hookDiag.c_str());
+                    }
+                    static int s_lastHudRes = -1;
+                    static int s_lastChain = -1;
+                    static uint64_t s_hudLogCnt = 0;
+                    const int resInt = static_cast<int>(cap.result);
+                    const int chInt = cap.chain ? (cap.chainTrusted ? (cap.chainZeroDiff ? 3 : 2) : 1) : 0;
+                    if (!cap.chainDiag.empty()) {
+                        static uint32_t s_diagLines = 0;
+                        if (s_diagLines++ < 8) {
+                            Logf("HUDCAP-DIAG: %s", cap.chainDiag.c_str());
+                        }
+                    }
+                    if (resInt != s_lastHudRes || chInt != s_lastChain || (++s_hudLogCnt % 300) == 1) {
+                        s_lastHudRes = resInt;
+                        s_lastChain = chInt;
+                        Logf("HUDCAP: result=%d chain=%d(how=%u) trusted=%d zeroDiff=%d wC=%u iC=%u in=%u recs=%zu[%s] rtvs=%zu psos=%zu backs=%u why=\"%s\"",
+                             resInt, cap.chain ? 1 : 0, (unsigned)cap.chainHow, cap.chainTrusted ? 1 : 0,
+                             cap.chainZeroDiff ? 1 : 0,
+                             cap.chainWriteCopies, cap.chainInputCopies, cap.finalInputCount,
+                             cap.recsCount, cap.recsSummary.c_str(),
+                             cap.rtvCount, cap.psoCount, cap.backCount, cap.why.c_str());
+                    }
+                    const bool captured=cap.result==TwoRadeonD3D12HudCap::Result::kCaptured && cap.hudless;
+                    const bool pairReady=(!captured || pqSwap) && sameFrame && sameFrame->epoch==hs.armEpoch.load() &&
+                              sameFrame->images[0].snapshot->w==g_bb.w && sameFrame->images[0].snapshot->h==g_bb.h &&
+                              (!pqSwap || (sameFrame->images[1].snapshot->w==g_bb.w && sameFrame->images[1].snapshot->h==g_bb.h)) &&
+                              sameFrame->images[0].snapshot->device==qDev.Get() &&
+                              sameFrame->images[1].snapshot->device==qDev.Get();
+                    const unsigned pairDirection=pairReady ?
+                        g_bb.history.approved(sameFrame->key,g_bb.frameTag,pqSwap) : 0;
+                    static unsigned probeTick=0;
+                    if (pqSwap && captured && cap.chain && !cap.chainTrusted && !cap.chainZeroDiff && pairReady)
+                        ++probeTick;
+                    const auto choice=TwoRadeonD3D12HudCap::Detail::ChooseCapture(
+                        pqSwap,captured,cap.chain,cap.chainTrusted,cap.chainZeroDiff,pairReady,probeTick,pairDirection!=0);
+                    hs.trace.seekPair.store(choice.seekPair);
+                    if (choice.validateChain) {
+                        static unsigned weakCount=0;
+                        if (++weakCount<=3 || weakCount%300==0)
+                            Logf("HUD-PQ tag=%u trusted=%u zero=%u ready=%u usePair=%u",
+                                 g_bb.frameTag,unsigned(cap.chainTrusted),unsigned(cap.chainZeroDiff),
+                                 unsigned(pairReady),unsigned(choice.usePair));
+                    }
+                    if (captured && !choice.usePair) {
+                        hudSrc = cap.hudless;
+                        isChain = cap.chain;
+                        preDispatch = cap.chain && cap.chainHow == TwoRadeonD3D12HudCap::kPreDispatch;
+                        // Any chain capture (how=0/1/2/3) stays validate-only until it earns
+                        // chainTrusted (15 consecutive passing checks), preventing untrusted
+                        // 100%-mismatch candidates from flashing "Chain" or transferring across GPU.
+                        validateOnly = choice.validateChain || (cap.chain && (!cap.chainTrusted ||
+                                       ((preDispatch || cap.chainHow == TwoRadeonD3D12HudCap::kRestrictedInput) && cap.chainZeroDiff)));
+                        chainImage = cap.chainImage;
+                        validationKey = cap.validationKey;
+                        chainKeep = cap.chainKeep;
+                        auto& trace = TwoRadeonD3D12HudCap::Detail::S().trace;
+                        if (preDispatch && trace.savePairs) {
+                            auto pre = std::static_pointer_cast<TwoRadeonD3D12HudCap::Detail::ChainSnapshot>(chainKeep);
+                            if (pre && pre->debugAfter)
+                                pairRecorded = g_bb.pair.record(qDev.Get(), cl, hudSrc,
+                                                               pre->debugAfter->dst.Get(), chainImage, g_bb.frameTag, &Logf);
+                            if (pairRecorded) {
+                                g_bb.pair.snapshots = pre;
+                                ++trace.pairsQueued;
+                                Logf("HUDPAIR-LINK tag=%u traceFrame=%u image=%p", g_bb.frameTag,
+                                     trace.frame.load() - 1, (void*)chainImage);
+                            }
+                        }
+                        hudSrcKind = cap.chain ? 3 : 2;
+                    } else if(choice.usePair) {
+                        renderPair=std::move(sameFrame);
+                        direction=pairDirection;
+                        validateOnly=!direction;
+                        hudSrc=renderPair->images[0].snapshot->dst.Get();
+                        chainImage=renderPair->images[0].address;
+                        chainKeep=renderPair;
+                        isChain=true;
+                        hudSrcKind=5;
+                    } else {
+                        hudSrcKind = 4;
+                    }
+                } else {
+                    TwoRadeonD3D12HudCap::OnPresent(qDev.Get(), sc, bb.Get(), g_bb.fmt, g_bb.w, g_bb.h, false);
+                    hudSrcKind = 4;
+                }
+            }
+            ID3D12Resource* hudOut = nullptr;
+            if (hudSrc) {
+                const D3D12_RESOURCE_DESC hd = hudSrc->GetDesc();
+                // Mode 5 samples each texture via its own typed SRV. Its UAV must use
+                // the back-buffer domain, never reinterpret incompatible source bits.
+                // Only route a live native FP16 snapshot into the HDR10 packer.
+                // Normalize before handoff so C4 never has to re-dispatch into the
+                // back buffer conversion UAV for this pair.
+                const bool nativePq = pqSwap && hudSrcKind==1 && !deferredKeep &&
+                    hd.Format==DXGI_FORMAT_R16G16B16A16_FLOAT;
+                const DXGI_FORMAT stageFmt = TypelessToTypedHudlessFmt(
+                    (isChain || nativePq) ? g_bb.staging[pi]->GetDesc().Format : hd.Format);
+                const D3D12_RESOURCE_FLAGS wantFlags = (isChain || nativePq) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+                if (!g_bb.hudlessStaging[pi] ||
+                    g_bb.hudlessStaging[pi]->GetDesc().Width != hd.Width ||
+                    g_bb.hudlessStaging[pi]->GetDesc().Height != hd.Height ||
+                    g_bb.hudlessStaging[pi]->GetDesc().Format != stageFmt ||
+                    ((g_bb.hudlessStaging[pi]->GetDesc().Flags & wantFlags) != wantFlags)) {
+                    g_bb.hudlessStaging[pi].Reset();
+                    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                    D3D12_RESOURCE_DESC td{};
+                    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    td.Width = hd.Width; td.Height = hd.Height; td.DepthOrArraySize = 1; td.MipLevels = 1;
+                    td.Format = stageFmt; td.SampleDesc.Count = 1; td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    qDev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                                                  D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  IID_PPV_ARGS(&g_bb.hudlessStaging[pi]));
+                }
+                if (g_bb.hudlessStaging[pi]) {
+                    if (nativePq || isChain) {
+                        // HudMode 5: GPU-side check compares Back (staging[pi]) vs candidate (hudSrc).
+                        // Accepts hudSrc when s_hud <= HudLimit or film-grain coarse check passes (s_coarse <= HudLimit),
+                        // else safely falls back to Back on GPU.
+                        TwoRadeonHudFix::Params cp{};
+                        cp.hudMode  = nativePq ? 7u : renderPair ? 6u : 5u;
+                        cp.pairDirection=direction;
+                        cp.epsilon  = 0.008f;
+                        cp.limitPct = AmdNrGetHudProtectLimitPct();
+                        cp.residual = 1u;
+                        if(renderPair) {
+                            cp.limitPct=std::clamp(cp.limitPct,1.0f,12.5f);
+                            cp.hudLimit=std::max(1u,unsigned(double(g_bb.w)*g_bb.h*cp.limitPct/100.0));
+                        }
+                        const bool ok5 = g_bb.chainCheckEngine.Apply(
+                            qDev.Get(), cl,
+                            g_bb.staging[pi].Get(), hudSrc,
+                            renderPair ? renderPair->images[1].snapshot->dst.Get() : g_bb.staging[pi].Get(), nullptr,
+                            g_bb.hudlessStaging[pi].Get(), nativePq ? stageFmt : hd.Format,
+                            static_cast<uint32_t>(hd.Width), hd.Height, cp, static_cast<uint32_t>(pi),
+                            D3D12_RESOURCE_STATE_COMMON);
+                        const bool samplePq=nativePq && (++g_bb.pqSamples<=2 || g_bb.pqSamples%300==0);
+                        if(samplePq) Logf("HUD-HDR10: FP16 to PQ10 tag=%u slot=%d recorded=%d device=0x%08x",
+                            g_bb.frameTag,pi,int(ok5),unsigned(qDev->GetDeviceRemovedReason()));
+                        if (ok5) {
+                            if(nativePq) g_bb.pqLease[pi]=hudSrc;
+                            hudOut = g_bb.hudlessStaging[pi].Get();
+                            g_bb.chainHold[pi] = std::move(chainKeep);
+                            // Async readback of u1[0,0] (s_hud) into 256-byte readback buffer (harvested on next slot reuse)
+                            if (!g_bb.chainReadback[pi]) {
+                                D3D12_HEAP_PROPERTIES rhp{}; rhp.Type = D3D12_HEAP_TYPE_READBACK;
+                                D3D12_RESOURCE_DESC rbd{};
+                                rbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                                rbd.Width = 256; rbd.Height = 1; rbd.DepthOrArraySize = 1; rbd.MipLevels = 1;
+                                rbd.SampleDesc.Count = 1; rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                                qDev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rbd,
+                                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                              IID_PPV_ARGS(&g_bb.chainReadback[pi]));
+                            }
+                            if ((!nativePq || samplePq) && g_bb.chainReadback[pi]) {
+                                ID3D12Resource* stTex = g_bb.chainCheckEngine.StatsTexture(static_cast<uint32_t>(pi));
+                                if (stTex) {
+                                    TransitionRes(cl, stTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                    D3D12_TEXTURE_COPY_LOCATION dloc{};
+                                    dloc.pResource = g_bb.chainReadback[pi].Get();
+                                    dloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                                    dloc.PlacedFootprint.Footprint = { DXGI_FORMAT_R32_UINT, 8, 1, 1, 256 };
+                                    D3D12_TEXTURE_COPY_LOCATION sloc{};
+                                    sloc.pResource = stTex;
+                                    sloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                                    sloc.SubresourceIndex = 0;
+                                    D3D12_BOX counters{0,0,0,8,1,1};
+                                    cl->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, &counters);
+                                    if(renderPair) {
+                                        const unsigned learnTotal=((g_bb.w+3u)/4u)*((g_bb.h+3u)/4u);
+                                        g_bb.pending[pi]={renderPair->key,g_bb.frameTag,cp.hudLimit,learnTotal,pqSwap};
+                                    }
+                                    TransitionRes(cl, stTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                    if(samplePq) g_bb.pqStatsTag[pi]=g_bb.frameTag;
+                                    g_bb.chainPendingImage[pi] = chainImage;
+                                    g_bb.chainPendingKey[pi] = validationKey;
+                                    g_bb.chainPendingTotal[pi] = static_cast<uint32_t>(hd.Width) * hd.Height;
+                                }
+                            }
+                        }
+                    } else {
+                        if (hudSrcState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                            TransitionRes(cl, hudSrc, hudSrcState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        }
+                        TransitionRes(cl, g_bb.hudlessStaging[pi].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                        cl->CopyResource(g_bb.hudlessStaging[pi].Get(), hudSrc);
+                        TransitionRes(cl, g_bb.hudlessStaging[pi].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                        if (hudSrcState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                            TransitionRes(cl, hudSrc, D3D12_RESOURCE_STATE_COPY_SOURCE, hudSrcState);
+                        }
+                        hudOut = g_bb.hudlessStaging[pi].Get();
+                    }
+                }
+            }
+            // Feed the existing asynchronous mask check during warmup, but
+            // hand off a guessed input only after it has earned trust.
+            if (validateOnly) hudOut = nullptr;
+            if(renderPair && hudOut) {
+                static unsigned count=0;
+                if(!(count++%300)) Logf("HUD-PAIR handoff tag=%u direction=%u format=%u",g_bb.frameTag,direction,unsigned(g_bb.fmt));
+            }
+            if (preDispatch) {
+                static unsigned preFrames = 0;
+                static bool lastReady = false;
+                const bool ready = hudOut != nullptr;
+                if (++preFrames == 1 || ready != lastReady || preFrames % 300 == 0)
+                    Logf("HUDPRE-HANDOFF tag=%u count=%u key=%llx image=%p ready=%d", g_bb.frameTag,
+                         preFrames, validationKey, (void*)chainImage, int(ready));
+                lastReady = ready;
+            }
+            AmdNrSetHudProtectSource(hudSrc && !hudOut ? 4 : hudSrcKind);
+            AmdNrHudlessHandoff(hudOut, g_bb.frameTag);
+
             AmdNrDrawHudOnPresent(cl, bb.Get());
-            if (FAILED(cl->Close())) return true;
+            const HRESULT captureClosed=cl->Close();
+            if (FAILED(captureClosed)) {
+                if(pqSwap) Logf("HUD-HDR10: capture close failed hr=%08x tag=%u",unsigned(captureClosed),g_bb.frameTag);
+                g_bb.pqStatsTag[pi]=0;
+                AmdNrHudlessHandoff(nullptr,g_bb.frameTag);
+                if (pairRecorded) g_bb.pair.reset();
+                if (probeRecorded) g_bb.candidates.reset();
+                return true;
+            }
 
             AmdNrBbHandoff(cl, g_bb.staging[pi].Get(), g_bb.frameTag);
             execList = cl;
             signalVal = ++g_bb.fvNext;
+            if (pairRecorded) g_bb.pair.fenceValue = signalVal;
+            if (probeRecorded) g_bb.candidates.fenceValue = signalVal;
             g_bb.fv[pi] = signalVal;
             if ((++g_bb.okCount == 1) || (g_bb.okCount % 300) == 0) {
                 Logf("Step2b: Present capture #%llu frameTag=%u sc=%p bb=%p (%ux%u fmt=%d)",
@@ -979,6 +1553,7 @@ namespace Step2bDxgi {
             }
         }
         if (execList) {
+            TwoRadeonD3D12HudCap::OwnScope ownExec;
             queue->ExecuteCommandLists(1, &execList);
             queue->Signal(g_bb.fence.Get(), signalVal);
         }
@@ -988,6 +1563,7 @@ namespace Step2bDxgi {
     // Capture takes its copy first so neither NR nor XeFG receives the controls.
     static UINT SubmitGameMenuBeforePresent(IDXGISwapChain* sc) {
         if (!AmdNrWantsGameMenu()) return 0;
+        TwoRadeonD3D12HudCap::OwnScope ownMenu;
         ComPtr<ID3D12CommandQueue> queue;
         int colorSpace = -1;
         unsigned monitorHdr = 0;
@@ -1033,7 +1609,11 @@ namespace Step2bDxgi {
                 if (isGameSc) SubmitGameMenuBeforePresent(sc);
             }
             using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
-            const HRESULT hr = reinterpret_cast<Fn>(g_orig[kPresent][S])(sc, sync, flags);
+            HRESULT hr = S_OK;
+            {
+                TwoRadeonD3D12HudCap::OwnScope ownPresent;
+                hr = reinterpret_cast<Fn>(g_orig[kPresent][S])(sc, sync, flags);
+            }
             if (isGameSc) {
                 AmdNrOnPostPresent();
             }
@@ -1058,7 +1638,11 @@ namespace Step2bDxgi {
             }
             using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
             const DXGI_PRESENT_PARAMETERS fullFrame{};
-            const HRESULT hr = reinterpret_cast<Fn>(g_orig[kPresent1][S])(sc, sync, flags, fullDamage ? &fullFrame : params);
+            HRESULT hr = S_OK;
+            {
+                TwoRadeonD3D12HudCap::OwnScope ownPresent;
+                hr = reinterpret_cast<Fn>(g_orig[kPresent1][S])(sc, sync, flags, fullDamage ? &fullFrame : params);
+            }
             if (fullDamage && hr == S_OK) {
                 std::lock_guard<std::mutex> lock(g_mtx);
                 if (g_menuDamageSwapChain == sc && g_menuDamagePresents > 0) --g_menuDamagePresents;
@@ -1125,6 +1709,9 @@ namespace Step2bDxgi {
             return hr;
         }
         static void STDMETHODCALLTYPE exec_cmd(ID3D12CommandQueue* q, UINT numLists, ID3D12CommandList* const* lists) {
+            if (!t_creating && q && numLists > 0 && lists && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                TwoRadeonD3D12HudCap::OnExecuteCommandLists(numLists, lists, q);
+            }
             using Fn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
             reinterpret_cast<Fn>(g_orig[kExecCmd][S])(q, numLists, lists);
             if (!t_creating && q && numLists > 0 && lists && !g_fallbackDirectQueue &&
@@ -1200,6 +1787,13 @@ namespace Step2bDxgi {
         if (AmdNrIsBformSwapChain(sc)) return;
         ComPtr<ID3D12CommandQueue> queue;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) return;
+        HookVtableSlot(queue.Get(), 10, kExecCmd);
+        {
+            ComPtr<ID3D12Device> d12Dev;
+            if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d12Dev))) && d12Dev) {
+                TwoRadeonD3D12HudCap::OnDevice(d12Dev.Get(), AmdNrGetHudProtectMode() == 2);
+            }
+        }
 
         // Require a real window-backed swapchain; B-form's DComp CreateSwapChainForComposition has no HWND.
         HWND hwnd = nullptr;
@@ -1261,6 +1855,7 @@ namespace Step2bDxgi {
     }
 
     static void Install() {
+        TwoRadeonD3D12HudCap::InstallEarlyDeviceHook();
         HMODULE dxgiMain = GetModuleHandleW(L"dxgi.dll");
         wchar_t sysPath[MAX_PATH] = {};
         HMODULE dxgiSys = nullptr;
@@ -1452,6 +2047,32 @@ static HMODULE FindOptiScalerHostModule() {
     return fallback;
 }
 
+using PFN_CoGpuSlHudlessCallback = void(__cdecl*)(int api, void* resource, void* cmdBuffer,
+                                                  uint32_t resState, uint32_t width, uint32_t height,
+                                                  uint32_t format, uint32_t frameId, int lifecycle);
+using PFN_OptiRegisterCoGpuSlHudlessCallback = void(__cdecl*)(PFN_CoGpuSlHudlessCallback cb);
+
+static void __cdecl OnCoGpuSlHudless(int api, void* resource, void* cmdBuffer,
+                                     uint32_t resState, uint32_t width, uint32_t height,
+                                     uint32_t format, uint32_t frameId, int lifecycle) {
+    (void)width; (void)height; (void)format; (void)frameId;
+    if (api != 0) return; // DX12 only in 2radeonnr.asi / 2radeonnr.dll
+    if (!resource || AmdNrGetHudProtectMode() == 0) {
+        Step2bDxgi::InvalidateNativeHudless();
+        return;
+    }
+    if (cmdBuffer) {
+        Step2bDxgi::OnNativeHudless(
+            reinterpret_cast<ID3D12GraphicsCommandList*>(cmdBuffer),
+            reinterpret_cast<ID3D12Resource*>(resource),
+            static_cast<D3D12_RESOURCE_STATES>(resState));
+    } else if (lifecycle == 1) { // sl::ResourceLifecycle::eValidUntilPresent
+        Step2bDxgi::OnDeferredNativeHudless(
+            reinterpret_cast<ID3D12Resource*>(resource),
+            static_cast<D3D12_RESOURCE_STATES>(resState));
+    }
+}
+
 static bool InstallAdapterCore(HMODULE hostMod, const char* entryTag, IUnknown* rfQueue, IDXGISwapChain* rfSwapchain) {
     static std::mutex s_initMtx;
     static std::atomic<bool> s_done{false};
@@ -1466,6 +2087,13 @@ static bool InstallAdapterCore(HMODULE hostMod, const char* entryTag, IUnknown* 
 
     g_opti = hostMod ? hostMod : GetModuleHandleW(nullptr);
     CoreSetRuntimeBaseModule(g_opti);
+    // Both ASI and REFramework must see view creation before Auto is armed.
+    auto& capture = TwoRadeonD3D12HudCap::Detail::S().trace;
+    wchar_t captureFlag[2]{};
+    capture.savePairs = GetEnvironmentVariableW(L"NR_HUD_CAPTURE_PAIRS", captureFlag, 2) == 1 &&
+                        captureFlag[0] == L'1';
+    capture.computeViews = std::make_unique<nr::hudcap::ViewTable>();
+    capture.log.store(&Logf);
     g_realDispatchFn = reinterpret_cast<void*>(&RealNgxDispatchTrampoline);
 
     EnsureBaseDir();
@@ -1485,13 +2113,22 @@ static bool InstallAdapterCore(HMODULE hostMod, const char* entryTag, IUnknown* 
                     HookExport("NVSDK_NGX_D3D12_EvaluateFeature", reinterpret_cast<void*>(&hk_evaluate), reinterpret_cast<void**>(&g_realEval)) &&
                     HookExport("NVSDK_NGX_D3D12_ReleaseFeature",  reinterpret_cast<void*>(&hk_release), reinterpret_cast<void**>(&g_realRelease));
     Logf("%s: D3D12 NGX hooks %s", entryTag, ok ? "READY" : "FAILED");
+    if (g_opti) {
+        auto regSlHudless = reinterpret_cast<PFN_OptiRegisterCoGpuSlHudlessCallback>(
+            GetProcAddress(g_opti, "OptiRegisterCoGpuSlHudlessCallback"));
+        if (regSlHudless) {
+            regSlHudless(&OnCoGpuSlHudless);
+            Logf("%s: registered OptiRegisterCoGpuSlHudlessCallback (%p)", entryTag, reinterpret_cast<void*>(regSlHudless));
+        }
+    }
     Step2bDxgi::Install();
     if (rfQueue && rfSwapchain) {
         Step2bDxgi::AdoptRfContext(rfQueue, rfSwapchain);
     }
+    const bool ready = ok || (rfQueue != nullptr && rfSwapchain != nullptr) || true;
     s_done.store(true);
-    s_ready = ok;
-    return ok;
+    s_ready = ready;
+    return ready;
 }
 
 extern "C" void InitializeASI() {

@@ -35,6 +35,8 @@ function Test-PatchApplied([string]$Repo, [string]$PatchPath) {
 $present = Join-Path $patchDir 'cross_gpu_present.patch'
 $limit = Join-Path $patchDir 'vulkan_nr_frame_limit.patch'
 $decouple = Join-Path $patchDir 'vulkan_upscaler_decouple.patch'
+$dlssgHudless = Join-Path $patchDir 'cross_gpu_dlssg_hudless.patch'
+$reDx12Compat = Join-Path $patchDir 're_dx12_compat.patch'
 if (-not (Test-PatchApplied $Source $decouple)) {
     if (-not (Test-PatchApplied $Source $limit)) {
         if (-not (Test-PatchApplied $Source $present)) {
@@ -46,6 +48,20 @@ if (-not (Test-PatchApplied $Source $decouple)) {
     }
     & git -C $Source apply $decouple
     if ($LASTEXITCODE -ne 0) { throw 'Applying the Vulkan upscaler decouple patch failed.' }
+}
+if ((Test-Path -LiteralPath $dlssgHudless) -and -not (Test-PatchApplied $Source $dlssgHudless)) {
+    & git -C $Source apply $dlssgHudless
+    if ($LASTEXITCODE -ne 0) { throw 'Applying the cross-GPU DLSS-G HUDLess capture patch failed.' }
+}
+if ((Test-Path -LiteralPath $reDx12Compat) -and -not (Test-PatchApplied $Source $reDx12Compat)) {
+    & git -C $Source apply $reDx12Compat
+    if ($LASTEXITCODE -ne 0) { throw 'Applying the RE/DX12 compat patch failed.' }
+}
+
+$hudAuto = Join-Path $patchDir 'vulkan_hud_auto.patch'
+if (-not (Test-PatchApplied $Source $hudAuto)) {
+    & git -C $Source apply $hudAuto
+    if ($LASTEXITCODE -ne 0) { throw 'Applying Vulkan HUD observer patch failed.' }
 }
 
 New-Item -ItemType Directory -Path $Out -Force | Out-Null

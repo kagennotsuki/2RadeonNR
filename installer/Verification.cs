@@ -233,6 +233,7 @@ namespace RadeonInstaller
                         }
                     }
                     var config = new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni)));
+                    AssertMenuShortcuts(config);
                     Assert(config.Get("Plugins", "LoadAsiPlugins") == "true", "加载 ASI");
                     if (vulkan)
                         Assert(config.Get("Upscalers", "VulkanUpscaler") == "auto", "Vulkan 超分配置已解除强制绑定");
@@ -252,6 +253,8 @@ namespace RadeonInstaller
                     Assert(File.Exists(weight), "切换前存在权重");
                     string other = Path.Combine(game.Root, "other-mod.txt");
                     File.WriteAllText(other, "dummy independent mod");
+                    config.Set("Menu", "FpsShortcutKey", "0x78");
+                    File.WriteAllText(Path.Combine(game.Root, Installer.OptiIni), config.ToString());
                     File.AppendAllText(Path.Combine(game.Root, Installer.OptiIni), "\r\n[Custom]\r\nPreserveMe = yes\r\n");
                     installer.Install(game, optOptiOnly, installer.Plan(game, optOptiOnly, new Settings()), report);
                     Assert(!File.Exists(Path.Combine(game.Root, "dlssnr_core.dll")) &&
@@ -259,6 +262,7 @@ namespace RadeonInstaller
                            !File.Exists(weight), "切回仅 OptiScaler 一并清理游戏目录权重");
                     Assert(new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni))).Get("Custom", "PreserveMe") == "yes", "切换后保留其他配置");
                     Assert(Paths.Same(menuHash, Paths.Hash(menu)), "切换组件保留菜单设置");
+                    Assert(new Ini(File.ReadAllText(Path.Combine(game.Root, Installer.OptiIni))).Get("Menu", "FpsShortcutKey") == "0x78", "切换组件保留自定义快捷键");
                     Assert(File.Exists(proxy) && File.Exists(other), "切换后保留无关文件");
                     log.Add(game.Api + " 独立路线切换、权重硬校验、文件哈希与默认值通过。");
                 }
@@ -303,43 +307,92 @@ namespace RadeonInstaller
                 bool blockedVkOpenNr = false;
                 try { installer.Plan(vk, new InstallOptions { OptiSource = "opennr", OpenRr = false, CrossGpuNr = true, WeightSource = weightSeed }, new Settings()); }
                 catch (IOException) { blockedVkOpenNr = true; }
-                Assert(blockedVkOpenNr, "Vulkan 跨卡 NR 拦截 OpenNR 宿主选择");
+                Assert(blockedVkOpenNr, "已弃用的 OpenNR 宿主选择被统一拦截");
 
                 File.Copy(dlssdOld, Path.Combine(re9.Root, "nvngx_dlssd.dll"), true);
                 byte[] vanillaRe9Dlssd = File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll"));
                 bool blockedRe9OldDlssd = false;
-                try { installer.Plan(re9, new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = false }, new Settings()); }
+                try { installer.Plan(re9, new InstallOptions { OptiSource = "redotter", OpenRr = true, CrossGpuNr = false }, new Settings()); }
                 catch (IOException) { blockedRe9OldDlssd = true; }
-                Assert(blockedRe9OldDlssd, "RE9 原版 310.3.0 不满足 OpenRR 版本要求");
+                Assert(blockedRe9OldDlssd, "RE9 原版 310.3.0 不满足 OtterRR 版本要求");
                 VerifyDlssd(installer, re9, fixDir, dlssdGood, dlssnr3109, report);
-                var re9OpenNrRr = new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = false, DlssdSource = dlssdGood };
-                installer.Install(re9, re9OpenNrRr, installer.Plan(re9, re9OpenNrRr, new Settings()), report);
-                Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")) &&
-                       !File.Exists(Path.Combine(re9.Root, "dlssnr_core.dll")) &&
-                       !File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 选 OpenNR 独立安装 OpenRR");
-                var re9Full = new InstallOptions { OptiSource = "opennr", OptiPatcher = true, OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood };
-                installer.Install(re9, re9Full, installer.Plan(re9, re9Full, new Settings()), report);
-                Assert(File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 部署 REFramework 插件");
-                Assert(File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) && File.Exists(Path.Combine(re9.Root, "dinput8.dll")), "RE9 部署 OpenNR OpenRR 与 REFramework");
-                Assert(File.Exists(Path.Combine(re9.Root, Installer.OptiPatcherTarget)), "RE9 可同时部署 OptiPatcher.asi");
-                Assert(!File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "OtterRR.asi")), "RE 路线不安装 OtterRR");
-                Assert(!File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "RE9 不双装 OptiScaler ASI");
-                var re9Ini = new Ini(File.ReadAllText(Path.Combine(re9.Root, Installer.OptiIni)));
-                Assert(re9Ini.Get("Upscalers", "Dx12Upscaler") == "opennr-rr" && re9Ini.Get("OpenNR-RR", "Enabled") == "true" && re9Ini.Get("NR", "Enabled") == "false" && re9Ini.Get("DlssNr", "Enabled") == "false" &&
-                       re9Ini.Get("Plugins", "LoadAsiPlugins") == "true", "RE9 OpenRR + OptiPatcher 配置");
+                bool blockedRe9OpenNr = false;
+                try { installer.Plan(re9, new InstallOptions { OptiSource = "opennr", OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood }, new Settings()); }
+                catch (IOException) { blockedRe9OpenNr = true; }
+                Assert(blockedRe9OpenNr, "RE9 路线同样拦截已弃用的 OpenNR 宿主选择");
+
+                // 1.2.0 验收：RE 引擎统一使用 RedOtter 宿主 + 非 ASI 独立版 OtterRR + REFramework
+                var re9RedOtter = new InstallOptions { OptiSource = "redotter", OptiPatcher = false, OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood };
+                installer.Install(re9, re9RedOtter, installer.Plan(re9, re9RedOtter, new Settings()), report);
+                Assert(File.Exists(Path.Combine(re9.Root, "OptiScaler", "custom", "OtterRR", "dlssd", "nvngx_dlssd.dll")) &&
+                       !File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "OtterRR.asi")) &&
+                       !File.Exists(Path.Combine(re9.Root, "OptiScaler", "plugins", "2radeonnr.asi")) &&
+                       File.Exists(Path.Combine(re9.Root, "OtterRR", "nvngx_dlssd.dll")) &&
+                       File.Exists(Path.Combine(re9.Root, "OtterRR.ini")) &&
+                       File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")) &&
+                       File.Exists(Path.Combine(re9.Root, "dinput8.dll")) &&
+                       File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd), "RE9 统一部署 RedOtter 非 ASI 独立版 OtterRR 与 REFramework 且不覆写原版 nvngx_dlssd.dll");
+                var re9RedIni = new Ini(File.ReadAllText(Path.Combine(re9.Root, Installer.OptiIni)));
+                AssertMenuShortcuts(re9RedIni);
+                Assert(re9RedIni.Get("Plugins", "LoadAsiPlugins") == "false" &&
+                       re9RedIni.Get("FrameGen", "Enabled") == "true" &&
+                       re9RedIni.Get("FrameGen", "FGInput") == "dlssg" &&
+                       re9RedIni.Get("FrameGen", "FGOutput") == "nofg", "RE9 RedOtter 保持 LoadAsiPlugins=false 且开启 1x 空壳 DLSS-G HUD 保护");
                 installer.Install(re9, optOptiOnly, installer.Plan(re9, optOptiOnly, new Settings()), report);
                 Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
-                       !File.Exists(Path.Combine(re9.Root, "OpenNrRrRuntime.dll")) &&
-                       !File.Exists(Path.Combine(re9.Root, "OptiScaler", "amd_fidelityfx_denoiser_dx12.dll")), "RE9 切回 RedOtter 仅 OptiScaler 还原原版 nvngx_dlssd.dll 并清理 OpenNR 库");
-                Assert(installer.Uninstall(re9, report) == 0, "卸载 RE9");
-                Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
+                       !File.Exists(Path.Combine(re9.Root, "OptiScaler", "custom", "OtterRR", "dlssd", "nvngx_dlssd.dll")) &&
+                       !File.Exists(Path.Combine(re9.Root, "OtterRR.ini")) &&
+                       !File.Exists(Path.Combine(re9.Root, "reframework", "plugins", "2radeonnr.dll")), "RE9 切回仅 OptiScaler 清理独立版 OtterRR 与 REFramework 插件");
+                Assert(installer.Uninstall(re9, report) == 0 &&
+                       File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
                        !Directory.Exists(Path.Combine(re9.Root, "dlssnr-amd")), "RE9 卸载保持原版 nvngx_dlssd.dll 并清理权重目录");
                 File.Delete(Path.Combine(re9.Root, "nvngx_dlssd.dll"));
 
-                var dxOpenNr = new InstallOptions { OptiSource = "opennr", OpenRr = false, CrossGpuNr = false };
-                installer.Install(dx, dxOpenNr, installer.Plan(dx, dxOpenNr, new Settings()), report);
-                Assert(File.Exists(Path.Combine(dx.Root, dx.Proxy)) && !File.Exists(Path.Combine(dx.Root, "dinput8.dll")), "普通 DX12 选 OpenNR 不误装 REFramework dinput8.dll");
-                Assert(installer.Uninstall(dx, report) == 0, "卸载普通 DX12 OpenNR 测试");
+                // 1.2.0 新增验收：DX11 路线安装、32 位拦截、选项互斥与卸载清理
+                Game dx11Game = FakeGame(Path.Combine(exeRoot, "BG3"), "bg3_dx11.exe");
+                Assert(dx11Game.Api == "DX11" && dx11Game.Proxy == "dxgi.dll", "bg3_dx11.exe 默认识别为 DX11 路线");
+                bool blockedDx11Rr = false;
+                try { installer.Plan(dx11Game, new InstallOptions { OpenRr = true, CrossGpuNr = true, WeightSource = weightSeed, DlssdSource = dlssdGood }, new Settings()); }
+                catch (IOException) { blockedDx11Rr = true; }
+                Assert(blockedDx11Rr, "DX11 禁止安装 OpenRR");
+                bool blockedDx11OpenNr = false;
+                try { installer.Plan(dx11Game, new InstallOptions { OptiSource = "opennr", OpenRr = false, CrossGpuNr = true, WeightSource = weightSeed }, new Settings()); }
+                catch (IOException) { blockedDx11OpenNr = true; }
+                Assert(blockedDx11OpenNr, "DX11 跨卡 NR 拦截 OpenNR 宿主选择");
+                var dx11Opt = new InstallOptions { OpenRr = false, CrossGpuNr = true, WeightSource = weightSeed };
+                var dx11Plan = installer.Plan(dx11Game, dx11Opt, new Settings());
+                installer.Install(dx11Game, dx11Opt, dx11Plan, report);
+                Assert(File.Exists(Path.Combine(dx11Game.Root, "dxgi.dll")) &&
+                       File.Exists(Path.Combine(dx11Game.Root, "OptiScaler", "plugins", "2radeonnr_dx11.asi")) &&
+                       File.Exists(Path.Combine(dx11Game.Root, "2radeonnr_vulkan_worker.dll")) &&
+                       File.Exists(Path.Combine(dx11Game.Root, "dlssnr_core.dll")) &&
+                       !File.Exists(Path.Combine(dx11Game.Root, "OptiScaler", "plugins", "2radeonnr_vk.asi")) &&
+                       !File.Exists(Path.Combine(dx11Game.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "DX11 部署 2radeonnr_dx11.asi + 统一副卡模块且不误装 DX12/Vulkan 插件");
+                var dx11Ini = new Ini(File.ReadAllText(Path.Combine(dx11Game.Root, Installer.OptiIni)));
+                AssertMenuShortcuts(dx11Ini);
+                Assert(dx11Ini.Get("Plugins", "LoadAsiPlugins") == "true" && dx11Ini.Get("FrameGen", "Enabled") == "false", "DX11 配置开启 LoadAsiPlugins 且关闭 DLSSG");
+                Assert(installer.Uninstall(dx11Game, report) == 0 &&
+                       !File.Exists(Path.Combine(dx11Game.Root, "OptiScaler", "plugins", "2radeonnr_dx11.asi")) &&
+                       !File.Exists(Path.Combine(dx11Game.Root, "2radeonnr_vulkan_worker.dll")), "DX11 卸载彻底清理插件与统一副卡模块");
+
+                // 校验：32 位 PE 程序在 DX11 路线下被明确拦截
+                string pe32Dir = Path.Combine(exeRoot, "OldDx11x86");
+                Directory.CreateDirectory(pe32Dir);
+                string pe32Exe = Path.Combine(pe32Dir, "old32.exe");
+                byte[] pe32Stub = new byte[0x80];
+                pe32Stub[0] = (byte)'M'; pe32Stub[1] = (byte)'Z';
+                pe32Stub[0x3C] = 0x40;
+                pe32Stub[0x40] = (byte)'P'; pe32Stub[0x41] = (byte)'E';
+                pe32Stub[0x44] = 0x4C; pe32Stub[0x45] = 0x01; // IMAGE_FILE_MACHINE_I386
+                File.WriteAllBytes(pe32Exe, pe32Stub);
+                Game pe32Game = Game.FromExe(pe32Exe);
+                pe32Game.Api = "DX11";
+                bool blockedPe32 = false;
+                try { installer.Plan(pe32Game, dx11Opt, new Settings()); }
+                catch (IOException ex) { blockedPe32 = ex.Message.Contains("32 位"); }
+                Assert(blockedPe32, "DX11 路线拦截 32 位 PE 主程序");
+
+                Assert(!package.Files.Any(f => f.Group == "rehost" || f.Group == "rebase" || f.Group == "reopenrr" || f.Group == "reoptiini"), "离线包已彻底移除弃用的 OpenNR 底座");
                 Assert(package.Files.Any(f => f.Group == "optipatcher" && f.Target == Installer.OptiPatcherTarget), "离线包附带 OptiPatcher.asi");
                 Assert(File.Exists(Path.Combine(packageRoot, "来源目录说明.md")), "离线包附带来源目录说明");
                 Assert(package.Files.Any(f => f.Group == "modeltools" && f.Target == "dlssnr_extract_model.exe") &&
@@ -536,27 +589,21 @@ namespace RadeonInstaller
             MakeVersionDll(v9, "310.9.0.0");
             Directory.CreateDirectory(Path.GetDirectoryName(bad));
             File.WriteAllText(bad, "broken");
-            Assert(installer.HasOpenRr020, "OpenRR 0.2.0 运行库摘要");
-            foreach (string path in new[] { v7, v9, good })
-            {
-                var plan = installer.Plan(game, new InstallOptions { OptiSource = "opennr", OpenRr = true,
-                    CrossGpuNr = false, DlssdSource = path }, new Settings());
-                Assert(Paths.Same(plan.DlssdPath, path) && plan.DlssdHash == Paths.Hash(path), "指定光线重建文件");
-                report(plan.DlssdPath + " SHA256 " + plan.DlssdHash);
-                if (path != good) Assert(!DlssdReport.Inspect(game, path, false).Ready, "旧路线不放宽");
-            }
+            Assert(!DlssdReport.Inspect(game, v7, false).Ready && !DlssdReport.Inspect(game, v9, false).Ready, "OtterRR 拒绝 310.7.128 / 310.9.0");
+            var plan = installer.Plan(game, new InstallOptions { OptiSource = "redotter", OpenRr = true,
+                CrossGpuNr = false, DlssdSource = good }, new Settings());
+            Assert(Paths.Same(plan.DlssdPath, good) && plan.DlssdHash == Paths.Hash(good), "指定光线重建文件");
+            report(plan.DlssdPath + " SHA256 " + plan.DlssdHash);
             foreach (string path in new[] { bad, nr, Path.Combine(fixtures, "missing", file), root })
-                Assert(!DlssdReport.Inspect(game, path, true).Ready, "拒绝损坏、错误类型、缺失和旧模型");
+                Assert(!DlssdReport.Inspect(game, path, false).Ready, "拒绝损坏、错误类型、缺失和旧模型");
             Directory.CreateDirectory(Path.GetDirectoryName(sl));
             File.Copy(v7, sl);
             try
             {
-                Assert(DlssdReport.Inspect(game, null, true).SourcePath == sl, "根目录版本过旧时选择 streamline");
-                Assert(DlssdReport.Inspect(game, null, false).SourcePath == null, "旧路线不搜索 streamline");
+                Assert(DlssdReport.Inspect(game, null, false).SourcePath == null, "不搜索 streamline 旧版本");
                 File.Copy(good, root, true);
-                Assert(DlssdReport.Inspect(game, null, true).SourcePath == root, "合格的根目录优先");
-                Assert(DlssdReport.Inspect(game, v9, true).SourcePath == v9, "用户选择优先");
-                Assert(!DlssdReport.Inspect(game, bad, true).Ready, "显式选择损坏文件不静默回退");
+                Assert(DlssdReport.Inspect(game, null, false).SourcePath == root, "合格的根目录优先");
+                Assert(!DlssdReport.Inspect(game, bad, false).Ready, "显式选择损坏文件不静默回退");
             }
             finally { File.WriteAllBytes(root, original); File.Delete(sl); }
         }
@@ -626,6 +673,14 @@ namespace RadeonInstaller
                 }
                 VerifySiblingBounds(control, layout);
             }
+        }
+
+        static void AssertMenuShortcuts(Ini ini)
+        {
+            Assert(ini.Get("Menu", "ShortcutKey") == "auto" &&
+                   ini.Get("Menu", "FpsShortcutKey") == "-1" &&
+                   ini.Get("Menu", "FpsCycleShortcutKey") == "-1" &&
+                   ini.Get("Menu", "FGShortcutKey") == "-1", "OptiScaler 默认仅保留菜单快捷键");
         }
 
         static void Assert(bool condition, string name)

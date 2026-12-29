@@ -13,6 +13,7 @@ enum TwoRadeonNrVulkanFlag : uint32_t {
     TWO_RADEON_NR_VK_FLAG_RESET_HISTORY  = 1u << 4,
     TWO_RADEON_NR_VK_FLAG_PQ             = 1u << 5,
     TWO_RADEON_NR_VK_FLAG_AUTO_EXPOSURE  = 1u << 6,
+    TWO_RADEON_NR_VK_FLAG_HUD_ALPHA_MASK = 1u << 16,
 };
 
 struct TwoRadeonNrVulkanGuideRect {
@@ -37,9 +38,10 @@ struct TwoRadeonNrVulkanBInput {
     UINT64 auxReadyValue;
     ID3D12Fence* auxRetired;
     UINT64 auxRetiredValue;
-    uint32_t size;              // 0 for legacy/probe callers; sizeof(TwoRadeonNrVulkanBInput) when HDR fields are populated
-    int32_t colorSpace;         // DXGI_COLOR_SPACE_TYPE when size >= sizeof(TwoRadeonNrVulkanBInput)
+    uint32_t size;              // 0 for legacy/probe callers; sizeof(TwoRadeonNrVulkanBInput) when HDR/hudless fields are populated
+    int32_t colorSpace;         // DXGI_COLOR_SPACE_TYPE when size >= offsetof(..., colorSpace)
     float windowsWhiteNits;     // Windows SDR content brightness in nits (0 = unknown/SDR)
+    ID3D12Resource* hudless;    // Optional shared HUD-less color texture in COMMON state (same fmt/size as color)
 };
 
 struct TwoRadeonNrVulkanRuntimeParams {
@@ -105,6 +107,8 @@ TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanOnPostPresent();
 TWO_RADEON_NR_VULKAN_B_EXPORT float TwoRadeonNrVulkanFrameLimit();
 TWO_RADEON_NR_VULKAN_B_EXPORT void* TwoRadeonNrVulkanMenuPresent(const void* presentInfo, void* priorWait);
 TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanMenuRelease(void* device, void* swapchain);
+TWO_RADEON_NR_VULKAN_B_EXPORT int TwoRadeonNrVulkanGetHudProtectMode();
+TWO_RADEON_NR_VULKAN_B_EXPORT void TwoRadeonNrVulkanSetHudProtectSource(int src);
 }
 
 #undef TWO_RADEON_NR_VULKAN_B_EXPORT

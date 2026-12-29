@@ -2,6 +2,7 @@
     [Parameter(Mandatory = $true)][string]$VulkanInclude,
     [string]$Out = (Join-Path $PSScriptRoot '..\out\vulkan-provider'),
     [switch]$Probe,
+    [switch]$HudProbe,
     [string]$VulkanLibrary
 )
 
@@ -39,14 +40,20 @@ try {
     $command = '"{0}" >nul && cl {1}' -f $vcvars,$args
     & cmd.exe /c $command
     if ($LASTEXITCODE -ne 0) { throw "Vulkan provider compile failed ($LASTEXITCODE)." }
-    if ($Probe -or $VulkanLibrary) {
+    if ($Probe -or $VulkanLibrary -or $HudProbe) {
         $probeName = 'vulkan_interop_probe'
         $probeLibrary = ''
         if ($VulkanLibrary) {
             $probeName = 'vulkan_rr_guides_probe'
             $probeLibrary = '"{0}"' -f $VulkanLibrary
         }
+        $probeMode = ''
+        if ($HudProbe) {
+            if ($VulkanLibrary) { throw 'Use -HudProbe separately from -VulkanLibrary.' }
+            $probeMode = '/DNR_VK_HUD_PROBE'
+        }
         $probeArgs = @(
+            $probeMode
             '/nologo /O2 /MT /EHsc /W4 /std:c++20 /utf-8'
             '/DNOMINMAX /DWIN32_LEAN_AND_MEAN /DVK_USE_PLATFORM_WIN32_KHR'
             "/I""$src"" /I""$src\vulkan"" /I""$VulkanInclude"""

@@ -13,6 +13,7 @@ namespace RadeonInstaller
 {
     static class Program
     {
+        internal static string RestartPath;
         [STAThread]
         static int Main(string[] args)
         {
@@ -43,6 +44,11 @@ namespace RadeonInstaller
                 catch (Exception ex) { MessageBox.Show(ex.Message, "2RadeonNR", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
                 finally { app.ReleaseMutex(); }
             }
+            if (RestartPath != null)
+            {
+                try { Process.Start(new ProcessStartInfo(RestartPath) { WorkingDirectory = Path.GetDirectoryName(RestartPath), UseShellExecute = false }); }
+                catch (Exception e) { MessageBox.Show("请手动打开新版安装器。\n" + e.Message, "热更新"); }
+            }
             return 0;
         }
     }
@@ -64,8 +70,8 @@ namespace RadeonInstaller
             "• 相机滤镜上游：D-PhoebeFOX / CameraFilters v4.1.2（https://github.com/D-PhoebeFOX/CameraFilters）\r\n" +
             "• XeFG 帧生成加速与发牌器参考：FakeMichau / dlssg-to-xefg（b17/b18/b20/b22）· Coldwood1026 / OptiScalerDp4aUnlock（GPL-3.0）\r\n" +
             "• N 卡副卡转发器参考：janblade / OptiScaler-F5-DLSSNR-Multipass（离线包不含任何 NVIDIA 专有权重）\r\n" +
-            "• 普通 DX12（OptiScaler 10.0.0-dev + OtterRR 2.0.1 含 RDNA3 全档适配）与权重转换工具：RedOtter 2.3.3（TheAutomatic）\r\n" +
-            "• RE 引擎（OptiScaler 0.7.2-opennr + OpenRR 0.2.0）：OpenNR（zmodelerlover / MatheusFerreiraS） · REFramework：praydog"
+            "• 全路线统一宿主（OptiScaler 10.0.0-dev + OtterRR 2.0.1 含 RDNA3 全档与 RE 引擎非 ASI 独立版）与权重转换工具：RedOtter 2.3.3（TheAutomatic）\r\n" +
+            "• RE 引擎插件加载框架（REFramework）：praydog（旧 OpenNR 0.7.2 底座已弃用）"
         );
         readonly ComboBox gameRoute = Combo("游戏接口");
         readonly ComboBox proxySelect = Combo("代理 DLL");
@@ -88,6 +94,7 @@ namespace RadeonInstaller
         readonly Button scan = ButtonText("重新扫描");
         readonly Button browse = ButtonText("手动选游戏");
         readonly Button removeCustom = ButtonText("移除选中");
+        readonly Button update = ButtonText("热更新");
         readonly Button help = ButtonText("使用帮助");
         readonly Button adopt = ButtonText("接管旧安装");
         readonly Button install = ButtonText("预览并安装");
@@ -171,7 +178,7 @@ namespace RadeonInstaller
             banner.Controls.AddRange(new Control[] { freeNotice, authorText, repoLink });
             layout.Controls.Add(banner, 0, 0);
 
-            var toolbar = Flow(scan, browse, removeCustom, help, removeAll);
+            var toolbar = Flow(scan, browse, removeCustom, update, help, removeAll);
             layout.Controls.Add(toolbar, 0, 1);
 
             var middle = Table(2);
@@ -295,7 +302,8 @@ namespace RadeonInstaller
             gameRoute.Items.AddRange(new object[] {
                 "DX12（常规游戏）",
                 "RE 引擎（REFramework）",
-                "Vulkan"
+                "Vulkan",
+                "DX11（常规 / 无超分游戏）"
             });
             gameRoute.SelectedIndex = 0;
             proxySelect.Items.AddRange(new object[] {
@@ -304,8 +312,7 @@ namespace RadeonInstaller
             });
             proxySelect.SelectedIndex = 0;
             optiSource.Items.AddRange(new object[] {
-                "RedOtter（其他游戏选此项 · 10.0.0-dev）",
-                "OpenNR（RE 引擎选此项 · 0.7.2-opennr）"
+                "RedOtter（全路线统一宿主 · 10.0.0-dev）"
             });
             optiSource.SelectedIndex = 0;
             model.Items.AddRange(ModelLabels);
@@ -331,6 +338,7 @@ namespace RadeonInstaller
             scan.Click += async (sender, args) => await Scan();
             browse.Click += (sender, args) => Browse();
             removeCustom.Click += (sender, args) => RemoveSelected();
+            update.Click += async (sender, args) => await UpdateInstaller();
             help.Click += (sender, args) => OpenHelp();
             install.Click += async (sender, args) => await Install();
             adopt.Click += async (sender, args) => await Adopt();
@@ -439,11 +447,12 @@ namespace RadeonInstaller
         {
             Game game = Selected;
             bool isVulkan = game != null && string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+            bool isDx11 = game != null && string.Equals(game.Api, "DX11", StringComparison.OrdinalIgnoreCase);
             bool nr = optNr.Checked;
             return new InstallOptions {
-                OptiSource = isVulkan && nr ? "redotter" : (optiSource.SelectedIndex == 1 ? "opennr" : "redotter"),
+                OptiSource = "redotter",
                 OptiPatcher = optPatcher.Checked,
-                OpenRr = !isVulkan && optOpenRr.Checked,
+                OpenRr = !isVulkan && !isDx11 && optOpenRr.Checked,
                 CrossGpuNr = nr,
                 NvidiaBackend = nr && installer.HasNvidiaBackendPayload && optNvBackend.Checked,
                 WeightSource = weightPath.Text,
@@ -457,21 +466,23 @@ namespace RadeonInstaller
             Game game = Selected;
             bool hasGame = game != null && game.Supported;
             bool isVulkan = hasGame && string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+            bool isDx11 = hasGame && string.Equals(game.Api, "DX11", StringComparison.OrdinalIgnoreCase);
+            bool noRrApi = isVulkan || isDx11;
             bool installOpenRr = hasGame && optOpenRr.Checked;
             bool installNr = hasGame && optNr.Checked;
-            bool invalidVkRr = isVulkan && installOpenRr;
-            bool invalidVkOpenNr = isVulkan && installNr && optiSource.SelectedIndex == 1;
+            bool invalidNoRr = noRrApi && installOpenRr;
+            bool pe32Blocked = isDx11 && Game.IsPe32(game.Executable);
 
-            scan.Enabled = browse.Enabled = !busy;
+            update.Enabled = scan.Enabled = browse.Enabled = !busy;
             removeCustom.Enabled = !busy && game != null;
             games.Enabled = !busy;
             gameRoute.Enabled = proxySelect.Enabled = !busy && hasGame;
             optPatcher.Enabled = !busy && hasGame;
             optOpenRr.Enabled = !busy && hasGame;
-            optOpenRr.Text = isVulkan ? "安装 OpenRR（Vulkan 暂不适用）" : "安装 OpenRR";
+            optOpenRr.Text = isVulkan ? "安装 OpenRR（Vulkan 暂不适用）" : (isDx11 ? "安装 OpenRR（DX11 暂不适用）" : "安装 OpenRR");
             optNr.Enabled = !busy && hasGame;
             optNvBackend.Enabled = !busy && installNr && installer.HasNvidiaBackendPayload;
-            optiSource.Enabled = !busy && hasGame;
+            optiSource.Enabled = false;
             dlssdPath.Enabled = browseDlssd.Enabled = !busy && installOpenRr;
             weightPath.Enabled = browseDll.Enabled = browseWeights.Enabled = model.Enabled = enableNr.Enabled = !busy && installNr;
             nvDllPath.Enabled = browseNvDll.Enabled = !busy && installNr && installer.HasNvidiaBackendPayload && optNvBackend.Checked;
@@ -487,27 +498,27 @@ namespace RadeonInstaller
             var notes = new List<string>();
             if (hasGame)
             {
-                if (invalidVkOpenNr)
-                    notes.Add("注意：Vulkan + 跨卡 NR 必须使用 2RadeonNR Vulkan 宿主，请将「OptiScaler」选为 RedOtter。");
-                else if (isVulkan && installNr)
-                    notes.Add("OptiScaler：Vulkan 跨卡 NR 使用 2RadeonNR Vulkan 宿主 + RedOtter FFX 库（RE 引擎选 OpenNR，其余选 RedOtter）。");
-                else if (game.IsReframework && optiSource.SelectedIndex != 1)
-                    notes.Add("提示：当前按 RE 引擎部署，建议将「OptiScaler」选为 OpenNR；其他游戏才选 RedOtter。");
-                else if (!game.IsReframework && optiSource.SelectedIndex == 1)
-                    notes.Add("提示：当前按常规接口部署，建议将「OptiScaler」选为 RedOtter（仅 RE 引擎推荐 OpenNR）。");
+                if (pe32Blocked)
+                    notes.Add("注意：检测到 32 位游戏主程序，OptiScaler 与 2RadeonNR DX11 路线仅支持 64 位（x64）游戏。");
+                if (isVulkan && installNr)
+                    notes.Add("OptiScaler：Vulkan 跨卡 NR 使用 2RadeonNR 定制宿主（原生无界面底图优先 + 通用单通道拆分/链式兜底）。");
+                else if (isDx11 && installNr)
+                    notes.Add("OptiScaler：DX11 跨卡 NR 部署 2radeonnr_dx11.asi + 统一副卡模块（自动兼容有/无超分 DX11 游戏及链式 HUD 保护）。");
+                else if (game.IsReframework)
+                    notes.Add(installOpenRr
+                        ? "OptiScaler：RE 引擎统一使用 RedOtter 宿主 + REFramework（跨卡 NR）与非 ASI 独立版 OtterRR（OptiScaler\\custom\\OtterRR\\dlssd\\nvngx_dlssd.dll），旧 OpenNR 底座已弃用。"
+                        : "OptiScaler：RE 引擎统一使用 RedOtter 宿主 + REFramework（含 1x 空壳 DLSS-G 原生 HUD 保护，旧 OpenNR 底座已弃用）。");
                 else
-                    notes.Add(optiSource.SelectedIndex == 1
-                        ? "OptiScaler：OpenNR（0.7.2-opennr · RE 引擎推荐；其他游戏建议选 RedOtter）。"
-                        : "OptiScaler：RedOtter（10.0.0-dev · 非 RE 引擎推荐；RE 引擎建议选 OpenNR）。");
+                    notes.Add("OptiScaler：RedOtter（10.0.0-dev · 全路线统一宿主，含 1x 空壳 DLSS-G 原生 HUD 保护）。");
 
-                if (invalidVkRr)
+                if (invalidNoRr)
                 {
                     dlssdReady = false;
-                    notes.Add("注意：当前游戏接口为 Vulkan，离线包暂不包含 Vulkan 版 OpenRR；请取消勾选「安装 OpenRR」，或将上方「游戏接口」切回 DX12 / RE 引擎。");
+                    notes.Add("注意：当前游戏接口为 " + game.Api + "，离线包暂不包含该接口 OpenRR；请取消勾选「安装 OpenRR」，或切回 DX12 / RE 引擎。");
                 }
                 else if (installOpenRr)
                 {
-                    DlssdReport dr = DlssdReport.Inspect(game, dlssdPath.Text, optiSource.SelectedIndex == 1 && installer.HasOpenRr020);
+                    DlssdReport dr = DlssdReport.Inspect(game, dlssdPath.Text, false);
                     dlssdReady = dr.Ready;
                     if (!dr.Ready) notes.Add(dr.Error);
                     else notes.Add(dr.FromGameDir
@@ -574,7 +585,7 @@ namespace RadeonInstaller
                     }
                 }
             }
-            bool allReady = dlssdReady && weightsReady && nvReady && !invalidVkOpenNr;
+            bool allReady = dlssdReady && weightsReady && nvReady && !pe32Blocked;
             weights.ForeColor = !hasGame || (!installOpenRr && !installNr)
                 ? SystemColors.ControlText
                 : (allReady ? Color.DarkGreen : Color.Firebrick);
@@ -595,8 +606,9 @@ namespace RadeonInstaller
                 return;
             }
             bool isVulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+            bool isDx11 = string.Equals(game.Api, "DX11", StringComparison.OrdinalIgnoreCase);
             string proxyName = string.IsNullOrWhiteSpace(game.Proxy) ? (isVulkan ? "d3d12.dll" : "dxgi.dll") : game.Proxy;
-            string routeText = isVulkan ? "Vulkan" : (game.IsReframework ? "RE 引擎 (REFramework)" : "DX12");
+            string routeText = isVulkan ? "Vulkan" : (isDx11 ? "DX11" : (game.IsReframework ? "RE 引擎 (REFramework)" : "DX12"));
             string originNote = game.IsPreset ? "已预设游戏档案 · 接口与代理可按需自调" : "手动导入游戏（未启用适配限制）· 可自由选择接口与全部组件";
             status.Text = "游戏档案：" + routeText + " · 代理 " + proxyName + "（" + originNote + "）\r\n硬件状态：" +
                 (CountAllowsNr ? (hardware != null && hardware.Detected ? "双卡/AMD 就绪" : "硬件待确认")
@@ -618,7 +630,6 @@ namespace RadeonInstaller
             {
                 string mode = "";
                 string modeId = null;
-                string optiId = null;
                 bool? patcherInstalled = null;
                 bool? nvInstalled = null;
                 try
@@ -626,7 +637,6 @@ namespace RadeonInstaller
                     installer.ApplySavedProfile(game);
                     mode = installer.InstalledMode(game);
                     modeId = installer.InstalledModeId(game);
-                    optiId = installer.InstalledOptiSource(game);
                     patcherInstalled = installer.InstalledOptiPatcher(game);
                     nvInstalled = installer.InstalledNvidiaBackend(game);
                     SetSettings(Settings.Read(game));
@@ -634,23 +644,22 @@ namespace RadeonInstaller
                 catch (Exception ex) { mode = ex.Message; SetSettings(new Settings()); }
                 currentModeText = mode;
                 bool isVulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+                bool isDx11 = string.Equals(game.Api, "DX11", StringComparison.OrdinalIgnoreCase);
+                bool noRrApi = isVulkan || isDx11;
                 refreshing = true;
-                gameRoute.SelectedIndex = isVulkan ? 2 : (game.IsReframework ? 1 : 0);
+                gameRoute.SelectedIndex = isDx11 ? 3 : (isVulkan ? 2 : (game.IsReframework ? 1 : 0));
                 string proxyName = string.IsNullOrWhiteSpace(game.Proxy) ? (isVulkan ? "d3d12.dll" : "dxgi.dll") : game.Proxy;
                 int pIdx = proxySelect.FindStringExact(proxyName);
                 if (pIdx < 0) { proxySelect.Items.Add(proxyName); pIdx = proxySelect.Items.Count - 1; }
                 proxySelect.SelectedIndex = pIdx;
-                optPatcher.Checked = modeId != null ? (patcherInstalled ?? false) : true;
+                optPatcher.Checked = modeId != null ? (patcherInstalled ?? false) : !game.IsReframework;
                 optNvBackend.Checked = installer.HasNvidiaBackendPayload && (nvInstalled ?? false);
-                if (modeId == "full") { optOpenRr.Checked = !isVulkan; optNr.Checked = true; }
+                if (modeId == "full") { optOpenRr.Checked = !noRrApi; optNr.Checked = true; }
                 else if (modeId == "nr") { optOpenRr.Checked = false; optNr.Checked = true; }
-                else if (modeId == "openrr") { optOpenRr.Checked = !isVulkan; optNr.Checked = false; }
+                else if (modeId == "openrr") { optOpenRr.Checked = !noRrApi; optNr.Checked = false; }
                 else if (modeId == "opti") { optOpenRr.Checked = false; optNr.Checked = false; }
-                else { optOpenRr.Checked = !isVulkan; optNr.Checked = true; }
-                if (isVulkan && optNr.Checked) optiSource.SelectedIndex = 0;
-                else if (optiId == "opennr") optiSource.SelectedIndex = 1;
-                else if (optiId == "redotter") optiSource.SelectedIndex = 0;
-                else optiSource.SelectedIndex = game.IsReframework ? 1 : 0;
+                else { optOpenRr.Checked = !noRrApi; optNr.Checked = true; }
+                optiSource.SelectedIndex = 0;
                 int gIdx = games.SelectedIndex;
                 if (gIdx >= 0)
                 {
@@ -670,7 +679,8 @@ namespace RadeonInstaller
             bool wasVulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
             int idx = gameRoute.SelectedIndex;
             bool nowVulkan = idx == 2;
-            game.Api = nowVulkan ? "Vulkan" : "DX12";
+            bool nowDx11 = idx == 3;
+            game.Api = nowDx11 ? "DX11" : (nowVulkan ? "Vulkan" : "DX12");
             game.IsReframework = idx == 1;
             string oldDefault = wasVulkan ? "d3d12.dll" : "dxgi.dll";
             string newDefault = nowVulkan ? "d3d12.dll" : "dxgi.dll";
@@ -703,6 +713,31 @@ namespace RadeonInstaller
             UpdateCustomEntry(game);
             UpdateStatusText(game);
             UpdateState();
+        }
+
+        async Task UpdateInstaller()
+        {
+            using (var pick = new OpenFileDialog {
+                Title = "选择一个完整包，或选择一个或多个编号分包",
+                Filter = "全部更新包 (*.zip)|*.zip|编号分包|2RadeonNR-0-*.zip;2RadeonNR-1-*.zip;2RadeonNR-2-*.zip;2RadeonNR-3-*.zip|完整安装包|*Full*.zip",
+                Multiselect = true, RestoreDirectory = true })
+            {
+                if (pick.ShowDialog(this) != DialogResult.OK) return;
+                string[] files = pick.FileNames;
+                if (MessageBox.Show(this, "仅使用可信发布包，更新将替换安装器程序并需要重启。请核对来源及发布页校验值。\n\n" +
+                    string.Join("\n", files.Take(4)) + "\n\n覆盖目录：" + root + "\n不会自动更新游戏。继续吗？", "热更新",
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                string result = null;
+                await Busy(async () => {
+                    Log("正在校验更新包和本地底包，请稍候…");
+                    result = await Task.Run(() => HotUpdate.Apply(root, files));
+                });
+                if (result == null) return;
+                if (MessageBox.Show(this, result + "\n\n必须重启安装器才能使用新版。现在重启吗？\n选择“否”将退出，请稍后手动打开。",
+                    "热更新完成", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    Program.RestartPath = Path.Combine(root, "2RadeonNR-Installer.exe");
+                Close();
+            }
         }
 
         async Task Busy(Func<Task> action)
@@ -867,7 +902,7 @@ namespace RadeonInstaller
         {
             using (var picker = new OpenFileDialog
             {
-                Title = "选择 OpenRR 运行库 nvngx_dlssd.dll（" + DlssdReport.Requirement(optiSource.SelectedIndex == 1 && installer.HasOpenRr020) + "）",
+                Title = "选择 OpenRR 运行库 nvngx_dlssd.dll（" + DlssdReport.Requirement(false) + "）",
                 Filter = "nvngx_dlssd.dll|nvngx_dlssd.dll|DLL 文件 (*.dll)|*.dll",
                 CheckFileExists = true
             })
@@ -938,7 +973,7 @@ namespace RadeonInstaller
             return Busy(async () =>
             {
                 Preview plan = await Task.Run(() => installer.Plan(game, options, config));
-                string optiLabel = options.IsOpenNr ? "OpenNR" : (game.Api == "Vulkan" && options.CrossGpuNr ? "2RadeonNR Vulkan + RedOtter" : "RedOtter");
+                string optiLabel = game.Api == "Vulkan" && options.CrossGpuNr ? "2RadeonNR Vulkan + RedOtter" : "RedOtter";
                 string modeText = "OptiScaler (" + optiLabel + ")" +
                     (options.OptiPatcher ? " + OptiPatcher" : "") +
                     (options.OpenRr ? " + OpenRR" : "") +

@@ -1,29 +1,32 @@
-﻿2RadeonNR 安装器（完全免费，如付费购买请立即退款！）
+2RadeonNR 安装器（完全免费，如付费购买请立即退款！）
 作者：kagennotsuki · 仓库：https://github.com/kagennotsuki/2RadeonNR
-Windows x64 · 2RadeonNR 1.1.1
+Windows x64 · 2026-12-30 v1.2.0（双后端全路线：DX12 / RE 引擎 / Vulkan / DX11 + 全路线游戏 HUD 保护 + 副卡官方 XeFG 2x–6x）
 
-从 1.1.0 fix1 升级时，保留所需底包压缩文件，加入新版 0 号包并重新运行一键解压脚本。再打开安装器，对目标游戏重新执行安装。
-1、2 号包最低版本均为 20261222.1，3 号包最低版本为 20261222。若只有解压后的文件或无法确认旧包版本，请下载完整包。
+四条安装路线（普通 DX12 / RE 引擎 / Vulkan / DX11）均已接入副卡官方 XeFG 补帧模块（2x–6x + 官方发牌器）、全路线游戏 HUD（界面）保护（原生 1x 空壳 DLSS-G 优先 + 通用启发式/兼容单通道拆分/离屏链式捕获兜底）与连续性自动锁帧。
 
-三条安装路线（普通 DX12 / Vulkan / RE 引擎）均已接入官方 XeFG 补帧模块（支持 2x–6x 补帧与官方均匀发牌器）、连续性自动锁帧与宿主原帧限速。NR 菜单设置手动档或自动档均直接委托给宿主执行，关闭后恢复宿主既有设置，不写入 OptiScaler.ini。
+热更新（更新本地安装器）
+只选可信来源的 ZIP。请先对照发布页核对 SHA-256。选择「热更新」后可直接选新版完整包，无需解开外层，也不限制本地版本。完整包将覆盖本地，即使所选版本更旧。
+分包更新可按住 Ctrl 多选。0 号是核心，1 号公共底包，2 号适用 DX12、Vulkan、DX11，3 号适用 RE 引擎。升级核心时可复用匹配的底包，不匹配时请一起选中；也可以给现有核心补装匹配的路线包。
+程序会检查清单和文件，原文件移入安装器内的热更新备份目录。重启后逐个选择游戏，按「预览并安装」更新。旧版无热更新按钮时请先使用一键解压脚本。
 
 安装与组件自由组合
-1. 把下载的压缩包（共三块，按需解压合并到同一个普通文件夹：Part 1 跨卡 NR 与安装器、Part 2 DX12/Vulkan RedOtter、Part 3 RE 引擎 OpenNR）解压后双击 2RadeonNR-Installer.exe。
-2. 关闭游戏，选择扫描结果或点击「手动选游戏」，导入任意需要部署的游戏主程序（.exe；当前已关闭适配名单限制，不限于 2077 / 终末地 / RE9）。导入列表会持久化保存，选中不需要的条目可点击「移除选中」从列表删除（不会删除游戏本身文件）。
-3. 可通过「游戏接口」与「代理」自由设定目标游戏形态（DX12 常规游戏默认 dxgi.dll / RE 引擎默认 dxgi.dll + REFramework / Vulkan 默认 d3d12.dll），以下三层组件选项全部放开、按需自由勾选组合：
-   - OptiScaler（基础）+ OptiScaler 版本选择（RE 引擎选 OpenNR，其他游戏选 RedOtter）：
-     · RedOtter（非 RE 引擎推荐）：使用 RedOtter（原 TheAutomatic）主线 OptiScaler 10.0.0-dev；搭配 OpenRR 时使用内置 OtterRR.asi（不覆盖根目录 nvngx_dlssd.dll）。旧版迁移时先在管理记录旁备份，遇到已修改的旧配置或未知同名插件会停止，请保留备份。未映射的设置可在备份中查看。
-     · OpenNR（RE 引擎推荐）：使用 OpenNR 0.7.2-opennr 分支；搭配 OpenRR 时使用 OpenNrRrRuntime.dll + opennr-rr\ + 根目录 nvngx_dlssd.dll（替换前自动备份原版并在卸载/切换时还原）；RE 引擎自动附带 praydog REFramework（dinput8.dll）。
-     · 仅选基础且不勾选以下各项时，按所选版本仅安装 OptiScaler。
-   - 安装 OptiPatcher（可选，默认勾选）：
+1. 把下载的压缩包解压到普通文件夹，双击 2RadeonNR-Installer.exe。
+2. 关闭游戏，选择扫描结果或点击「手动选游戏」，导入任意 64 位（x64）游戏主程序（.exe；不限于 2077 / 终末地 / RE9 / 博德之门 3）。导入列表会持久化保存，选中不需要的条目可点击「移除选中」从列表删除（不会删除游戏本身文件）。
+3. 可通过「游戏接口」与「代理」自由设定目标游戏形态（DX12 默认 dxgi.dll / RE 引擎默认 dxgi.dll + REFramework / Vulkan 默认 d3d12.dll / DX11 默认 dxgi.dll），以下组件选项全部放开、按需自由勾选组合：
+   - OptiScaler（基础 · 全路线统一 RedOtter 定制宿主）：
+     · 全部四条路线统一使用 2RadeonNR 定制 RedOtter 10.0.0-dev 宿主（内置 1x 空壳 DLSS-G 原生无界面底图观测、RE 引擎兼容补丁与 Vulkan 兜底转发；旧版 OpenNR 0.7.2-opennr 与 OpenRR 0.2.0 底座已弃用并从安装包移除，老用户升级时会自动清理旧文件）。
+     · 普通 DX12 搭配 OpenRR 时部署 OtterRR.asi；RE 引擎搭配 OpenRR 时自动部署非 ASI 独立版 OtterRR（OptiScaler\custom\OtterRR\dlssd\nvngx_dlssd.dll），避免 RE 引擎早加载冲突。
+     · 仅选基础且不勾选以下各项时，仅安装 OptiScaler。
+   - 安装 OptiPatcher（可选；DX12/Vulkan/DX11 默认勾选，RE 引擎默认不勾选以保持 LoadAsiPlugins=false）：
      · 随 OptiScaler 在 OptiScaler\plugins\ 部署 OptiPatcher.asi，并自动启用 LoadAsiPlugins=true，用于在支持的游戏内解锁原生 DLSS / DLSS-FG 选项。
-   - 安装 OpenRR（仅 DX12 / RE 引擎适用，Vulkan 自动禁用）：
-     · 随上面所选的 RedOtter 或 OpenNR 路线分别部署对应的 OpenRR 运行时；
-     · OpenRR 运行库校验：请提供 nvngx_dlssd.dll，勿选 nvngx_dlssnr.dll。OpenNR 0.7.2 配套 OpenRR 0.2.0 接受 310.7.128、310.9.0 和 310.9.1（末位 0），实际权重由运行库核验。普通 OtterRR 2.0.1 仅接受 310.9.1 或 310.9.16。手动指定优先，留空时依次检查游戏根目录、streamline（仅新版 OpenNR）、OtterRR（普通路线）、旧 openrr-amd。不会随包分发模型。
+   - 安装 OpenRR（仅 DX12 / RE 引擎适用，Vulkan 与 DX11 自动禁用）：
+     · 统一部署 OtterRR 2.0.1（普通 DX12 用 OtterRR.asi，RE 引擎用非 ASI 独立版 nvngx_dlssd.dll）；
+     · OpenRR 运行库校验：请提供 nvngx_dlssd.dll（310.9.1 或 310.9.16），勿选 nvngx_dlssnr.dll。手动指定优先，留空时依次检查游戏根目录、OtterRR 与旧 openrr-amd 目录。不会随包分发模型。
    - 安装 跨卡 NR（2RadeonNR）：
      · 普通 DX12 部署 2radeonnr.asi + dlssnr_core.dll + dlssnr-amd\ 资源；
      · RE 引擎部署 REFramework + reframework\plugins\2radeonnr.dll + dlssnr_core.dll；
-     · Vulkan 部署 2RadeonNR Vulkan 宿主 + 2radeonnr_vk.asi + 2radeonnr_vulkan_worker.dll + dlssnr_core.dll。
+     · Vulkan 部署 2RadeonNR Vulkan 定制宿主 + 2radeonnr_vk.asi + 2radeonnr_vulkan_worker.dll + dlssnr_core.dll（自动优先原生无界面底图，无标签时自动走多通道/兼容单通道拆分/离屏链式捕获兜底）；
+     · DX11（仅 64 位）部署 RedOtter 宿主 + 2radeonnr_dx11.asi + 2radeonnr_vulkan_worker.dll + dlssnr_core.dll（统一支持有/无超分 DX11 游戏及链式界面保护）。
 
 跨卡 NR 权重硬性要求与 nvngx_dlssnr.dll 版本规则
 勾选「安装 跨卡 NR」后，安装器将严格校验权重来源，未提供匹配权重时禁止安装跨卡 NR：
@@ -38,9 +41,8 @@ Windows x64 · 2RadeonNR 1.1.1
 
 文件来源与目录区分
 离线包内 payload\ 与 Licenses\ 已按来源清晰隔离，详见根目录 来源目录说明.md：
-- payload\redotter\：RedOtter 2.3.3（原 TheAutomatic）提供的主线 OptiScaler 10.0.0-dev、DX12 内置 OtterRR 2.0.1（含 RDNA3 HeadFA / L1 Slim / v2.0 全档适配）、Vulkan FFX/XeSS 依赖库及 modeltools\ 权重转换工具。
-- payload\opennr\：OpenNR（zmodelerlover/OpenNR-Installer 1.0.1 与 MatheusFerreiraS/OpenNR-OptiScaler 0.7.2-opennr）提供的 RE 引擎版 OptiScaler、OpenRR 0.2.0 运行时与 praydog REFramework（dinput8.dll）。
-- payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.1-alpha-hotfix 与 TheAutomatic v0.1.1m4，含 D3D12 直通、Tiled SRD、真多层叠层、N 卡 Legacy Passes；相机滤镜上游为 D-PhoebeFOX / CameraFilters v4.1.2：https://github.com/D-PhoebeFOX/CameraFilters）的跨卡 NR 插件、Vulkan Host/Worker 与共享核心 dlssnr_core.dll；副卡后置 XeFG 多倍帧生成（2x–6x）与矩阵/点积加速参考来自 FakeMichau / dlssg-to-xefg（b17/b18/b20/b22 · GPL-3.0，详见 Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt）；官方 XeFG 发牌器（独立均匀发牌调度）唤醒实现参考来自 Coldwood1026 / OptiScalerDp4aUnlock（https://github.com/Coldwood1026/OptiScalerDp4aUnlock · GPL-3.0，详见 Licenses\2RadeonNR-THIRD_PARTY_NOTICES.md）。
+- payload\redotter\：RedOtter 2.3.3（原 TheAutomatic）提供的全路线统一主线 OptiScaler 10.0.0-dev、OtterRR 2.0.1（含 RDNA3 HeadFA / L1 Slim / v2.0 全档适配）、Vulkan FFX/XeSS 依赖库及 modeltools\ 权重转换工具。
+- payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.1-alpha-hotfix 与 TheAutomatic v0.1.1m4，含 D3D12 直通、Tiled SRD、真多层叠层、N 卡 Legacy Passes；相机滤镜上游为 D-PhoebeFOX / CameraFilters v4.1.2：https://github.com/D-PhoebeFOX/CameraFilters）的跨卡 NR 插件（DX12 / RE / Vulkan / DX11）、RE 引擎非 ASI 独立版 OtterRR、praydog REFramework（dinput8.dll）、统一副卡核心 2radeonnr_vulkan_worker.dll 与共享核心 dlssnr_core.dll；副卡后置 XeFG 多倍帧生成（2x–6x）与矩阵/点积加速参考来自 FakeMichau / dlssg-to-xefg（b17/b18/b20/b22 · GPL-3.0，详见 Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt）；官方 XeFG 发牌器（独立均匀发牌调度）唤醒实现参考来自 Coldwood1026 / OptiScalerDp4aUnlock（https://github.com/Coldwood1026/OptiScalerDp4aUnlock · GPL-3.0，详见 Licenses\2RadeonNR-THIRD_PARTY_NOTICES.md）。
 
 快捷键与 XeFG / 锁帧调试说明（进游戏后）
 - 通用：Insert 打开 OptiScaler 菜单；Ctrl + F11 循环切换 NR 模型。

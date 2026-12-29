@@ -19,6 +19,7 @@ struct PresentCopyRegion {
     VkExtent2D extent{};
     uint32_t queueFamily{};
     bool reuseDestination{};
+    VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 };
 
 void RecordPresentCopy(const PresentCopyCommands& commands, VkCommandBuffer commandBuffer,

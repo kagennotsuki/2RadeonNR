@@ -12,6 +12,15 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
+#ifndef TWO_RADEON_NR_RESHADE
+#include "dx11_dxgi_hook.h"
+#include "dx11_hudcap.h"
+#include "dx11_route.h"
+#include "dx11_color.h"
+#include "dx11_chain.h"
+#include <vector>
+#include <utility>
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -24,7 +33,7 @@ const OptiPluginApi* hostApi{};
 OptiPlugin* hostPlugin{};
 
 void Log(const char* operation, HRESULT hr) {
-    char message[180];
+    char message[384];
     std::snprintf(message, sizeof(message), "[2RadeonNR DX11] %s: 0x%08lX", operation, static_cast<unsigned long>(hr));
     if (hostApi && OPTI_API_HAS(hostApi, Log) && hostApi->Log)
         hostApi->Log(hostPlugin, FAILED(hr) ? OptiLog_Warn : OptiLog_Info, message);
@@ -48,6 +57,14 @@ struct Worker {
     decltype(&TwoRadeonNrVulkanMenuInput) menu{};
     decltype(&TwoRadeonNrVulkanOnPostPresent) postPresent{};
 
+#ifndef TWO_RADEON_NR_RESHADE
+    decltype(&TwoRadeonNrVulkanGetHudProtectMode) hudMode{};
+    decltype(&TwoRadeonNrVulkanSetHudProtectSource) hudSource{};
+    decltype(&TwoRadeonNrVulkanGetHotkeys) hotkeys{};
+    float (*alphaLimit)(){};
+    BOOL (*keyDown)(int){};
+    HRESULT (*drawMenu)(ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*){};
+#endif
     bool Load() {
         if (start) return true;
         wchar_t filename[32768];
@@ -66,6 +83,14 @@ struct Worker {
             proc = reinterpret_cast<std::remove_reference_t<decltype(proc)>>(GetProcAddress(dll, name));
             return proc != nullptr;
         };
+#ifndef TWO_RADEON_NR_RESHADE
+        get(hotkeys, "TwoRadeonNrVulkanGetHotkeys");
+        get(alphaLimit,"TwoRadeonNrDx11AlphaLimit");
+        get(keyDown, "TwoRadeonNrDx11KeyDown");
+        get(drawMenu, "TwoRadeonNrDx11DrawMenu");
+        get(hudSource, "TwoRadeonNrVulkanSetHudProtectSource");
+        get(hudMode, "TwoRadeonNrVulkanGetHudProtectMode");
+#endif
         if (get(start, "TwoRadeonNrVulkanBStartWithDevices") && get(submit, "TwoRadeonNrVulkanBSubmit") &&
             get(stop, "TwoRadeonNrVulkanBStop") &&
             get(poll, "TwoRadeonNrVulkanBPoll") && get(visible, "TwoRadeonNrVulkanBSetVisible") &&
@@ -88,6 +113,9 @@ struct Texture {
 
 struct Slot {
     Texture color, motion, depth;
+#ifndef TWO_RADEON_NR_RESHADE
+    Texture hudless;
+#endif
     ComPtr<ID3D11Texture2D> motionCopy, depthCopy;
     uint64_t capture{}, ready{}, retired{};
     bool accepted{};
@@ -115,11 +143,39 @@ struct State {
     HWND window{};
     int frame{};
     int enabled{1};
+#ifndef TWO_RADEON_NR_RESHADE
+    dx11::NrKeyEdge nrKey;
+    bool panelDrawn{};
+    int lastHudMode{-1};
+    unsigned hudFrames{}, hudPairs{}, hudClean{};
+    ULONGLONG retryHud{};
+    dx11::SdrPack sdr;
+    dx11::ChainGate chain;
+    ULONGLONG retryStart{};
+    bool guided{};
+    float whiteNits{};
+#endif
     bool started{}, needsReset{true}, failed{};
 };
 
 State& CaptureState() {
+#ifdef TWO_RADEON_NR_RESHADE
     static auto* state = new State;
+#else
+    static auto* state = [] {
+        auto* initial = new State;
+        wchar_t exe[32768];
+        const auto len = GetModuleFileNameW(nullptr,exe,ARRAYSIZE(exe));
+        if (len && len < ARRAYSIZE(exe)) {
+            auto path = std::filesystem::path(exe).parent_path() / L"xess_proxy.nrstart.txt";
+            if (auto* file = _wfopen(path.c_str(),L"rb")) {
+                initial->enabled = std::fgetc(file) != '0';
+                std::fclose(file);
+            }
+        }
+        return initial;
+    }();
+#endif
     return *state;
 }
 
@@ -228,7 +284,7 @@ HRESULT Prepare(State& s, ID3D11DeviceContext* context) {
 bool Share(State& s, Texture& texture, UINT width, UINT height, DXGI_FORMAT format, bool computeWrite) {
     if (texture.dx12) {
         const auto old = texture.dx12->GetDesc();
-        if (old.Width == width && old.Height == height && old.Format == format) return true;
+        if (old.Width == width && old.Height == height && old.Format == format && (!computeWrite || texture.uav)) return true;
     }
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -344,10 +400,16 @@ void Stop(State& s) {
 extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
     hostApi = api;
     hostPlugin = plugin;
+#ifndef TWO_RADEON_NR_RESHADE
+    InitializeASI();
+#endif
     return true;
 }
 
 extern "C" __declspec(dllexport) uint64_t TwoRadeonNrDx11RecordGuides(const TwoRadeonNrDx11Guides* guides) {
+#ifndef TWO_RADEON_NR_RESHADE
+    if (dx11::externalGuide) return 0; // nested patched host: outer NGX evaluation owns this ticket
+#endif
     if (!guides || guides->size < sizeof(*guides) || !guides->context || !guides->feature || !guides->motion || !guides->depth ||
         !guides->renderWidth || !guides->renderHeight || !guides->allocationWidth || !guides->allocationHeight) return 0;
     auto& s = CaptureState();
@@ -379,6 +441,10 @@ extern "C" __declspec(dllexport) uint64_t TwoRadeonNrDx11RecordGuides(const TwoR
         !Share(s, slot.depth, width, height, DXGI_FORMAT_R32_FLOAT, true)) return 0;
 
     ComPtr<ID3DDeviceContextState> previous;
+#ifndef TWO_RADEON_NR_RESHADE
+    nr::asi::hudcap::Own own;
+    D11NoPredication unconditional(s.context.Get());
+#endif
     s.context->SwapDeviceContextState(s.computeState.Get(), &previous);
     const auto motionView = GuideView(s, guides->motion, false, motion, slot.motionCopy);
     const auto depthView = GuideView(s, guides->depth, true, depth, slot.depthCopy);
@@ -432,32 +498,148 @@ extern "C" __declspec(dllexport) uint64_t TwoRadeonNrDx11RecordGuides(const TwoR
 extern "C" __declspec(dllexport) void TwoRadeonNrDx11FinishGuides(uint64_t capture, bool success) {
     auto& s = CaptureState();
     std::lock_guard lock(s.mutex);
+#ifndef TWO_RADEON_NR_RESHADE
+    if (!capture) return;
+#endif
     if (capture != s.latest) return;
     for (auto& slot : s.slots)
         if (slot.capture == capture) { slot.accepted = success; break; }
     if (!success) s.needsReset = true;
 }
 
+#ifndef TWO_RADEON_NR_RESHADE
+static float TwoRadeonNrQueryWindowsSdrWhiteByDevice(const wchar_t* deviceName) {
+    if (!deviceName || !deviceName[0]) return 0.0f;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG result = ERROR_INSUFFICIENT_BUFFER;
+    UINT32 path_count = 0;
+    while (result == ERROR_INSUFFICIENT_BUFFER) {
+        UINT32 mode_count = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) return 0.0f;
+        paths.resize(path_count);
+        modes.resize(mode_count);
+        result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
+    }
+    if (result != ERROR_SUCCESS) return 0.0f;
+    for (UINT32 i = 0; i < path_count; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || wcscmp(source.viewGdiDeviceName, deviceName) != 0)
+            continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+        white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        white.header.size = sizeof(white);
+        white.header.adapterId = paths[i].targetInfo.adapterId;
+        white.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) return 0.0f;
+        const float nits = float(white.SDRWhiteLevel) / 1000.0f * 80.0f;
+        return nits == 200.0f ? 203.0f : nits;
+    }
+    return 0.0f;
+}
 extern "C" __declspec(dllexport) void TwoRadeonNrDx11BeforePresent(IDXGISwapChain* swapchain, HWND window,
                                                                     DXGI_COLOR_SPACE_TYPE colorSpace, bool allowed) {
+    if (dx11::hostBefore(swapchain)) dx11::before(swapchain, window, colorSpace, allowed);
+}
+void dx11::before(IDXGISwapChain* swapchain, HWND window, DXGI_COLOR_SPACE_TYPE colorSpace, bool allowed) {
+#else
+extern "C" __declspec(dllexport) void TwoRadeonNrDx11BeforePresent(IDXGISwapChain* swapchain, HWND window,
+                                                                    DXGI_COLOR_SPACE_TYPE colorSpace, bool allowed) {
+#endif
     auto& s = CaptureState();
     std::lock_guard lock(s.mutex);
-    if (!s.game || s.failed || !swapchain || !window) return;
+    if (s.failed || !swapchain || !window) return;
+#ifdef TWO_RADEON_NR_RESHADE
+    if (!s.game) return;
+#else
+    nr::asi::hudcap::Own own;
+#endif
     ComPtr<ID3D11Texture2D> backBuffer;
     if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) return;
     ComPtr<ID3D11Device> device;
     backBuffer->GetDevice(&device);
+#ifndef TWO_RADEON_NR_RESHADE
+    D3D11_TEXTURE2D_DESC desc{};
+    backBuffer->GetDesc(&desc);
+    const auto sourceFormat = dx11::copyFormat(desc.Format);
+    if (colorSpace == DXGI_COLOR_SPACE_CUSTOM)
+        colorSpace = sourceFormat == DXGI_FORMAT_R16G16B16A16_FLOAT
+            ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if (s.game && device.Get() != static_cast<ID3D11Device*>(s.game.Get())) return;
+    if (s.started && s.swapchain != swapchain && GetAncestor(window, GA_ROOT) != GetForegroundWindow()) return;
+    if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1 ||
+        !desc.Width || !desc.Height) {
+        if (s.swapchain == swapchain) { Stop(s); nr::asi::hudcap::reset11(); s.latest = 0; }
+        return;
+    }
+    const auto ticket = std::exchange(s.latest, uint64_t{});
+    if (!s.game) {
+        if (!allowed || GetForegroundWindow() != GetAncestor(window, GA_ROOT) || IsIconic(window)) return;
+        ComPtr<ID3D11DeviceContext> immediate;
+        device->GetImmediateContext(&immediate);
+        if (!immediate) return;
+        static ULONGLONG retryAt{};
+        if (GetTickCount64() < retryAt) return;
+        const HRESULT hr = Prepare(s, immediate.Get());
+        if (FAILED(hr)) { retryAt = GetTickCount64() + 2000; Log("initialize guideless D3D11 capture", hr); return; }
+    }
+#endif
     if (device.Get() != static_cast<ID3D11Device*>(s.game.Get())) return;
     const HWND top = GetAncestor(window, GA_ROOT);
     const bool foreground = top && GetForegroundWindow() == top && !IsIconic(top);
+#ifndef TWO_RADEON_NR_RESHADE
+    const bool convert = dx11::packSdr(sourceFormat, colorSpace) ||
+        (colorSpace==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && s.worker.alphaLimit &&
+         sourceFormat==DXGI_FORMAT_B8G8R8A8_UNORM);
+    const auto format = convert ? DXGI_FORMAT_R8G8B8A8_UNORM : sourceFormat;
+    const int previousEnabled = s.enabled;
+    if (s.worker.hotkeys) {
+        int key{};
+        BOOL busy{};
+        s.worker.hotkeys(nullptr, &key, &busy);
+        const bool down = key > 0 && (s.worker.keyDown ? s.worker.keyDown(key) != FALSE :
+                                     (GetAsyncKeyState(key) & 0x8000) != 0);
+        if (s.nrKey.poll(key,down,foreground && allowed,busy != FALSE)) {
+            s.enabled = !s.enabled;
+            Log(s.enabled ? "hotkey NR on" : "hotkey NR off", S_OK);
+        }
+    }
+#endif
     s.worker.menu(top, foreground && allowed, &s.enabled);
+#ifndef TWO_RADEON_NR_RESHADE
+    if (previousEnabled != s.enabled) {
+        s.needsReset = true;
+        if (s.started && !s.enabled) s.worker.mode(FALSE,0,0);
+    }
+    if (s.enabled) s.panelDrawn = false;
+#endif
     if (!allowed || !s.enabled || !foreground) {
         if (s.started) s.worker.visible(FALSE);
         s.needsReset = true;
         for (auto& slot : s.slots) slot.accepted = false;
+#ifndef TWO_RADEON_NR_RESHADE
+        nr::asi::hudcap::reset11();
+        if (s.worker.hudSource) s.worker.hudSource(0);
+        s.lastHudMode = -1;
+        s.chain.reset();
+        if (!s.enabled && foreground && allowed && s.worker.drawMenu) {
+            D11NoPredication unconditional(s.context.Get());
+            ComPtr<ID3DDeviceContextState> saved;
+            s.context->SwapDeviceContextState(s.computeState.Get(),&saved);
+            const HRESULT draw = s.worker.drawMenu(device.Get(),s.context.Get(),backBuffer.Get());
+            s.context->SwapDeviceContextState(saved.Get(),nullptr);
+            if (draw != S_FALSE && !s.panelDrawn) Log("NR off: native DX11 menu",draw);
+            s.panelDrawn = draw != S_FALSE;
+        }
+#endif
         return;
     }
 
+#ifdef TWO_RADEON_NR_RESHADE
     auto it = std::find_if(s.slots.begin(), s.slots.end(), [&](const Slot& slot) {
         return slot.accepted && slot.capture == s.latest;
     });
@@ -472,34 +654,132 @@ extern "C" __declspec(dllexport) void TwoRadeonNrDx11BeforePresent(IDXGISwapChai
     D3D11_TEXTURE2D_DESC desc{};
     backBuffer->GetDesc(&desc);
     if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1) return;
+    const auto format = desc.Format;
+    constexpr bool convert = false;
+#else
+    const int hudMode = s.worker.hudMode ? s.worker.hudMode() : 0;
+    auto it = dx11::consumeGuides(s.slots, ticket);
+    const bool guided = it != s.slots.end();
+    const auto hud = nr::asi::hudcap::d3d11_present(device.Get(), backBuffer.Get(), sourceFormat,
+        desc.Width, desc.Height, hudMode == 2, guided, [](const char* msg) { Log(msg,S_OK); });
+    ID3D12Resource* currentHud = nullptr;
+    if (hud.broken) { static bool warned{}; if (!warned) { Log(hud.why.c_str(), E_FAIL); warned = true; } }
+    if (!guided) {
+        const auto produced = s.ready->GetCompletedValue(), retired = s.retired->GetCompletedValue();
+        if (produced == UINT64_MAX || retired == UINT64_MAX) { Stop(s); return; }
+        it = dx11::freeColorSlot(s.slots, produced, retired);
+        UINT w{}, h{};
+        if (it == s.slots.end() || FAILED(s.worker.netDims(desc.Width, desc.Height, &w, &h)) || !w || !h) {
+            s.needsReset = true;
+            return;
+        }
+        if (w != s.netW || h != s.netH) s.needsReset = true;
+        s.netW = w;
+        s.netH = h;
+    }
+    if (s.guided != guided) { s.guided = guided; s.needsReset = true; }
+    auto& slot = *it;
+#endif
     if (colorSpace == DXGI_COLOR_SPACE_CUSTOM) {
         colorSpace = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
             ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
     if (s.started && (s.swapchain != swapchain || s.window != top || s.width != desc.Width || s.height != desc.Height ||
-                     s.format != desc.Format || s.colorSpace != colorSpace)) Stop(s);
-    if (s.failed || !Share(s, slot.color, desc.Width, desc.Height, desc.Format, false)) return;
+                     s.format != format || s.colorSpace != colorSpace)) Stop(s);
+#ifndef TWO_RADEON_NR_RESHADE
+    if (!s.started && GetTickCount64() < s.retryStart) return;
+    if (!s.started) {
+        char msg[160];
+        std::snprintf(msg,sizeof(msg),"start %ux%u source=%u shared=%u space=%d packSDR=%d guides=%d",
+            desc.Width,desc.Height,unsigned(desc.Format),unsigned(format),int(colorSpace),int(convert),int(guided));
+        Log(msg,S_OK);
+        s.retryStart = GetTickCount64() + 3000;
+    }
+#endif
+    if (s.failed || !Share(s, slot.color, desc.Width, desc.Height, format, convert)) return;
     if (!s.started) {
         const auto hr = s.worker.start(s.render.Get(), s.neural.Get(), slot.color.dx12.Get(), top, colorSpace);
         if (FAILED(hr)) { Log("start DX11 presentation", hr); return; }
+#ifndef TWO_RADEON_NR_RESHADE
+        s.retryStart = 0;
+        Log("DX11 presentation started",hr);
+#endif
         s.started = true;
         s.swapchain = swapchain;
         s.window = top;
         s.width = desc.Width;
         s.height = desc.Height;
-        s.format = desc.Format;
+        s.format = format;
+#ifndef TWO_RADEON_NR_RESHADE
+        s.whiteNits = 0;
+        if (colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+            colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(MonitorFromWindow(top, MONITOR_DEFAULTTONEAREST), &mi))
+                s.whiteNits = TwoRadeonNrQueryWindowsSdrWhiteByDevice(mi.szDevice);
+        }
+#endif
         s.colorSpace = colorSpace;
     }
     if (FAILED(s.worker.mode(TRUE, s.netW, s.netH))) return;
-    s.context->CopyResource(slot.color.dx11.Get(), backBuffer.Get());
+    {
+#ifndef TWO_RADEON_NR_RESHADE
+        D11NoPredication unconditional(s.context.Get());
+        const auto recordColor = [&](ID3D11Texture2D* src, Texture& dst) -> HRESULT {
+            if (convert)
+                return s.sdr.run(device.Get(),s.context.Get(),s.computeState.Get(),src,dst.uav.Get());
+            s.context->CopyResource(dst.dx11.Get(),src);
+            return S_OK;
+        };
+        const HRESULT hr = recordColor(backBuffer.Get(), slot.color);
+        if (FAILED(hr)) {
+            Log("convert SDR back buffer",hr);
+            Stop(s);
+            s.retryStart = GetTickCount64() + 3000;
+            return;
+        }
+        // Both copies precede the same ready signal. The slot cannot be reused
+        // until the worker retires both reads. A failed second copy is optional.
+        ComPtr<ID3D11ShaderResourceView> direct;
+        if (!convert && hud.ui && s.worker.alphaLimit && format==DXGI_FORMAT_R8G8B8A8_UNORM &&
+            colorSpace==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+            device->CreateShaderResourceView(slot.color.dx11.Get(),nullptr,&direct);
+        const bool chain = hud.chain && (convert || direct) && (!hud.ui || s.worker.alphaLimit);
+        if (!chain || s.needsReset) s.chain.reset();
+        if (hudMode == 2 && (hud.result == nr::asi::hudcap::Result::kCaptured || chain) && hud.hudless &&
+            GetTickCount64() >= s.retryHud) {
+            if (Share(s,slot.hudless,desc.Width,desc.Height,format,convert || chain)) {
+                const HRESULT packed = chain
+                    ? s.chain.run(device.Get(),s.context.Get(),s.computeState.Get(),convert?s.sdr.inputView():direct.Get(),
+                                  hud.hudless,slot.hudless.uav.Get(),hud.ui,hud.ui?s.worker.alphaLimit():25.f)
+                    : recordColor(hud.hudless,slot.hudless);
+                if (packed == S_OK) currentHud = slot.hudless.dx12.Get();
+                else if (FAILED(packed)) {
+                    Log("pack HUD-less frame",packed);
+                    s.retryHud = GetTickCount64() + 2000;
+                }
+            } else s.retryHud = GetTickCount64() + 2000;
+        }
+#else
+        s.context->CopyResource(slot.color.dx11.Get(), backBuffer.Get());
+#endif
+    }
     slot.ready = Signal(s);
     if (!slot.ready) return;
     s.context->Flush();
 
+#ifdef TWO_RADEON_NR_RESHADE
     auto input = slot.input;
     input.color = slot.color.dx12.Get();
     input.mv = slot.motion.dx12.Get();
     input.depth = slot.depth.dx12.Get();
+#else
+    auto input = dx11::frameInput(guided, slot.input, slot.color.dx12.Get(), slot.motion.dx12.Get(),
+                                  slot.depth.dx12.Get(), colorSpace, s.whiteNits);
+    if(currentHud && hud.ui) input.flags |= TWO_RADEON_NR_VK_FLAG_HUD_ALPHA_MASK; // unified worker, mask in hudless.a
+    const int source = dx11::attachHud(input,hudMode,currentHud,hud.chain);
+#endif
     input.ready = s.ready.Get();
     input.readyValue = slot.ready;
     input.retired = s.retired.Get();
@@ -514,6 +794,29 @@ extern "C" __declspec(dllexport) void TwoRadeonNrDx11BeforePresent(IDXGISwapChai
     s.worker.visible(TRUE);
     const auto result = s.worker.submit(&input);
     if (result == S_OK) {
+#ifndef TWO_RADEON_NR_RESHADE
+        if (s.worker.hudSource) s.worker.hudSource(source);
+        const bool changed = s.lastHudMode != hudMode || s.needsReset;
+        if (changed) {
+            s.hudFrames = s.hudPairs = s.hudClean = 0;
+            s.lastHudMode = hudMode;
+        }
+        ++s.hudFrames;
+        s.hudPairs += input.hudless != nullptr;
+        s.hudClean += hud.result == nr::asi::hudcap::Result::kClean;
+        if (changed || (hudMode == 2 && ((currentHud && (s.hudPairs == 1 || (hud.ui && s.hudPairs == 8))) || s.hudFrames % 300 == 0))) {
+            char msg[150];
+            std::snprintf(msg,sizeof(msg),"HUD mode=%d src=%d guides=%d pair=%u/%u clean=%u %.61s",
+                hudMode,source,int(guided),s.hudPairs,s.hudFrames,s.hudClean,hud.why.c_str());
+            Log(msg,result);
+            if (hudMode==2) {
+                std::snprintf(msg,sizeof(msg),"HUD chain writes=%u inputs=%u slot=%d overlays=%u candidate=%d alpha=%d lowOrMatch=%u highOrDiff=%u gate=%u",
+                    hud.backWrites,hud.inputs,hud.inputSlot,hud.transitions,int(hud.chain),int(hud.ui!=nullptr),s.chain.match,s.chain.different,s.chain.mode);
+                Log(msg,result);
+            }
+        }
+        if (s.needsReset) Log(guided ? "DX11 submitted with guides" : "DX11 submitted without guides",result);
+#endif
         slot.retired = ++s.retiredValue;
         s.needsReset = false;
     } else if (FAILED(result)) {
@@ -523,6 +826,11 @@ extern "C" __declspec(dllexport) void TwoRadeonNrDx11BeforePresent(IDXGISwapChai
 }
 
 extern "C" __declspec(dllexport) void TwoRadeonNrDx11PresentResult(IDXGISwapChain* swapchain, HRESULT result) {
+#ifndef TWO_RADEON_NR_RESHADE
+    if (dx11::hostAfter(swapchain)) dx11::after(swapchain, result);
+}
+void dx11::after(IDXGISwapChain* swapchain, HRESULT result) {
+#endif
     auto& s = CaptureState();
     std::lock_guard lock(s.mutex);
     if (!s.started || s.swapchain != swapchain) return;
@@ -538,5 +846,12 @@ extern "C" __declspec(dllexport) void TwoRadeonNrDx11PresentResult(IDXGISwapChai
 extern "C" __declspec(dllexport) void TwoRadeonNrDx11ReleaseSwapchain(IDXGISwapChain* swapchain) {
     auto& s = CaptureState();
     std::lock_guard lock(s.mutex);
-    if (s.swapchain == swapchain) Stop(s);
+    if (s.swapchain == swapchain) {
+#ifndef TWO_RADEON_NR_RESHADE
+        nr::asi::hudcap::reset11();
+        s.latest = 0;
+        for (auto& slot : s.slots) slot.accepted = false;
+#endif
+        Stop(s);
+    }
 }

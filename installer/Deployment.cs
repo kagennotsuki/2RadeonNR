@@ -28,10 +28,11 @@ namespace RadeonInstaller
             var pkg = Json.Read<Package>(Paths.Under(root, "payload.json"));
             if (pkg == null || pkg.Files == null || pkg.Legacy == null ||
                 !pkg.Files.Any(f => f.Group == "host") || !pkg.Files.Any(f => f.Group == "vkhost") ||
-                !pkg.Files.Any(f => f.Group == "rehost") || !pkg.Files.Any(f => f.Group == "dxopenrr") ||
-                !pkg.Files.Any(f => f.Group == "reopenrr") || !pkg.Files.Any(f => f.Group == "optipatcher") ||
-                !pkg.Files.Any(f => f.Group == "dx12") ||
-                !pkg.Files.Any(f => f.Group == "reframework") || !pkg.Files.Any(f => f.Group == "vulkan"))
+                !pkg.Files.Any(f => f.Group == "dxopenrr") || !pkg.Files.Any(f => f.Group == "reframework_fw") ||
+                !pkg.Files.Any(f => f.Group == "optipatcher") || !pkg.Files.Any(f => f.Group == "dx12") ||
+                !pkg.Files.Any(f => f.Group == "dx11") || !pkg.Files.Any(f => f.Group == "reframework") ||
+                !pkg.Files.Any(f => f.Group == "vulkan") || !pkg.Files.Any(f => f.Group == "vkworker") ||
+                !pkg.Files.Any(f => f.Group == "reotterrr"))
                 throw new IOException("离线包清单不完整。请重新解压完整安装包。");
             // The complete manifest travels in Part 0, even for a partial installation.
             // Validate its inventory before planning. Install checks selected files on disk.
@@ -232,12 +233,6 @@ namespace RadeonInstaller
 
         readonly string appRoot;
         readonly string state;
-        public bool HasOpenRr020
-        {
-            get { return package.Files.Any(f => f.Group == "reopenrr" && Paths.Same(f.Target, "OpenNrRrRuntime.dll") &&
-                Paths.Same(f.Hash, "D834EAFBDE8F04C9515EA6F4FC08C0C89B03E5194B87D71FC4D379FA5A7DD38D")); }
-        }
-
         readonly Package package;
         readonly Dictionary<string, string[]> oldFiles;
         readonly HashSet<string> known;
@@ -261,8 +256,9 @@ namespace RadeonInstaller
             known.UnionWith(OldCogpuTexts);
             known.UnionWith(Settings.AllWeightFiles().Select(w => @"dlssnr-amd\" + w));
             nrFiles = new HashSet<string>(package.Files.Where(f =>
-                f.Group == "nr" || f.Group == "nvbackend" || f.Group == "dx12" || f.Group == "dxopenrr" ||
-                f.Group == "reframework" || f.Group == "reopenrr" || f.Group == "reframework_fw" || f.Group == "vulkan")
+                f.Group == "nr" || f.Group == "nvbackend" || f.Group == "dx12" || f.Group == "dx11" ||
+                f.Group == "dxopenrr" || f.Group == "reotterrr" || f.Group == "reframework" ||
+                f.Group == "reopenrr" || f.Group == "reframework_fw" || f.Group == "vulkan" || f.Group == "vkworker")
                 .Select(f => f.Target), StringComparer.OrdinalIgnoreCase);
             nrFiles.UnionWith(new[] { SingleCard, @"plugins\dlssnr-amd.asi", "dlssnr-amd.asi", SingleCardRuntime,
                 Settings.IniName, Settings.StartName, "xess_proxy.gpu.txt", "xess_proxy.saved.ini",
@@ -544,30 +540,33 @@ namespace RadeonInstaller
             var plan = new Preview();
             FindLegacy(game, record, plan);
             var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            bool vulkan = game.Api == "Vulkan";
-            if (vulkan && options.OpenRr) throw new IOException("Vulkan 游戏暂不支持 OpenRR。");
-            if (vulkan && options.CrossGpuNr && options.IsOpenNr)
-                throw new IOException("Vulkan 跨卡 NR 必须使用 2RadeonNR Vulkan 宿主，请将 OptiScaler 版本选为 RedOtter。");
-            bool reEngine = !vulkan && game.IsReframework;
+            bool vulkan = string.Equals(game.Api, "Vulkan", StringComparison.OrdinalIgnoreCase);
+            bool dx11 = string.Equals(game.Api, "DX11", StringComparison.OrdinalIgnoreCase);
+            if (dx11 && Game.IsPe32(game.Executable))
+                throw new IOException("检测到 32 位游戏主程序，OptiScaler 与 2RadeonNR DX11 路线仅支持 64 位（x64）游戏。");
+            if (options.IsOpenNr)
+                throw new IOException("OpenNR 底座已弃用，请统一使用 RedOtter（RE 引擎将自动搭配 REFramework 与非 ASI 独立版 OtterRR）。");
+            if ((vulkan || dx11) && options.OpenRr)
+                throw new IOException(game.Api + " 游戏暂不支持 OpenRR。");
+            bool reEngine = !vulkan && !dx11 && game.IsReframework;
             bool installOptiPatcher = options.OptiPatcher;
-            bool installOpenRr = !vulkan && options.OpenRr;
+            bool installOpenRr = !vulkan && !dx11 && options.OpenRr;
             bool installNr = options.CrossGpuNr;
-            bool useOpenNr = !(vulkan && installNr) && options.IsOpenNr;
-            bool useOpenNrRr = useOpenNr && installOpenRr;
-            bool useRedOtterDxOpenRr = !useOpenNr && installOpenRr;
-            bool needReframeworkFw = reEngine && (useOpenNrRr || installNr);
+            bool useRedOtterDxOpenRr = installOpenRr;
+            bool useReStandaloneOtterRr = reEngine && useRedOtterDxOpenRr;
+            bool needReframeworkFw = reEngine && installNr;
             bool installNvBackend = installNr && options.NvidiaBackend && HasNvidiaBackendPayload;
 
             var weightImports = new List<Tuple<string, string>>();
             if (installOpenRr)
             {
-                DlssdReport dlssd = DlssdReport.Inspect(game, options.DlssdSource, useOpenNrRr && HasOpenRr020);
+                DlssdReport dlssd = DlssdReport.Inspect(game, options.DlssdSource, false);
                 if (!dlssd.Ready)
                     throw new IOException(dlssd.Error);
                 plan.DlssdPath = dlssd.SourcePath;
                 plan.DlssdVersion = dlssd.Version;
                 plan.DlssdHash = Paths.Hash(dlssd.SourcePath);
-                string dlssdTarget = useOpenNrRr ? "nvngx_dlssd.dll" : @"OtterRR\nvngx_dlssd.dll";
+                string dlssdTarget = @"OtterRR\nvngx_dlssd.dll";
                 bool reuseUnmanagedModel = !record.Files.ContainsKey(dlssdTarget) &&
                     Paths.Same(plan.DlssdHash, Existing(Paths.Under(game.Root, dlssdTarget)));
                 if (!reuseUnmanagedModel)
@@ -577,7 +576,7 @@ namespace RadeonInstaller
                         Target = dlssdTarget,
                         ExternalSource = dlssd.SourcePath,
                         Hash = plan.DlssdHash
-                    }, useOpenNrRr);
+                    }, false);
                 }
             }
 
@@ -633,24 +632,22 @@ namespace RadeonInstaller
                 {
                     include = installNvBackend;
                 }
+                else if (dx11 && installNr)
+                {
+                    include = file.Group == "host" || file.Group == "base" ||
+                        file.Group == "dx11" || file.Group == "vkworker" || file.Group == "nr";
+                }
                 else if (vulkan && installNr)
                 {
                     include = file.Group == "vkhost" || file.Group == "base" || file.Group == "vkbase" ||
-                        file.Group == "vulkan" || file.Group == "nr";
-                }
-                else if (useOpenNr)
-                {
-                    include = file.Group == "rehost" || file.Group == "rebase" ||
-                        (useOpenNrRr && file.Group == "reopenrr") ||
-                        (needReframeworkFw && file.Group == "reframework_fw" && (!Paths.Same(file.Target, "dinput8.dll") || !preserveDinput)) ||
-                        (installNr && (file.Group == "nr" ||
-                                       (reEngine && file.Group == "reframework") ||
-                                       (!reEngine && file.Group == "dx12")));
+                        file.Group == "vulkan" || file.Group == "vkworker" || file.Group == "nr";
                 }
                 else
                 {
                     include = file.Group == "host" || file.Group == "base" || (file.Group == "vkbase" && vulkan) ||
-                        (useRedOtterDxOpenRr && file.Group == "dxopenrr" && !Paths.Same(file.Target, "OtterRR.ini")) ||
+                        (useRedOtterDxOpenRr && file.Group == "dxopenrr" && !Paths.Same(file.Target, "OtterRR.ini") &&
+                         (!useReStandaloneOtterRr || !Paths.Same(file.Target, @"OptiScaler\plugins\OtterRR.asi"))) ||
+                        (useReStandaloneOtterRr && file.Group == "reotterrr") ||
                         (needReframeworkFw && file.Group == "reframework_fw" && (!Paths.Same(file.Target, "dinput8.dll") || !preserveDinput)) ||
                         (installNr && (file.Group == "nr" ||
                                        (reEngine && file.Group == "reframework") ||
@@ -658,7 +655,7 @@ namespace RadeonInstaller
                 }
                 if (!include) continue;
                 string proxyTarget = string.IsNullOrWhiteSpace(game.Proxy) ? (vulkan ? "d3d12.dll" : "dxgi.dll") : game.Proxy;
-                string target = file.Group == "host" || file.Group == "vkhost" || file.Group == "rehost" ? proxyTarget : file.Target;
+                string target = file.Group == "host" || file.Group == "vkhost" ? proxyTarget : file.Target;
                 if (Paths.Same(target, @"OptiScaler\dlssg_to_fsr3_amd_is_better.dll"))
                 {
                     string existing = Existing(Paths.Under(game.Root, target));
@@ -677,7 +674,7 @@ namespace RadeonInstaller
                         change.Hash = gpuHash;
                     }
                 }
-                AddChange(game, record, plan, change, useOpenNrRr && Paths.Same(target, "nvngx_dlssd.dll"));
+                AddChange(game, record, plan, change, false);
             }
             foreach (var import in weightImports)
             {
@@ -716,33 +713,27 @@ namespace RadeonInstaller
                     rrIni.Set("OtterRR", "CoexistSplit", "auto");
                 AddText(game, record, plan, targets, newIni, rrIni.ToString());
             }
-            Payload optiTemplate = package.Files.Single(f => f.Group == (useOpenNr ? "reoptiini" : "optiini"));
+            Payload optiTemplate = package.Files.Single(f => f.Group == "optiini");
             var opti = ReadIni(game, OptiIni, optiTemplate, record, plan);
-            if (useOpenNr)
+            // Apply shortcut defaults only on initial setup. Keep existing user bindings on upgrades.
+            if (!File.Exists(Paths.Under(game.Root, OptiIni)))
             {
-                opti.Set("DlssNr", "Enabled", "false");
-                if (useOpenNrRr)
+                opti.Set("Menu", "ShortcutKey", "auto");
+                opti.Set("Menu", "FpsShortcutKey", "-1");
+                opti.Set("Menu", "FpsCycleShortcutKey", "-1");
+                opti.Set("Menu", "FGShortcutKey", "-1");
+            }
+            if (opti.Get("OpenNR-RR", "Enabled") != null) opti.Set("OpenNR-RR", "Enabled", "false");
+            if (dx11)
+            {
+                if (installNr)
                 {
-                    opti.Set("Upscalers", "Dx12Upscaler", "opennr-rr");
-                    opti.Set("OpenNR-RR", "Enabled", "true");
-                    opti.Set("NR", "Enabled", "false");
-                    if (!reEngine && installNr) opti.Set("Plugins", "LoadAsiPlugins", "true");
+                    opti.Set("Plugins", "LoadAsiPlugins", "true");
+                    opti.Set("FrameGen", "Enabled", "false");
                 }
                 else
                 {
-                    opti.Set("OpenNR-RR", "Enabled", "false");
-                    opti.Set("NR", "Enabled", "false");
-                    if (installNr)
-                    {
-                        if (!reEngine) opti.Set("Plugins", "LoadAsiPlugins", "true");
-                        if (!vulkan) opti.Set("Upscalers", "Dx12Upscaler", "ffx");
-                    }
-                    else
-                    {
-                        if (Paths.Same(opti.Get("Upscalers", "Dx12Upscaler"), "opennr-rr"))
-                            opti.Set("Upscalers", "Dx12Upscaler", "auto");
-                        if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
-                    }
+                    if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
                 }
             }
             else if (vulkan)
@@ -753,6 +744,9 @@ namespace RadeonInstaller
                 if (installNr)
                 {
                     opti.Set("Plugins", "LoadAsiPlugins", "true");
+                    opti.Set("FrameGen", "Enabled", "true");
+                    opti.Set("FrameGen", "FGInput", "dlssg");
+                    opti.Set("FrameGen", "FGOutput", "nofg");
                 }
                 else
                 {
@@ -761,13 +755,23 @@ namespace RadeonInstaller
             }
             else if (installOpenRr || installNr)
             {
-                opti.Set("Plugins", "LoadAsiPlugins", "true");
+                if (!reEngine) opti.Set("Plugins", "LoadAsiPlugins", "true");
+                else if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
                 if (installNr) opti.Set("Upscalers", "Dx12Upscaler", "ffx");
                 else if (Paths.Same(opti.Get("Upscalers", "Dx12Upscaler"), "opennr-rr"))
                     opti.Set("Upscalers", "Dx12Upscaler", "auto");
                 opti.Set("Upscalers", "RRUpscaler", "auto");
                 opti.Set("Spoofing", "Dxgi", "auto");
-                opti.Set("FrameGen", "Enabled", "false");
+                if (installNr)
+                {
+                    opti.Set("FrameGen", "Enabled", "true");
+                    opti.Set("FrameGen", "FGInput", "dlssg");
+                    opti.Set("FrameGen", "FGOutput", "nofg");
+                }
+                else
+                {
+                    opti.Set("FrameGen", "Enabled", "false");
+                }
             }
             else
             {
@@ -794,6 +798,8 @@ namespace RadeonInstaller
                     Paths.Same(file, OptiPatcherTarget) ||
                     file.StartsWith(@"dlssnr-amd\", StringComparison.OrdinalIgnoreCase) ||
                     file.StartsWith(@"openrr-amd\", StringComparison.OrdinalIgnoreCase) ||
+                    file.StartsWith(@"OtterRR\", StringComparison.OrdinalIgnoreCase) ||
+                    file.StartsWith(@"OptiScaler\custom\OtterRR\", StringComparison.OrdinalIgnoreCase) ||
                     file.StartsWith(@"opennr-rr\", StringComparison.OrdinalIgnoreCase) ||
                     file.StartsWith(@"experimental_lighting\", StringComparison.OrdinalIgnoreCase) ||
                     file.StartsWith(@"model-tools\", StringComparison.OrdinalIgnoreCase) ||
@@ -1010,7 +1016,7 @@ namespace RadeonInstaller
                     !File.Exists(Paths.Long(BackupFile(game, missing)))) record.Files.Remove(missing);
             record.Files.Remove("xess_proxy.saved.ini");
             record.Mode = options.ModeId;
-            record.OptiSource = game.Api == "Vulkan" && options.CrossGpuNr ? "redotter" : (options.IsOpenNr ? "opennr" : "redotter");
+            record.OptiSource = "redotter";
             record.OptiPatcher = options.OptiPatcher;
             record.Api = game.Api;
             record.IsReframework = game.IsReframework;

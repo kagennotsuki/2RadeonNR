@@ -1,0 +1,252 @@
+﻿diff --git a/OptiScaler/dllmain.cpp b/OptiScaler/dllmain.cpp
+index cd638f2..debd9d0 100644
+--- a/OptiScaler/dllmain.cpp
++++ b/OptiScaler/dllmain.cpp
+@@ -1936,7 +1936,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
+         State::Instance().activeFgNvngx = Config::Instance()->FGNvngxReplacement.value_or_default();
+ 
+         // Ensure valid FG configuration
+-        if (State::Instance().activeFgOutput == FGOutput::NoFG && State::Instance().activeFgInput != FGInput::NoFG &&
++        // CoGPU 1x zero-FG mode: allow FGInput::DLSSG with FGOutput::NoFG so Streamline delivers
++        // HUDLessColor without replacing the game's native SwapChain or generating frames on primary GPU.
++        if (State::Instance().activeFgOutput == FGOutput::NoFG && State::Instance().activeFgInput == FGInput::DLSSG)
++        {
++            spdlog::info("FG Input DLSSG with FG Output NoFG: enabling 1x zero-FG Streamline HUDLess capture mode");
++        }
++        else if (State::Instance().activeFgOutput == FGOutput::NoFG && State::Instance().activeFgInput != FGInput::NoFG &&
+             State::Instance().activeFgInput != FGInput::NvngxFG &&
+             State::Instance().activeFgInput != FGInput::ForceXeLL)
+         {
+diff --git a/OptiScaler/hooks/Streamline_Hooks.cpp b/OptiScaler/hooks/Streamline_Hooks.cpp
+index 8bc8f11..41d2fda 100644
+--- a/OptiScaler/hooks/Streamline_Hooks.cpp
++++ b/OptiScaler/hooks/Streamline_Hooks.cpp
+@@ -1158,7 +1158,9 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
+     }
+ 
+     const bool neuralHubFg = IsNeuralHubFgArmed();
+-    const bool useNativeDlssg = neuralHubFg &&
++    const bool coGpuZeroFgDlssg = State::Instance().activeFgInput == FGInput::DLSSG &&
++                                  State::Instance().activeFgOutput == FGOutput::NoFG;
++    const bool useNativeDlssg = neuralHubFg && !coGpuZeroFgDlssg &&
+                                 State::Instance().activeFgOutput != FGOutput::XeFG &&
+                                 State::Instance().activeFgOutput != FGOutput::FSRFG;
+ 
+@@ -1305,6 +1307,7 @@ sl::Result StreamlineHooks::dummy_slDLSSGGetState(const sl::ViewportHandle& view
+                                                   const sl::DLSSGOptions* options)
+ {
+     if (o_slDLSSGGetState != nullptr &&
++        State::Instance().activeFgOutput != FGOutput::NoFG &&
+         State::Instance().activeFgOutput != FGOutput::XeFG &&
+         State::Instance().activeFgOutput != FGOutput::FSRFG)
+     {
+@@ -1348,6 +1351,7 @@ sl::Result StreamlineHooks::dummy_slDLSSGSetOptions(const sl::ViewportHandle& vi
+     RecordGameDlssgOptions(viewport, options);
+ 
+     if (o_slDLSSGSetOptions != nullptr &&
++        State::Instance().activeFgOutput != FGOutput::NoFG &&
+         State::Instance().activeFgOutput != FGOutput::XeFG &&
+         State::Instance().activeFgOutput != FGOutput::FSRFG)
+     {
+@@ -1399,7 +1403,14 @@ sl::Result StreamlineHooks::hkslSetTag(const sl::ViewportHandle& viewport, const
+     }
+ 
+     if (renderApi == sl::RenderAPI::eCount)
+-        LOG_WARN("Incomplete Streamline hooks");
++    {
++        static bool s_warnedIncompleteTag = false;
++        if (!s_warnedIncompleteTag)
++        {
++            s_warnedIncompleteTag = true;
++            LOG_WARN("Incomplete Streamline hooks");
++        }
++    }
+ 
+     if (tags == nullptr)
+     {
+@@ -1510,7 +1521,14 @@ sl::Result StreamlineHooks::hkslSetTagForFrame(const sl::FrameToken& frame, cons
+     }
+ 
+     if (renderApi == sl::RenderAPI::eCount)
+-        LOG_WARN("Incomplete Streamline hooks");
++    {
++        static bool s_warnedIncompleteTag = false;
++        if (!s_warnedIncompleteTag)
++        {
++            s_warnedIncompleteTag = true;
++            LOG_WARN("Incomplete Streamline hooks");
++        }
++    }
+ 
+     if (resources == nullptr)
+     {
+@@ -2131,7 +2149,9 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
+         return result;
+     }
+ 
+-    const bool useNativeDlssg = neuralHubFg &&
++    const bool coGpuZeroFgDlssg = State::Instance().activeFgInput == FGInput::DLSSG &&
++                                  State::Instance().activeFgOutput == FGOutput::NoFG;
++    const bool useNativeDlssg = neuralHubFg && !coGpuZeroFgDlssg &&
+                                 State::Instance().activeFgOutput != FGOutput::XeFG &&
+                                 State::Instance().activeFgOutput != FGOutput::FSRFG;
+ 
+diff --git a/OptiScaler/inputs/FG/Streamline_Inputs.cpp b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
+index 55f3808..10ee16a 100644
+--- a/OptiScaler/inputs/FG/Streamline_Inputs.cpp
++++ b/OptiScaler/inputs/FG/Streamline_Inputs.cpp
+@@ -4,6 +4,21 @@
+ #include <resource_tracking/ResTrack_dx12.h>
+ #include <magic_enum.hpp>
+ 
++namespace
++{
++using PFN_CoGpuSlHudlessCallback = void(__cdecl*)(int api, void* resource, void* cmdBuffer,
++                                                  uint32_t resState, uint32_t width, uint32_t height,
++                                                  uint32_t format, uint32_t frameId, int lifecycle);
++std::atomic<PFN_CoGpuSlHudlessCallback> g_coGpuSlHudlessCb { nullptr };
++std::atomic<uint64_t> g_coGpuHudlessNullCount { 0 };
++} // namespace
++
++extern "C" __declspec(dllexport) void __cdecl OptiRegisterCoGpuSlHudlessCallback(PFN_CoGpuSlHudlessCallback cb)
++{
++    g_coGpuSlHudlessCb.store(cb, std::memory_order_release);
++    LOG_INFO("[CoGPU-SL-OBS] Registered HUDLess callback: {}", reinterpret_cast<void*>(cb));
++}
++
+ void Sl_Inputs::CheckForFrame(IFGFeature* fg, uint32_t frameId)
+ {
+     std::scoped_lock lock(_frameBoundaryMutex);
+@@ -322,6 +337,22 @@ void Sl_Inputs::reportTagState(const sl::ResourceTag& tag)
+ 
+     if (type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity)
+         _inputsUntagged = tag.resource == nullptr || tag.resource->native == nullptr;
++
++    if (type == FG_ResourceType::HudlessColor && (tag.resource == nullptr || tag.resource->native == nullptr))
++    {
++        g_coGpuHudlessNullCount.fetch_add(1, std::memory_order_relaxed);
++        auto& state = State::Instance();
++        if (state.CurrentFG() == nullptr && state.activeFgInput == FGInput::DLSSG &&
++            state.activeFgOutput == FGOutput::NoFG)
++        {
++            if (auto cb = g_coGpuSlHudlessCb.load(std::memory_order_acquire))
++            {
++                const bool isVulkan = (state.api == API::Vulkan) ||
++                                      (state.currentD3D12Device == nullptr && state.currentVkDevice != nullptr);
++                cb(isVulkan ? 1 : 0, nullptr, nullptr, 0, 0, 0, 0, 0, -1);
++            }
++        }
++    }
+ }
+ 
+ bool Sl_Inputs::reportResource(const sl::ResourceTag& tag, void* cmdBuffer, uint32_t frameId)
+@@ -332,6 +363,109 @@ bool Sl_Inputs::reportResource(const sl::ResourceTag& tag, void* cmdBuffer, uint
+     auto fgOutput = state.CurrentFG();
+     auto config = Config::Instance();
+ 
++    // CoGPU 1x zero-FG observation / capture mode: FGInput::DLSSG with FGOutput::NoFG.
++    // Native SwapChain stays 1x passthrough (no FG SwapChain, no frame generation on primary GPU).
++    if (fgOutput == nullptr && state.activeFgInput == FGInput::DLSSG && state.activeFgOutput == FGOutput::NoFG)
++    {
++        if (tag.resource == nullptr || tag.resource->native == nullptr)
++        {
++            if (tag.type == sl::kBufferTypeHUDLessColor)
++            {
++                g_coGpuHudlessNullCount.fetch_add(1, std::memory_order_relaxed);
++                if (auto cb = g_coGpuSlHudlessCb.load(std::memory_order_acquire))
++                {
++                    const bool isVulkan = (state.api == API::Vulkan) ||
++                                          (state.currentD3D12Device == nullptr && state.currentVkDevice != nullptr);
++                    cb(isVulkan ? 1 : 0, nullptr, nullptr, 0, 0, 0, 0, frameId, -1);
++                }
++            }
++            return false;
++        }
++
++        static std::atomic<uint64_t> s_uiCount { 0 };
++        if (tag.type == sl::kBufferTypeUIColorAndAlpha)
++        {
++            s_uiCount.fetch_add(1, std::memory_order_relaxed);
++            return true;
++        }
++
++        if (tag.type != sl::kBufferTypeHUDLessColor)
++            return false;
++
++        static std::atomic<uint64_t> s_hudlessCount { 0 };
++        const uint64_t cnt = s_hudlessCount.fetch_add(1, std::memory_order_relaxed) + 1;
++
++        const bool isVulkan = (state.api == API::Vulkan) ||
++                              (state.currentD3D12Device == nullptr && state.currentVkDevice != nullptr);
++        uint64_t resW = tag.resource->width;
++        uint32_t resH = tag.resource->height;
++        uint32_t fmt = tag.resource->nativeFormat;
++        if (!isVulkan)
++        {
++            auto* d3dRes = reinterpret_cast<ID3D12Resource*>(tag.resource->native);
++            const D3D12_RESOURCE_DESC desc = d3dRes->GetDesc();
++            resW = desc.Width;
++            resH = desc.Height;
++            fmt = static_cast<uint32_t>(desc.Format);
++        }
++        const uint32_t extW = tag.extent ? tag.extent.width : static_cast<uint32_t>(resW);
++        const uint32_t extH = tag.extent ? tag.extent.height : resH;
++        const uint32_t resState = tag.resource->state;
++        const uint32_t resUsage = tag.resource->usage;
++        const uint32_t resFlags = tag.resource->flags;
++        const int lifecycle = static_cast<int>(tag.lifecycle);
++        const bool hasCmd = (cmdBuffer != nullptr);
++        const bool gameOn = state.dlssgInputGameEnabled;
++
++        static void* s_lastRes = nullptr;
++        static uint32_t s_lastFmt = 0, s_lastState = 0, s_lastUsage = 0, s_lastFlags = 0, s_lastExtW = 0, s_lastExtH = 0;
++        static int s_lastLife = -1;
++        static bool s_lastHasCmd = false, s_lastGameOn = false;
++        const bool changed = (tag.resource->native != s_lastRes || fmt != s_lastFmt || resState != s_lastState ||
++                              resUsage != s_lastUsage || resFlags != s_lastFlags ||
++                              extW != s_lastExtW || extH != s_lastExtH || lifecycle != s_lastLife ||
++                              hasCmd != s_lastHasCmd || gameOn != s_lastGameOn);
++        // Quiet mode: log only on first arrival & state/format/layout changes (no periodic spam).
++        if (cnt == 1 || changed)
++        {
++            s_lastRes = tag.resource->native;
++            s_lastFmt = fmt;
++            s_lastState = resState;
++            s_lastUsage = resUsage;
++            s_lastFlags = resFlags;
++            s_lastExtW = extW;
++            s_lastExtH = extH;
++            s_lastLife = lifecycle;
++            s_lastHasCmd = hasCmd;
++            s_lastGameOn = gameOn;
++            if (isVulkan)
++            {
++                LOG_INFO("[CoGPU-SL-OBS] HUDLess api=VK count={} frame={} res={} view={} fmt={} size={}x{} extent={}x{} layout=0x{:X} usage=0x{:X} flags=0x{:X} lifecycle={} cmd={} gameDLSSG={} uiCount={} nullCount={}",
++                         cnt, frameId, tag.resource->native, tag.resource->view, fmt, resW, resH, extW, extH,
++                         resState, resUsage, resFlags, lifecycle, cmdBuffer, gameOn ? 1 : 0,
++                         s_uiCount.load(std::memory_order_relaxed),
++                         g_coGpuHudlessNullCount.load(std::memory_order_relaxed));
++            }
++            else
++            {
++                LOG_INFO("[CoGPU-SL-OBS] HUDLess api=DX12 count={} frame={} res={} fmt={} size={}x{} extent={}x{} state=0x{:X} lifecycle={} cmd={} gameDLSSG={} uiCount={}",
++                         cnt, frameId, tag.resource->native, fmt, resW, resH, extW, extH,
++                         resState, lifecycle, cmdBuffer, gameOn ? 1 : 0, s_uiCount.load(std::memory_order_relaxed));
++            }
++        }
++        if (auto cb = g_coGpuSlHudlessCb.load(std::memory_order_acquire))
++        {
++            // Vulkan Present-time vkCmdCopyImage requires VK_IMAGE_USAGE_TRANSFER_SRC_BIT (0x1)
++            // and eValidUntilPresent (lifecycle == 1); reject non-copyable images with invalidation.
++            if (isVulkan && ((resUsage & 0x1u) == 0 || lifecycle != 1))
++                cb(1, nullptr, nullptr, 0, 0, 0, 0, frameId, -1);
++            else
++                cb(isVulkan ? 1 : 0, tag.resource->native, cmdBuffer, resState,
++                   static_cast<uint32_t>(resW), resH, fmt, frameId, lifecycle);
++        }
++        return true;
++    }
++
+     // It's possible for only some resources to be marked ready if FGEnabled is enabled during resource tagging
+     if (fgOutput == nullptr || !config->IsFGEnabled())
+         return false;

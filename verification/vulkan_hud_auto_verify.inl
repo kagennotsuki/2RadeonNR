@@ -16,8 +16,8 @@ bool verify(){
     check(choose(0,true)==Source::off,"off even with tag");
     check(choose(1,true)==Source::native,"native-only present");
     check(choose(1,false)==Source::off,"native-only missing");
-    check(choose(2,true)==Source::native,"native priority");
-    check(choose(2,false)==Source::search,"absent native");
+    check(choose(2,true)==Source::search,"heuristic ignores native tag");
+    check(choose(2,false)==Source::search,"heuristic without native tag");
     auto cb=VkCommandBuffer(1);auto image=VkImage(2);auto snap=VkImage(3);
     auto view=VkImageView(4);auto pipe=VkPipeline(5);
     st.device=VkDevice(6);st.queue=VkQueue(7);st.swap=VkSwapchainKHR(8);

@@ -90,6 +90,8 @@ static LONG g_vkBLastPresentedModeEpoch = -1;
 static std::atomic<UINT64> g_vkModeResetSeq{0}, g_vkModeResetAckSeq{0};
 static std::atomic<UINT64> g_vkBComposeFence{0}, g_vkBPresented{0};
 static bool g_vkNetResourcesValid = false; // Accessed by the Vulkan control path with the worker paused.
+static HANDLE g_vkXferWaitEv = nullptr;
+static HANDLE g_vkWakeEv = nullptr;
 #endif
 static std::atomic<int> g_vkMenuWheel{0};
 static HMODULE g_self = nullptr, g_runtimeBaseMod = nullptr;
@@ -1099,6 +1101,7 @@ static bool CreateWorkerDevice(ID3D12Device* gameDev, ComPtr<ID3D12Device>& devi
     return fail("worker creation or LUID verification failed");
 }
 static bool WorkerInit(ID3D12Device* gameDev) {
+    nr::hudcap::WorkerScope excludeWorkerInit;
     Worker& W = g_worker;
     ID3D12Device* external=nullptr;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
@@ -1108,6 +1111,7 @@ static bool WorkerInit(ID3D12Device* gameDev) {
         InterlockedExchange(&nrStartupError,1);
         return false;
     }
+    nr::hudcap::SetWorkerDevice(W.dev.Get());
     LoadResolvedNetworkSettings();
     D3D12_COMMAND_QUEUE_DESC qd{};
     W.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(W.q.GetAddressOf()));
@@ -1127,6 +1131,8 @@ static bool WorkerInit(ID3D12Device* gameDev) {
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     if (FAILED(W.dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
                                   IID_PPV_ARGS(W.fe.GetAddressOf())))) return false;
+    if (!g_vkXferWaitEv) g_vkXferWaitEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_vkWakeEv) g_vkWakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 #else
     if (FAILED(W.dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(W.fe.GetAddressOf())))) return false;
 #endif
@@ -1391,7 +1397,7 @@ static UINT g_diagCnt = 1;
 static ComPtr<ID3D12Resource> g_bUp4k[kBCompSlots], g_bTexC, g_bTexHudless, g_bTexM[kBCompSlots], g_bTexD[kBCompSlots];
 static ComPtr<ID3D12Resource> g_bCompWithHud[kBCompSlots];
 static TwoRadeonHudFix::Engine g_hudFixEngine;
-static std::atomic<int>   g_hudProtectMode{0};        // 0=Off, 1=NativeOnly, 2=Auto
+static std::atomic<int>   g_hudProtectMode{0};        // 0=Off, 1=NativeHudless (Streamline DLSSG), 2=Heuristic
 static std::atomic<bool>  g_hudProtectShowMask{false};
 static std::atomic<float> g_hudProtectLimitPct{25.0f};
 static std::atomic<float> g_hudProtectEpsilon{0.008f};
@@ -2082,6 +2088,39 @@ static int R28BClaimSnapshot(Worker& W, R28BSnapshot* s) {
     return bestSlot;
 }
 
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+static UINT64 R28BNextPendingFv(const Worker& W) {
+    const UINT64 prodDone = W.xferFe ? W.xferFe->GetCompletedValue() : 0;
+    if (prodDone == UINT64_MAX) return 0;
+    const LONG curEp = InterlockedCompareExchange(&g_r28Epoch, 0, 0);
+    const uint16_t ep16 = (uint16_t)(curEp & 0xFFFF);
+    const LONG lastCons = R28LastConsForEpoch(curEp);
+    UINT64 earliestFv = 0;
+    for (int i = 0; i < K; ++i) {
+        const LONG gate = InterlockedCompareExchange(&g_r28[i].gate, 0, 0);
+        if (R28GateState(gate) != R_READY || R28GateEpoch(gate) != ep16) continue;
+        if (g_r28[i].T <= (int)lastCons) continue;
+        const UINT64 fv = g_r28[i].fvColor;
+        if (!fv || fv <= prodDone) return 0;
+        if (!earliestFv || fv < earliestFv) earliestFv = fv;
+    }
+    return earliestFv;
+}
+
+static bool R28BHasUnconsumedReady() {
+    const LONG curEp = InterlockedCompareExchange(&g_r28Epoch, 0, 0);
+    const uint16_t ep16 = (uint16_t)(curEp & 0xFFFF);
+    const LONG lastCons = R28LastConsForEpoch(curEp);
+    for (int i = 0; i < K; ++i) {
+        const LONG gate = InterlockedCompareExchange(&g_r28[i].gate, 0, 0);
+        if (R28GateState(gate) == R_READY && R28GateEpoch(gate) == ep16 &&
+            g_r28[i].T > (int)lastCons && g_r28[i].fvColor != 0)
+            return true;
+    }
+    return false;
+}
+#endif
+
 // R28BPollAck：B worker 每轮开头调用。处理 RETIRING→FREE 和 UINT64_MAX→NrHardFail
 static void R28BPollAck() {
     if (InterlockedCompareExchange(&g_r28Mode, 0, 0) < 2) return;
@@ -2555,6 +2594,27 @@ static void WorkerMain() {
                 }
                 if (r28Live) {
                     decSlot = R28BClaimSnapshot(W, &r28s);
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                    if (decSlot < 0 && W.xferFe && g_vkXferWaitEv && g_vkWakeEv) {
+                        const UINT64 waitFv = R28BNextPendingFv(W);
+                        if (waitFv > 0) {
+                            ResetEvent(g_vkXferWaitEv);
+                            if (SUCCEEDED(W.xferFe->SetEventOnCompletion(waitFv, g_vkXferWaitEv))) {
+                                HANDLE evs[2] = { g_vkXferWaitEv, g_vkWakeEv };
+                                WaitForMultipleObjects(2, evs, FALSE, 25);
+                            }
+                            bool abortWait = false;
+                            {
+                                std::lock_guard<std::mutex> lk(W.m);
+                                abortWait = W.quit || W.pauseReq || W.overlayUpdate;
+                            }
+                            if (!abortWait && !InterlockedCompareExchange(&g_hardFail, 0, 0)) {
+                                R28BPollAck();
+                                decSlot = R28BClaimSnapshot(W, &r28s);
+                            }
+                        }
+                    }
+#endif
                     if (decSlot >= 0) { r28WaitFv = r28s.fvColor; r28LeaseOk = true; }
                 } else {
                     decSlot = (g_upLastSlot + K - 1) % K;
@@ -3432,13 +3492,6 @@ static void WorkerMain() {
                 } else {
                     const int slot = bSlot;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
-                    const UINT64 presentRead = g_bCompStamp[slot].lastPresentFv;
-                    // Let a busy presentation queue cost a B frame instead of adding
-                    // a wait on that queue to the neural worker.
-                    if (presentRead && g_bpFe && g_bpFe->GetCompletedValue() < presentRead)
-                        continue;
-#endif
-#ifdef TWO_RADEON_NR_VULKAN_WORKER
                     VulkanXeFgTrace::Stage("compose_begin", nrTrace);
 #endif
                     if (!ResetNgxBatch(W, NgxCompose, "compose")) continue;
@@ -3559,6 +3612,12 @@ static void WorkerMain() {
                                 stamp.hadValidPresent = BformBpThreadDrain() && BformPresentFrame(slot, composeFv);
                             }
                         }
+#ifdef TWO_RADEON_NR_VULKAN_WORKER
+                        if (g_vkBVisible.load(std::memory_order_acquire) && R28BHasUnconsumedReady()) {
+                            std::lock_guard<std::mutex> lk(W.m);
+                            if (!W.pauseReq && !W.quit) W.hasIn = true;
+                        }
+#endif
                     }
                 }
             }
@@ -3693,6 +3752,9 @@ struct Params {
     bool  hudDetail = false;
     int   hudCorner = 0;     // 0=左上角
     float hudScale = 1.0f;
+    int   hudProtectMode = 0;         // 0=Off, 1=NativeHudless, 2=Heuristic
+    float hudProtectEpsilon = 0.008f;
+    float hudProtectLimitPct = 25.0f;
     int hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(false);
     int hotkeyNr   = TwoRadeonNrDefaultNrHotkey(false);
     int hotkeyHud  = TwoRadeonNrDefaultHudHotkey(false);
@@ -3765,6 +3827,9 @@ static Params CaptureParams() {
     p.hudDetail = g_hudDetail.load(std::memory_order_relaxed);
     p.hudCorner = std::clamp(g_hudCorner.load(std::memory_order_relaxed), 0, 3);
     p.hudScale = std::clamp(g_hudScale.load(std::memory_order_relaxed), 0.6f, 2.0f);
+    p.hudProtectMode = std::clamp(g_hudProtectMode.load(std::memory_order_relaxed), 0, 2);
+    p.hudProtectEpsilon = std::clamp(g_hudProtectEpsilon.load(std::memory_order_relaxed), 0.0f, 0.300f);
+    p.hudProtectLimitPct = std::clamp(g_hudProtectLimitPct.load(std::memory_order_relaxed), 5.0f, 60.0f);
     p.hotkeyMenu = g_hotkeys.menuVk.load(std::memory_order_relaxed);
     p.hotkeyNr   = g_hotkeys.nrVk.load(std::memory_order_relaxed);
     p.hotkeyHud  = g_hotkeys.hudVk.load(std::memory_order_relaxed);
@@ -3793,7 +3858,9 @@ static Params CaptureParams() {
     }
     return p;
 }
-static void ApplyParams(const Params& p) {
+static void BformSyncXeFgUiMode(int hudMode);
+static void SetHudProtectModeInternal(int newMode, bool syncOptiIni, bool persistMode);
+static void ApplyParams(const Params& p, bool syncOptiIni = true) {
     g_gain = p.gain; g_limit = p.limit; g_edge = p.edge; g_sat = p.sat;
     g_temporalStatic = p.temporal; g_stateWarmup = 4;
     g_motionAlpha = p.motionAlpha; g_motionLo = p.motionLo; g_motionHi = p.motionHi;
@@ -3850,6 +3917,11 @@ static void ApplyParams(const Params& p) {
     g_hudDetail.store(p.hudDetail, std::memory_order_relaxed);
     g_hudCorner.store(std::clamp(p.hudCorner, 0, 3), std::memory_order_relaxed);
     g_hudScale.store(std::clamp(p.hudScale, 0.6f, 2.0f), std::memory_order_relaxed);
+    g_hudProtectEpsilon.store(std::isfinite(p.hudProtectEpsilon) ? std::clamp(p.hudProtectEpsilon, 0.0f, 0.300f) : 0.008f,
+                              std::memory_order_relaxed);
+    g_hudProtectLimitPct.store(std::isfinite(p.hudProtectLimitPct) ? std::clamp(p.hudProtectLimitPct, 5.0f, 60.0f) : 25.0f,
+                               std::memory_order_relaxed);
+    SetHudProtectModeInternal(std::clamp(p.hudProtectMode, 0, 2), syncOptiIni, syncOptiIni);
     g_hotkeys.menuVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyMenu), std::memory_order_release);
     g_hotkeys.nrVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyNr), std::memory_order_release);
     g_hotkeys.hudVk.store(TwoRadeonNrNormalizeHotkey(p.hotkeyHud), std::memory_order_release);
@@ -3929,6 +4001,9 @@ static Params FactoryParams() {
     p.hudDetail = false;
     p.hudCorner = 0;
     p.hudScale = 1.0f;
+    p.hudProtectMode = 0;
+    p.hudProtectEpsilon = 0.008f;
+    p.hudProtectLimitPct = 25.0f;
 #ifdef TWO_RADEON_NR_VULKAN_WORKER
     p.hotkeyMenu = TwoRadeonNrDefaultMenuHotkey(true);
     p.hotkeyNr   = TwoRadeonNrDefaultNrHotkey(true);
@@ -3963,6 +4038,271 @@ static const char* NetworkPrefix() {
     }
 }
 static std::mutex g_settingsFileLock;
+static std::mutex g_hudOptiSyncMtx;
+static std::string g_hudOptiSyncNotice;
+static bool g_hudOptiSyncIsError = false;
+
+static std::string GetHudOptiSyncNotice(bool* outIsError = nullptr) {
+    std::lock_guard<std::mutex> lk(g_hudOptiSyncMtx);
+    if (outIsError) *outIsError = g_hudOptiSyncIsError;
+    return g_hudOptiSyncNotice;
+}
+
+static void SetHudOptiSyncNotice(std::string text, bool isError = false) {
+    std::lock_guard<std::mutex> lk(g_hudOptiSyncMtx);
+    g_hudOptiSyncNotice = std::move(text);
+    g_hudOptiSyncIsError = isError;
+}
+
+static std::string ResolveOptiScalerIniPath() {
+    auto fileExists = [](const std::string& p) {
+        if (p.empty()) return false;
+        const DWORD attr = GetFileAttributesA(p.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    const std::string dir = ModuleDir();
+    if (!dir.empty()) {
+        std::string p = dir + "OptiScaler.ini";
+        if (fileExists(p)) return p;
+    }
+    char exePath[MAX_PATH] = { 0 };
+    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+        std::string s(exePath);
+        const size_t q = s.find_last_of("\\/");
+        if (q != std::string::npos) {
+            std::string p = s.substr(0, q + 1) + "OptiScaler.ini";
+            if (fileExists(p)) return p;
+        }
+    }
+    return std::string();
+}
+
+static bool SyncOptiScalerFgInput(bool enableDlssg, bool onlyIfCurrentlyDlssg, bool* outChanged = nullptr) {
+    if (outChanged) *outChanged = false;
+    std::lock_guard<std::mutex> lk(g_hudOptiSyncMtx);
+    const std::string path = ResolveOptiScalerIniPath();
+    if (path.empty()) {
+        Log("HUD保护: 未找到 OptiScaler.ini，无法同步 [FrameGen] FGInput");
+        return false;
+    }
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) {
+        Log("HUD保护: 无法读取 %s", path.c_str());
+        return false;
+    }
+    std::string raw;
+    char buf[4096];
+    size_t nread = 0;
+    while ((nread = fread(buf, 1, sizeof(buf), f)) > 0) raw.append(buf, nread);
+    const bool readErr = ferror(f) != 0;
+    fclose(f);
+    if (readErr) return false;
+
+    const std::string nl = (raw.find("\r\n") != std::string::npos) ? "\r\n" : "\n";
+    const bool trailingNl = !raw.empty() && raw.back() == '\n';
+    std::vector<std::string> lines;
+    {
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t eol = raw.find('\n', pos);
+            std::string line = (eol == std::string::npos) ? raw.substr(pos) : raw.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(std::move(line));
+            if (eol == std::string::npos) break;
+            pos = eol + 1;
+        }
+    }
+
+    auto trimView = [](std::string_view sv) -> std::string_view {
+        size_t a = 0, b = sv.size();
+        while (a < b && (sv[a] == ' ' || sv[a] == '\t')) ++a;
+        while (b > a && (sv[b - 1] == ' ' || sv[b - 1] == '\t')) --b;
+        return sv.substr(a, b - a);
+    };
+
+    bool inFrameGen = false;
+    bool foundFrameGen = false;
+    int fgLastContentIdx = -1;
+    int idxEnabled = -1, idxFgInput = -1, idxFgOutput = -1;
+    std::string curFgInput;
+
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        std::string_view sv = lines[i];
+        if (i == 0 && sv.size() >= 3 &&
+            (unsigned char)sv[0] == 0xEF && (unsigned char)sv[1] == 0xBB && (unsigned char)sv[2] == 0xBF) {
+            sv.remove_prefix(3);
+        }
+        std::string_view t = trimView(sv);
+        if (!t.empty() && t.front() == '[' && t.back() == ']') {
+            std::string sec(trimView(t.substr(1, t.size() - 2)));
+            inFrameGen = (_stricmp(sec.c_str(), "FrameGen") == 0);
+            if (inFrameGen) {
+                foundFrameGen = true;
+                fgLastContentIdx = i;
+            }
+            continue;
+        }
+        if (!inFrameGen) continue;
+        if (!t.empty()) fgLastContentIdx = i;
+        if (t.empty() || t.front() == ';' || t.front() == '#') continue;
+        const size_t eq = t.find('=');
+        if (eq == std::string_view::npos) continue;
+        std::string key(trimView(t.substr(0, eq)));
+        std::string val(trimView(t.substr(eq + 1)));
+        if (_stricmp(key.c_str(), "Enabled") == 0) idxEnabled = i;
+        else if (_stricmp(key.c_str(), "FGInput") == 0) { idxFgInput = i; curFgInput = val; }
+        else if (_stricmp(key.c_str(), "FGOutput") == 0) idxFgOutput = i;
+    }
+
+    if (!enableDlssg && onlyIfCurrentlyDlssg && _stricmp(curFgInput.c_str(), "dlssg") != 0) {
+        return true;
+    }
+
+    const std::string targetEnabled = enableDlssg ? "Enabled = true" : "Enabled = false";
+    const std::string targetFgInput = enableDlssg ? "FGInput = dlssg" : "FGInput = nofg";
+    const std::string targetFgOutput = "FGOutput = nofg";
+
+    if (foundFrameGen) {
+        if (idxEnabled >= 0) lines[idxEnabled] = targetEnabled;
+        if (idxFgInput >= 0) lines[idxFgInput] = targetFgInput;
+        if (idxFgOutput >= 0) lines[idxFgOutput] = targetFgOutput;
+        std::vector<std::string> missing;
+        if (idxEnabled < 0) missing.push_back(targetEnabled);
+        if (idxFgInput < 0) missing.push_back(targetFgInput);
+        if (idxFgOutput < 0) missing.push_back(targetFgOutput);
+        if (!missing.empty()) {
+            const size_t pos = (fgLastContentIdx >= 0 && fgLastContentIdx < (int)lines.size())
+                ? (size_t)(fgLastContentIdx + 1) : lines.size();
+            lines.insert(lines.begin() + pos, missing.begin(), missing.end());
+        }
+    } else {
+        if (!lines.empty() && !lines.back().empty()) lines.push_back("");
+        lines.push_back("[FrameGen]");
+        lines.push_back(targetEnabled);
+        lines.push_back(targetFgInput);
+        lines.push_back(targetFgOutput);
+    }
+
+    std::string out;
+    out.reserve(raw.size() + 64);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        out += lines[i];
+        if (i + 1 < lines.size() || trailingNl) out += nl;
+    }
+    if (out == raw) return true;
+
+    const std::string tmp = path + ".tmp." + std::to_string(GetCurrentProcessId());
+    FILE* wf = nullptr;
+    if (fopen_s(&wf, tmp.c_str(), "wb") != 0 || !wf) {
+        Log("HUD保护: 无法写入临时文件 %s", tmp.c_str());
+        return false;
+    }
+    const bool writeOk = out.empty() || (fwrite(out.data(), 1, out.size(), wf) == out.size());
+    const bool closeOk = (fclose(wf) == 0);
+    if (!writeOk || !closeOk ||
+        !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileA(tmp.c_str());
+        Log("HUD保护: 替换 %s 失败", path.c_str());
+        return false;
+    }
+    if (outChanged) *outChanged = true;
+    Log("HUD保护: 已同步 %s -> [FrameGen] %s, %s, %s",
+        path.c_str(), targetEnabled.c_str(), targetFgInput.c_str(), targetFgOutput.c_str());
+    return true;
+}
+
+static bool UpsertSavedIniInt(const char* key, int val) {
+    if (!key || !*key) return false;
+    std::lock_guard<std::mutex> guard(g_settingsFileLock);
+    const std::string path = ModuleDir() + "xess_proxy.saved.ini";
+    std::vector<std::string> lines;
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "r") == 0 && f) {
+        char buf[1024];
+        while (fgets(buf, sizeof(buf), f)) {
+            std::string s(buf);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            lines.push_back(std::move(s));
+        }
+        const bool failed = ferror(f) != 0;
+        fclose(f);
+        if (failed) return false;
+    } else if (errno != ENOENT) {
+        return false;
+    }
+    if (lines.empty()) {
+        lines.push_back("; 跨卡 NR 用户存档（菜单“保存设置”写入；出厂默认在代码里，不会被这里覆盖）");
+    }
+    const std::string replacement = std::string(key) + "=" + std::to_string(val);
+    bool updated = false;
+    for (auto& line : lines) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        size_t a = 0, b = eq;
+        while (a < b && (line[a] == ' ' || line[a] == '\t')) ++a;
+        while (b > a && (line[b - 1] == ' ' || line[b - 1] == '\t')) --b;
+        if (line.compare(a, b - a, key) == 0) {
+            line = replacement;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) lines.push_back(replacement);
+
+    const std::string tmp = path + ".tmp." + std::to_string(GetCurrentProcessId());
+    FILE* wf = nullptr;
+    if (fopen_s(&wf, tmp.c_str(), "w") != 0 || !wf) return false;
+    for (const auto& line : lines) {
+        fprintf(wf, "%s\n", line.c_str());
+    }
+    const bool writeFailed = ferror(wf) != 0;
+    if (fclose(wf) != 0 || writeFailed ||
+        !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileA(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+static void SetHudProtectModeInternal(int newMode, bool syncOptiIni, bool persistMode) {
+    newMode = std::clamp(newMode, 0, 2);
+    const int prevMode = g_hudProtectMode.exchange(newMode, std::memory_order_relaxed);
+    BformSyncXeFgUiMode(newMode);
+    if (!syncOptiIni) return;
+    if (newMode == 1) {
+        bool changed = false;
+        const bool ok = SyncOptiScalerFgInput(true, false, &changed);
+        if (persistMode) UpsertSavedIniInt("hud_protect_mode", 1);
+        if (ok) {
+            SetHudOptiSyncNotice("已将 OptiScaler.ini 设为 FGInput=dlssg，\n请重启游戏并使游戏自带的 DLSS 帧生成处于工作状态", false);
+        } else {
+            SetHudOptiSyncNotice("未找到 OptiScaler.ini，请手动设置 FGInput=dlssg 并重启游戏", true);
+        }
+        Log("菜单(HUD保护): 模式 -> %d (原生HUDless通道, syncOk=%d, changed=%d)", newMode, (int)ok, (int)changed);
+    } else {
+        const bool leavingNative = (prevMode == 1);
+        bool changed = false;
+        const bool ok = SyncOptiScalerFgInput(false, !leavingNative, &changed);
+        if (persistMode && (leavingNative || changed)) UpsertSavedIniInt("hud_protect_mode", newMode);
+        if (leavingNative || changed) {
+            if (ok) {
+                SetHudOptiSyncNotice("已将 OptiScaler.ini 的 FGInput 还原为 nofg，\n重启游戏后彻底生效", false);
+            } else {
+                SetHudOptiSyncNotice("未找到 OptiScaler.ini，请手动将 FGInput 还原为 nofg", true);
+            }
+        } else if (prevMode != newMode) {
+            SetHudOptiSyncNotice("", false);
+        }
+        if (prevMode != newMode) {
+            Log("菜单(HUD保护): 模式 -> %d (%s, restoreOk=%d, changed=%d)",
+                newMode, newMode == 2 ? "启发式捕获" : "关闭", (int)ok, (int)changed);
+        }
+    }
+}
+
+static void SetHudProtectModeFromMenu(int newMode) {
+    SetHudProtectModeInternal(newMode, true, true);
+}
 static bool SaveParamsToFile(const Params& p) {
     std::lock_guard guard(g_settingsFileLock);
     std::string path = ModuleDir() + "xess_proxy.saved.ini";
@@ -4075,6 +4415,10 @@ static bool SaveParamsToFile(const Params& p) {
             p.inspect.layer, p.inspect.debugView, int(p.inspect.applyModel), int(p.inspect.skinMask));
     fprintf(f, "hud_on=%d\nhud_detail=%d\nhud_corner=%d\nhud_scale=%.3f\n",
             (int)p.hudOn, (int)p.hudDetail, std::clamp(p.hudCorner, 0, 3), std::clamp(p.hudScale, 0.6f, 2.0f));
+    fprintf(f, "hud_protect_mode=%d\nhud_protect_epsilon=%.4f\nhud_protect_limit_pct=%.2f\n",
+            std::clamp(p.hudProtectMode, 0, 2),
+            std::clamp(p.hudProtectEpsilon, 0.0f, 0.300f),
+            std::clamp(p.hudProtectLimitPct, 5.0f, 60.0f));
     fprintf(f, "hotkey_menu=%d\nhotkey_nr=%d\nhotkey_hud=%d\nhotkey_hud_detail=%d\nhotkey_xefg=%d\n",
             p.hotkeyMenu, p.hotkeyNr, p.hotkeyHud, p.hotkeyHudDetail, p.hotkeyXefg);
     const bool writeFailed=ferror(f)!=0;
@@ -4265,6 +4609,9 @@ static bool LoadParamsFromFile(Params& p) {   // 只覆盖文件里出现的键
         else if (!strcmp(k, "hud_detail")) p.hudDetail = (iv != 0);
         else if (!strcmp(k, "hud_corner")) p.hudCorner = std::clamp(iv, 0, 3);
         else if (!strcmp(k, "hud_scale")) p.hudScale = std::clamp(fv, 0.6f, 2.0f);
+        else if (!strcmp(k, "hud_protect_mode")) p.hudProtectMode = std::clamp(iv, 0, 2);
+        else if (!strcmp(k, "hud_protect_epsilon") && std::isfinite(fv)) p.hudProtectEpsilon = std::clamp(fv, 0.0f, 0.300f);
+        else if (!strcmp(k, "hud_protect_limit_pct") && std::isfinite(fv)) p.hudProtectLimitPct = std::clamp(fv, 5.0f, 60.0f);
         else if (!strcmp(k, "hotkey_menu")) p.hotkeyMenu = TwoRadeonNrNormalizeHotkey(iv);
         else if (!strcmp(k, "hotkey_nr")) p.hotkeyNr = TwoRadeonNrNormalizeHotkey(iv);
         else if (!strcmp(k, "hotkey_hud")) p.hotkeyHud = TwoRadeonNrNormalizeHotkey(iv);
@@ -7087,7 +7434,7 @@ static ID3D12Resource* BformPresentSrc(int slot, bool direct4k) {
 //   数据源 = g_bUp4k（B 自己上采样出来的 4K）
 //   关键：只在 worker 的 GPU 工作完全落地之后才拷贝+Present，避免跨队列读写同一资源。
 static bool g_bpOn = false;
-static bool g_bpUseHwndOverlay = false;
+static bool g_bpUseHwndOverlay = true;
 static HWND g_bpOverlayHwnd = nullptr;
 static HANDLE g_bpOverlayThread = nullptr;
 static HANDLE g_bpOverlayReadyEv = nullptr;
@@ -7292,6 +7639,11 @@ static bool BformCurrentDepInv() {
     return (depthMode == 0) ? g_depthInverted.load(std::memory_order_relaxed) : (depthMode == 2);
 }
 static void BformXeFgShutdown() { g_xefgSc.Shutdown(g_worker.dev.Get()); }
+static void BformSyncXeFgUiMode(int hudMode) {
+    g_xefgSc.SetPreferredUiMode(hudMode != 0
+        ? XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS
+        : XEFG_SWAPCHAIN_UI_MODE_AUTO);
+}
 static constexpr int kBpRingSlots = 8;
 static ComPtr<ID3D12CommandAllocator> g_bpAl[kBpRingSlots];
 static int g_bpAi = 0;
@@ -7374,7 +7726,7 @@ static bool BformResetWorkerResources() {
     g_vkBLastOccludedPresentCount.reset();
     g_vkBComposeFence.store(0, std::memory_order_release);
 #endif
-    g_bpFv = 0; g_bpAi = 0; g_bpBufCount = 2;
+    g_bpFv = 0; g_bpAi = 0; g_bpBufCount = 3;
     g_bpFmt = DXGI_FORMAT_UNKNOWN;
     g_bOutHdrMode.store(0, std::memory_order_relaxed);
     g_bTexReady = false; g_bTexC.Reset(); g_bTexHudless.Reset();
@@ -7456,7 +7808,8 @@ static bool BformPresentInit() {
         }
     }
 
-    // 支持通过环境变量 NR_PRESENT_MODE=hwnd 或同目录 xess_proxy.present_mode.txt 切换为小黄鸭式独立覆盖窗口（默认仍为 DComp）
+    // 1x 与多倍统一默认使用 HwndOverlay（独立覆盖窗口交换链）；支持通过环境变量 NR_PRESENT_MODE=dcomp 或同目录 xess_proxy.present_mode.txt 切回 DComp
+    g_bpUseHwndOverlay = true;
     {
         wchar_t modeEnv[32] = {};
         if (GetEnvironmentVariableW(L"NR_PRESENT_MODE", modeEnv, 32) > 0) {
@@ -7501,12 +7854,12 @@ static bool BformPresentInit() {
         }
     }
 
-    // 合成/覆盖交换链：按当前 HDR 形态匹配（HDR10 PQ 优先 R10G10B10A2+G2084_P2020；scRGB 优先 FP16+G10_P709）
+    // 合成/覆盖交换链：按当前 HDR 形态匹配（HDR10 PQ 优先 R10G10B10A2+G2084_P2020；scRGB 优先 FP16+G10_P709），1x 与多倍统一三缓冲
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = g_outW; sd.Height = g_outH;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = (initMult >= 2) ? 3u : 2u;
+    sd.BufferCount = 3u;
     sd.Scaling = DXGI_SCALING_STRETCH;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.AlphaMode = g_bpUseHwndOverlay ? DXGI_ALPHA_MODE_UNSPECIFIED : DXGI_ALPHA_MODE_IGNORE;
@@ -7656,21 +8009,22 @@ static bool BformPresentInit() {
     };
 
     int outHdrMode = 0;
+    const char* chainKindName = g_bpUseHwndOverlay ? "HwndOverlay 独立窗口交换链" : "DComp 合成交换链";
     if (g_bHdrMode == 2) {
         if (trySwap(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)) {
             outHdrMode = 2;
-            Log("BFORM-P: DComp 合成交换链启用 PQ HDR10 (R10G10B10A2 + G2084_P2020)");
+            Log("BFORM-P: %s启用 PQ HDR10 (R10G10B10A2 + G2084_P2020)", chainKindName);
         } else if (trySwap(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)) {
             outHdrMode = 1;
-            Log("BFORM-P: DComp 合成交换链回退 scRGB FP16 (G10_P709)");
+            Log("BFORM-P: %s回退 scRGB FP16 (G10_P709)", chainKindName);
         }
     } else if (g_bHdrMode == 1) {
         if (trySwap(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)) {
             outHdrMode = 1;
-            Log("BFORM-P: DComp 合成交换链启用 scRGB FP16 (G10_P709)");
+            Log("BFORM-P: %s启用 scRGB FP16 (G10_P709)", chainKindName);
         } else if (trySwap(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)) {
             outHdrMode = 2;
-            Log("BFORM-P: DComp 合成交换链回退 PQ HDR10 (R10G10B10A2 + G2084_P2020)");
+            Log("BFORM-P: %s回退 PQ HDR10 (R10G10B10A2 + G2084_P2020)", chainKindName);
         }
     }
     if (outHdrMode == 0) {
@@ -7877,7 +8231,6 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
             g_vkBPresented.load(std::memory_order_relaxed), stats.PresentCount,
             stats.PresentRefreshCount, (unsigned long)statsHr);
     }
-    if (g_xefgMult.load(std::memory_order_relaxed) < 2 && g_bpFv > done) return false;
     if (g_menuOpen.load(std::memory_order_acquire) && g_vkBMenuFence > done) return false;
 #endif
     int batch = -1;
@@ -8038,7 +8391,14 @@ static bool BformPresentTexture(ID3D12Resource* src, D3D12_RESOURCE_STATES srcSt
     } else {
         g_vkBLastOccludedPresentCount.reset();
     }
-    if (hrPres == DXGI_ERROR_WAS_STILL_DRAWING || hrPres == DXGI_STATUS_OCCLUDED) {
+    if (hrPres == DXGI_ERROR_WAS_STILL_DRAWING) {
+        g_bpStatPresSkip.fetch_add(1, std::memory_order_relaxed);
+        if (trace) trace->Mark("present_was_still_drawing", hrPres, presentFv);
+        static unsigned busySkip = 0;
+        if ((busySkip++ % 300) == 0) Log("VK-B: Present1 skipped (WAS_STILL_DRAWING)");
+        return false;
+    }
+    if (hrPres == DXGI_STATUS_OCCLUDED) {
         g_vkBPresentRetryAfter = presentStart + presentMs + 16;
         if (trace) trace->Mark("present_backoff_begin", hrPres, presentFv);
         static unsigned deferred = 0;
@@ -8435,7 +8795,7 @@ static bool BformEnsureOfficialXeFg(int mult) {
     sd.Format = g_bpFmt;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 2;
+    sd.BufferCount = 3;
     sd.Scaling = DXGI_SCALING_STRETCH;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
@@ -9307,6 +9667,7 @@ static void ApplyOverlay() {
             std::lock_guard lock(g_worker.m);
             g_worker.overlayUpdate = true;
         }
+        if (g_vkWakeEv) SetEvent(g_vkWakeEv);
         g_worker.cv.notify_one();
         return;
     }
@@ -11157,7 +11518,7 @@ static void EnsureStartupSavedParamsLoaded() {
     static std::once_flag once;
     std::call_once(once, [] {
         Params params = CaptureParams();
-        if (LoadParamsFromFile(params)) ApplyParams(params);
+        if (LoadParamsFromFile(params)) ApplyParams(params, false);
         g_sessionStart = CaptureParams();
         g_sessionStartValid = true;
     });
@@ -11183,7 +11544,7 @@ static void LoadResolvedNetworkSettings() {
         };
         update(live);
         if(g_sessionStartValid) update(g_sessionStart);
-        ApplyParams(live);
+        ApplyParams(live, false);
     });
 }
 namespace ResizeR1 {
@@ -12851,6 +13212,11 @@ static const OptiPluginApi kLegacyMenuApi = [] {
     return api;
 }();
 
+static bool WorkerOwnsInFpsTick() {
+    if (InterlockedCompareExchange(&g_overlayApplied, 0, 0) != 0) return true;
+    return g_nrOn && g_bformOn && g_worker.ok && UiGateReadState() == UIG_RUNNING;
+}
+
 static void TickDx12DispatchHudState(ID3D12GraphicsCommandList* cl, int frameIdx) {
     if (frameIdx == 0) {
         static std::atomic<bool> loggedClType{false};
@@ -12859,7 +13225,7 @@ static void TickDx12DispatchHudState(ID3D12GraphicsCommandList* cl, int frameIdx
         }
     }
     if (InterlockedCompareExchange(&g_overlayApplied, 0, 0)) return;
-    g_hudInFps.Tick();
+    if (!WorkerOwnsInFpsTick()) g_hudInFps.Tick();
     if (g_nrOn && !g_firstWarmupDone.load(std::memory_order_acquire))
         BformUpdateWarmupProgress(false, false);
 }
@@ -12867,7 +13233,7 @@ static void TickDx12DispatchHudState(ID3D12GraphicsCommandList* cl, int frameIdx
 static void DrawDx12DispatchHud(ID3D12GraphicsCommandList* cl, ID3D12Resource* rt,
                                 D3D12_RESOURCE_STATES outputState, bool tickFps) {
     if (InterlockedCompareExchange(&g_overlayApplied, 0, 0)) return;
-    if (tickFps) g_hudInFps.Tick();
+    if (tickFps && !WorkerOwnsInFpsTick()) g_hudInFps.Tick();
     if (g_nrOn && !g_firstWarmupDone.load(std::memory_order_acquire))
         BformUpdateWarmupProgress(false, false);
     if (BformShouldDrawHud() && cl && rt && g_dev) {

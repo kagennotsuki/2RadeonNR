@@ -831,18 +831,50 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
         if (BeginMenuSection(api, "游戏 HUD 保护（HUD FIX · 防文字涂抹与插帧撕裂）", false)) {
             static const char* kHudProtectModes[] = {
                 "关闭 (Off · 单图零额外带宽)",
-                "仅原生 (NativeOnly · 仅截获原生无界面图)",
-                "自动 (Auto · 原生优先 + 启发式捕获兜底)"
+                "仅启用启发式捕获",
+                "原生HUDless通道"
             };
-            int32_t hudMode = std::clamp(g_hudProtectMode.load(std::memory_order_relaxed), 0, 2);
-            if (api->Combo && api->Combo("HUD 保护模式", &hudMode, kHudProtectModes, 3, nullptr)) {
-                g_hudProtectMode.store(hudMode, std::memory_order_relaxed);
-                g_xefgSc.SetPreferredUiMode(hudMode != 0
-                    ? XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS
-                    : XEFG_SWAPCHAIN_UI_MODE_AUTO);
-                Log("菜单(HUD保护): 模式 -> %d", hudMode);
+            const int32_t hudMode = std::clamp(g_hudProtectMode.load(std::memory_order_relaxed), 0, 2);
+            int32_t comboIdx = (hudMode == 2) ? 1 : (hudMode == 1 ? 2 : 0);
+            if (api->Combo && api->Combo("HUD 保护模式", &comboIdx, kHudProtectModes, 3, nullptr)) {
+                const int newMode = (comboIdx == 1) ? 2 : (comboIdx == 2 ? 1 : 0);
+                SetHudProtectModeFromMenu(newMode);
             }
-            tip("开启后主卡额外单向传输无游戏 HUD 底图，副卡仅对纯场景跑 NR 后经 hudfix.comp 残差还原锐利 UI，并同步供 XeFG 插帧保护文字。");
+            tip("开启后主卡额外单向传输无游戏 HUD 底图，副卡仅对纯场景跑 NR 后经 hudfix.comp 残差还原锐利 UI，并同步供 XeFG 插帧保护文字。切换到“原生HUDless通道”会自动将 OptiScaler.ini 的 FGInput 设为 dlssg，切回其他选项会自动还原为 nofg。");
+
+            const int32_t curHudMode = std::clamp(g_hudProtectMode.load(std::memory_order_relaxed), 0, 2);
+            if (curHudMode == 2) {
+                if (api->TextDisabled) api->TextDisabled("说明：无需重启游戏");
+            } else if (curHudMode == 1) {
+                const char* nativeNote = "说明：仅支持 DLSSg Via Streamline 的游戏可用，\n启用该选项后需至少重启一次游戏，\n并使游戏自带的 DLSS 帧生成处于工作状态";
+                if (ImGui::GetCurrentContext() != nullptr) {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.35f, 1.0f), "%s",
+                        "说明：仅支持 DLSSg Via Streamline 的游戏可用，启用该选项后需至少重启一次游戏，并使游戏自带的 DLSS 帧生成处于工作状态");
+                    ImGui::PopTextWrapPos();
+                } else if (api->TextColored) {
+                    api->TextColored(1.0f, 0.82f, 0.35f, 1.0f, nativeNote);
+                } else if (api->Text) {
+                    api->Text(nativeNote);
+                }
+            }
+
+            bool syncErr = false;
+            const std::string syncNotice = GetHudOptiSyncNotice(&syncErr);
+            if (!syncNotice.empty()) {
+                const float r = syncErr ? 1.0f : 0.45f;
+                const float g = syncErr ? 0.45f : 0.88f;
+                const float b = syncErr ? 0.30f : 0.65f;
+                if (ImGui::GetCurrentContext() != nullptr) {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(ImVec4(r, g, b, 1.0f), "%s", syncNotice.c_str());
+                    ImGui::PopTextWrapPos();
+                } else if (api->TextColored) {
+                    api->TextColored(r, g, b, 1.0f, syncNotice.c_str());
+                } else if (api->Text) {
+                    api->Text(syncNotice.c_str());
+                }
+            }
 
             bool showMask = g_hudProtectShowMask.load(std::memory_order_relaxed);
             if (api->Checkbox && api->Checkbox("显示 HUD 掩码调试视图 (ShowMask)", &showMask)) {

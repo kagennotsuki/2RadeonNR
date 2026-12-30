@@ -17,9 +17,9 @@ namespace VkHud {
 using namespace nr::hudcap;
 enum class Source { off, native, search };
 inline Source choose(int mode,bool valid){
-    if(!mode)return Source::off;
-    if(valid)return Source::native;
-    return mode==2?Source::search:Source::off;
+    if(mode==1)return valid?Source::native:Source::off;
+    if(mode==2)return Source::search;
+    return Source::off;
 }
 inline bool compatibleFormat(VkFormat a, VkFormat b) {
     if (a == b) return true;

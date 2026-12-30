@@ -249,6 +249,7 @@ static bool VkWorkerPauseLocked() {
             return false;
         }
         g_worker.pauseReq = true;
+        if (g_vkWakeEv) SetEvent(g_vkWakeEv);
         g_worker.cv.notify_all();
         const bool stopped = g_worker.pausedCv.wait_for(lock, std::chrono::milliseconds(8000),
             [] { return g_worker.pausedAck || g_worker.exited || g_worker.quit; });
@@ -662,6 +663,9 @@ extern "C" __declspec(dllexport) HRESULT TwoRadeonNrVulkanBSubmit(const TwoRadeo
             static_cast<unsigned long long>(input->auxReadyValue));
     }
     VkBPollLocked();
+    if (g_vkBVisible.load(std::memory_order_acquire)) {
+        QueueWorkerFrame(input->frame, slot);
+    }
     return S_OK;
 }
 
@@ -763,10 +767,13 @@ extern "C" HRESULT TwoRadeonNrVulkanFinalize() {
         g_worker.quit = true;
         g_worker.pauseReq = false;
     }
+    if (g_vkWakeEv) SetEvent(g_vkWakeEv);
     g_worker.cv.notify_all();
     if (WaitForSingleObject(vkWorkerThread, 2000) != WAIT_OBJECT_0) return E_FAIL;
     CloseHandle(vkWorkerThread);
     vkWorkerThread = nullptr;
+    if (g_vkXferWaitEv) { CloseHandle(g_vkXferWaitEv); g_vkXferWaitEv = nullptr; }
+    if (g_vkWakeEv) { CloseHandle(g_vkWakeEv); g_vkWakeEv = nullptr; }
     g_worker.cl.Reset();
     for (auto& batch : g_worker.ngx) {
         batch.cl.Reset();

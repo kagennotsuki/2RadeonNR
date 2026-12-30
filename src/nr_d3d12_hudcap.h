@@ -174,24 +174,28 @@ inline uint32_t mix64(uint64_t x) {
 struct SlotFilter {
     static constexpr unsigned kPageShift = 12, kGranuleShift = 4;
     static constexpr uint32_t kPages = 1u << 16, kGranules = 1u << 20;
+    std::atomic<uint32_t> total{0};
     std::atomic<uint32_t> pages[kPages]{};
     std::atomic<uint32_t> granules[kGranules]{};
     static uint32_t page_of(uint64_t a) { return mix64(a >> kPageShift) & (kPages - 1); }
     static uint32_t granule_of(uint64_t a) { return mix64((a >> kGranuleShift) ^ 0x9e3779b97f4a7c15ull) & (kGranules - 1); }
     void add(uint64_t a) {
+        total.fetch_add(1, std::memory_order_relaxed);
         pages[page_of(a)].fetch_add(1, std::memory_order_relaxed);
         granules[granule_of(a)].fetch_add(1, std::memory_order_relaxed);
     }
     void remove(uint64_t a) {
         pages[page_of(a)].fetch_sub(1, std::memory_order_relaxed);
         granules[granule_of(a)].fetch_sub(1, std::memory_order_relaxed);
+        total.fetch_sub(1, std::memory_order_relaxed);
     }
     bool maybe_at(uint64_t a) const {
+        if (!total.load(std::memory_order_relaxed)) return false;
         return pages[page_of(a)].load(std::memory_order_relaxed) &&
                granules[granule_of(a)].load(std::memory_order_relaxed);
     }
     bool maybe_in(uint64_t begin, uint64_t bytes) const {
-        if (!bytes) return false;
+        if (!bytes || !total.load(std::memory_order_relaxed)) return false;
         const uint64_t last = begin + bytes - 1 < begin ? ~0ull : begin + bytes - 1;
         for (uint64_t page = begin >> kPageShift;; ++page) {
             if (pages[mix64(page) & (kPages - 1)].load(std::memory_order_relaxed)) {
@@ -742,6 +746,7 @@ struct State {
     std::atomic<uint64_t> armEpoch{1};
     std::atomic<bool> chain{false};
     std::atomic<bool> viewsOn{true};
+    std::atomic<bool> hasRtvs{false};
     std::atomic<bool> enhancedUnhooked{false};
     std::atomic<uint32_t> w{0}, h{0};
     std::atomic<int> backGroup{0};
@@ -871,6 +876,31 @@ inline bool IsBackBuffer(uint64_t resAddr) {
 
 inline bool IsArmed() {
     return !nr::hudcap::workerDepth && t_own == 0 && S().armed.load(std::memory_order_relaxed);
+}
+
+inline bool IsExcludedDeviceCall(const void* dev) {
+    return nr::hudcap::workerDepth != 0 || t_own != 0 || nr::hudcap::IsWorkerDevice(dev);
+}
+
+inline UINT CachedDescStep(ID3D12Device* d, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    auto& st = S();
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
+        UINT step = st.rtvStep.load(std::memory_order_relaxed);
+        if (!step && d) {
+            step = d->GetDescriptorHandleIncrementSize(type);
+            if (step) st.rtvStep.store(step, std::memory_order_relaxed);
+        }
+        return step;
+    }
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        UINT step = st.srvStep.load(std::memory_order_relaxed);
+        if (!step && d) {
+            step = d->GetDescriptorHandleIncrementSize(type);
+            if (step) st.srvStep.store(step, std::memory_order_relaxed);
+        }
+        return step;
+    }
+    return 0;
 }
 
 inline void RememberPso(void** out, const PsoFacts& f) {
@@ -1730,10 +1760,10 @@ inline uint8_t ClassifyDraw(const ListState& ls, uint32_t vertices, uint32_t ins
 // ---- Device & Pipeline Library hooks ----
 inline HRESULT WINAPI hk_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID iid, void** out) {
     const HRESULT hr = real_create_device(adapter, level, iid, out);
-    if (SUCCEEDED(hr) && out && *out && t_own == 0) {
+    if (SUCCEEDED(hr) && out && *out && t_own == 0 && !nr::hudcap::workerDepth) {
         ID3D12Device* d = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&d))) && d) {
-            if (EnsureDeviceHooked(d)) {
+            if (!nr::hudcap::IsWorkerDevice(d) && EnsureDeviceHooked(d)) {
                 auto& st = S();
                 std::lock_guard<std::mutex> lk(st.watchedMtx);
                 if (std::find(st.watchedDevices.begin(), st.watchedDevices.end(), d) == st.watchedDevices.end()) {
@@ -1748,31 +1778,31 @@ inline HRESULT WINAPI hk_create_device(IUnknown* adapter, D3D_FEATURE_LEVEL leve
 
 inline HRESULT STDMETHODCALLTYPE hk_create_pso(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** out) {
     const HRESULT hr = real_create_pso(dev, desc, riid, out);
-    if (SUCCEEDED(hr)) RememberPso(out, facts_of_desc(desc));
+    if (SUCCEEDED(hr) && !IsExcludedDeviceCall(dev)) RememberPso(out, facts_of_desc(desc));
     return hr;
 }
 
 inline HRESULT STDMETHODCALLTYPE hk_create_stream(ID3D12Device* dev, const StreamDesc* desc, REFIID riid, void** out) {
     const HRESULT hr = real_create_stream(dev, desc, riid, out);
-    if (SUCCEEDED(hr)) RememberPso(out, facts_of_stream(desc));
+    if (SUCCEEDED(hr) && !IsExcludedDeviceCall(dev)) RememberPso(out, facts_of_stream(desc));
     return hr;
 }
 
 inline HRESULT STDMETHODCALLTYPE hk_load_graphics(IUnknown* lib, LPCWSTR name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** out) {
     const HRESULT hr = real_load_graphics(lib, name, desc, riid, out);
-    if (SUCCEEDED(hr)) RememberPso(out, facts_of_desc(desc));
+    if (SUCCEEDED(hr) && t_own == 0 && !nr::hudcap::workerDepth) RememberPso(out, facts_of_desc(desc));
     return hr;
 }
 
 inline HRESULT STDMETHODCALLTYPE hk_load_stream(IUnknown* lib, LPCWSTR name, const StreamDesc* desc, REFIID riid, void** out) {
     const HRESULT hr = real_load_stream(lib, name, desc, riid, out);
-    if (SUCCEEDED(hr)) RememberPso(out, facts_of_stream(desc));
+    if (SUCCEEDED(hr) && t_own == 0 && !nr::hudcap::workerDepth) RememberPso(out, facts_of_stream(desc));
     return hr;
 }
 
 inline HRESULT STDMETHODCALLTYPE hk_create_root(ID3D12Device* d, UINT node, const void* bytes, SIZE_T size, REFIID iid, void** out) {
     const HRESULT hr = real_create_root(d, node, bytes, size, iid, out);
-    if (SUCCEEDED(hr) && out && *out && t_own == 0) {
+    if (SUCCEEDED(hr) && out && *out && !IsExcludedDeviceCall(d)) {
         ID3D12RootSignature* root = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&root))) && root) {
             nr::hudcap::attach_root_layout(root, bytes, size);
@@ -1785,7 +1815,7 @@ inline HRESULT STDMETHODCALLTYPE hk_create_root(ID3D12Device* d, UINT node, cons
 inline HRESULT STDMETHODCALLTYPE hk_create_sig(ID3D12Device* d, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                ID3D12RootSignature* root, REFIID iid, void** out) {
     const HRESULT hr = real_create_sig(d, desc, root, iid, out);
-    if (SUCCEEDED(hr) && out && *out && desc) {
+    if (SUCCEEDED(hr) && out && *out && desc && !IsExcludedDeviceCall(d)) {
         ID3D12CommandSignature* sig = nullptr;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&sig))) && sig) {
             IndirectMetadata data{};
@@ -1799,17 +1829,25 @@ inline HRESULT STDMETHODCALLTYPE hk_create_sig(ID3D12Device* d, const D3D12_COMM
 
 inline void STDMETHODCALLTYPE hk_create_cbv(ID3D12Device* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     real_create_cbv(d, desc, h);
-    if (S().viewsOn.load(std::memory_order_relaxed)) S().views->erase(h.ptr);
+    if (!S().viewsOn.load(std::memory_order_relaxed) || IsExcludedDeviceCall(d)) return;
+    S().views->erase(h.ptr);
     if (auto* views = S().trace.computeViews.get()) views->erase(h.ptr);
 }
 
 inline void STDMETHODCALLTYPE hk_create_uav(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* counter,
                                             const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE h) {
     real_create_uav(d, r, counter, desc, h);
-    if (!S().viewsOn.load(std::memory_order_relaxed)) return;
-    if (r) S().uavViews->add(reinterpret_cast<uint64_t>(r));
+    if (!S().viewsOn.load(std::memory_order_relaxed) || IsExcludedDeviceCall(d)) return;
+    bool keepUav = false;
+    if (r && (!desc || desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)) {
+        const D3D12_RESOURCE_DESC rd = r->GetDesc();
+        keepUav = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rd.MipLevels == 1 &&
+                  rd.SampleDesc.Count == 1 && rd.DepthOrArraySize == 1 &&
+                  rd.Width >= 640 && rd.Height >= 360;
+        if (keepUav) S().uavViews->add(reinterpret_cast<uint64_t>(r));
+    }
     if (auto* views = S().trace.computeViews.get()) {
-        if (r) views->set(h.ptr, reinterpret_cast<uint64_t>(r) | 1ull);
+        if (keepUav) views->set(h.ptr, reinterpret_cast<uint64_t>(r) | 1ull);
         else views->erase(h.ptr);
     }
     S().views->erase(h.ptr);
@@ -1818,11 +1856,7 @@ inline void STDMETHODCALLTYPE hk_create_uav(ID3D12Device* d, ID3D12Resource* r, 
 inline void STDMETHODCALLTYPE hk_create_srv(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                             D3D12_CPU_DESCRIPTOR_HANDLE h) {
     real_create_srv(d, r, desc, h);
-    if (auto* views = S().trace.computeViews.get()) {
-        if (r) views->set(h.ptr, reinterpret_cast<uint64_t>(r));
-        else views->erase(h.ptr);
-    }
-    if (!S().viewsOn.load(std::memory_order_relaxed)) return;
+    if (!S().viewsOn.load(std::memory_order_relaxed) || IsExcludedDeviceCall(d)) return;
     bool keep = r && (!desc || desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D);
     if (keep) {
         const D3D12_RESOURCE_DESC rd = r->GetDesc();
@@ -1837,23 +1871,30 @@ inline void STDMETHODCALLTYPE hk_create_srv(ID3D12Device* d, ID3D12Resource* r, 
     }
     if (keep) S().views->set(h.ptr, reinterpret_cast<uint64_t>(r));
     else S().views->erase(h.ptr);
+    if (auto* views = S().trace.computeViews.get()) views->erase(h.ptr);
 }
 
 inline void STDMETHODCALLTYPE hk_create_rtv(ID3D12Device* dev, ID3D12Resource* res, const D3D12_RENDER_TARGET_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     real_create_rtv(dev, res, desc, dest);
+    if (IsExcludedDeviceCall(dev)) return;
     std::unique_lock<std::shared_mutex> lk(S().objMtx);
-    if (res) S().rtvToRes[dest.ptr] = reinterpret_cast<uint64_t>(res);
-    else S().rtvToRes.erase(dest.ptr);
+    if (res) {
+        S().rtvToRes[dest.ptr] = reinterpret_cast<uint64_t>(res);
+        S().hasRtvs.store(true, std::memory_order_relaxed);
+    } else {
+        S().rtvToRes.erase(dest.ptr);
+    }
 }
 
 inline void STDMETHODCALLTYPE hk_copy_desc_simple(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dst,
                                                   D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     real_copy_desc_simple(d, n, dst, src, type);
-    if (!d) return;
+    if (!d || IsExcludedDeviceCall(d)) return;
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
-        CopyRtvViews(dst.ptr, src.ptr, n, d->GetDescriptorHandleIncrementSize(type));
+        if (S().hasRtvs.load(std::memory_order_relaxed))
+            CopyRtvViews(dst.ptr, src.ptr, n, CachedDescStep(d, type));
     } else if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && S().viewsOn.load(std::memory_order_relaxed)) {
-        CopySrvViews(dst.ptr, src.ptr, n, d->GetDescriptorHandleIncrementSize(type));
+        CopySrvViews(dst.ptr, src.ptr, n, CachedDescStep(d, type));
     }
 }
 
@@ -1861,10 +1902,11 @@ inline void STDMETHODCALLTYPE hk_copy_desc(ID3D12Device* d, UINT nd, const D3D12
                                            UINT ns, const D3D12_CPU_DESCRIPTOR_HANDLE* src, const UINT* ssizes,
                                            D3D12_DESCRIPTOR_HEAP_TYPE type) {
     real_copy_desc(d, nd, dst, dsizes, ns, src, ssizes, type);
-    if (!d || !dst || !src) return;
+    if (!d || !dst || !src || IsExcludedDeviceCall(d)) return;
     if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV && !S().hasRtvs.load(std::memory_order_relaxed)) return;
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !S().viewsOn.load(std::memory_order_relaxed)) return;
-    const UINT step = d->GetDescriptorHandleIncrementSize(type);
+    const UINT step = CachedDescStep(d, type);
     if (!step) return;
     UINT di = 0, si = 0, doff = 0, soff = 0;
     while (di < nd && si < ns) {
@@ -1883,7 +1925,7 @@ inline void STDMETHODCALLTYPE hk_copy_desc(ID3D12Device* d, UINT nd, const D3D12
 // ---- Command list hooks (verbatim upstream) ----
 inline HRESULT STDMETHODCALLTYPE hk_reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso) {
     const HRESULT hr = real_reset(cl, alloc, pso);
-    if (SUCCEEDED(hr) && t_own == 0 && !nr::hudcap::workerDepth) {
+    if (SUCCEEDED(hr) && IsArmed()) {
         ListState* ls = ListOf(cl);
         std::lock_guard<std::mutex> lk(ls->mtx);
         ls->reset();
@@ -2239,7 +2281,7 @@ inline void TraceComputeBindings(ID3D12GraphicsCommandList* cl, const ListState&
             if (!span.count) return;
             const uint64_t begin = start + span.offset * step;
             const uint64_t end = begin + std::min<uint64_t>(span.count, 64) * step;
-            trace.computeViews->each(begin, end, [&](uint64_t at, uint64_t value) {
+            auto emit = [&](uint64_t at, uint64_t value) {
                 const bool uav = (value & 1) != 0;
                 const uint64_t image = value & ~1ull;
                 if ((expected >= 0 && expected != int(uav)) || (reported >= 32 && image != target)) return;
@@ -2253,7 +2295,9 @@ inline void TraceComputeBindings(ID3D12GraphicsCommandList* cl, const ListState&
                 log("HUDCS-VIEW table=%u slot=%llu type=%s source=%s resource=%p targetMatch=%d size=%llux%u fmt=%u",
                     i, (at - start) / step, uav ? "UAV" : "SRV", expected < 0 ? "hint" : "declared",
                     (void*)image, int(image == target), d.Width, d.Height, unsigned(d.Format));
-            });
+            };
+            if (expected != 0) trace.computeViews->each(begin, end, emit);
+            if (expected != 1) S().views->each(begin, end, emit);
         };
         if (ls.computeLayout && i < ls.computeLayout->computeReads.size()) {
             for (auto span : ls.computeLayout->computeReads[i]) inspect(span, 0);
@@ -2865,8 +2909,20 @@ inline void InstallEarlyDeviceHook() {
     }
 }
 
+inline void SetViewsEnabled(bool enabled) {
+    Detail::S().viewsOn.store(enabled, std::memory_order_release);
+}
+
+inline bool NeedsExecuteHook() {
+    if (nr::hudcap::workerDepth || Detail::t_own) return false;
+    const auto& st = Detail::S();
+    return st.armed.load(std::memory_order_relaxed) ||
+           !st.hasObservedExecCl.load(std::memory_order_relaxed);
+}
+
 inline void OnDevice(ID3D12Device* dev, bool armedNow) {
-    if (!dev) return;
+    if (!dev || Detail::IsExcludedDeviceCall(dev)) return;
+    if (armedNow) Detail::S().viewsOn.store(true, std::memory_order_release);
     Detail::EnsureDeviceHooked(dev);
     if (armedNow) Detail::EnsureListsHooked(dev);
 }
@@ -2880,7 +2936,8 @@ inline void OnExecuteCommandLists(UINT numLists, ID3D12CommandList* const* lists
         return;
     }
     if (Detail::t_own) return;
-    if (queue && st.armed.load(std::memory_order_acquire)) {
+    const bool isArmed = st.armed.load(std::memory_order_acquire);
+    if (queue && isArmed) {
         ComPtr<ID3D12Device> owner;
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != st.device.load()) {
             ++st.trace.foreignQueues;
@@ -2901,7 +2958,7 @@ inline void OnExecuteCommandLists(UINT numLists, ID3D12CommandList* const* lists
             }
         }
     }
-    if (!st.listsHooked || Detail::t_own > 0 || !numLists || !lists) return;
+    if (!isArmed || !st.listsHooked || Detail::t_own > 0 || !numLists || !lists) return;
     st.execSeen.fetch_add(numLists, std::memory_order_relaxed);
     std::vector<Rec> batch;
     std::shared_ptr<Detail::ProbeBatch> submitted;
@@ -3072,6 +3129,7 @@ inline Frame OnPresent(ID3D12Device* dev, IDXGISwapChain* sc, ID3D12Resource* ba
         return out;
     }
 
+    st.viewsOn.store(true, std::memory_order_release);
     const bool devOk = Detail::EnsureDeviceHooked(dev);
     const bool listsOk = devOk ? Detail::EnsureListsHooked(dev) : false;
     {

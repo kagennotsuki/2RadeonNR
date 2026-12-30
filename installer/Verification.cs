@@ -335,9 +335,9 @@ namespace RadeonInstaller
                 var re9RedIni = new Ini(File.ReadAllText(Path.Combine(re9.Root, Installer.OptiIni)));
                 AssertMenuShortcuts(re9RedIni);
                 Assert(re9RedIni.Get("Plugins", "LoadAsiPlugins") == "false" &&
-                       re9RedIni.Get("FrameGen", "Enabled") == "true" &&
-                       re9RedIni.Get("FrameGen", "FGInput") == "dlssg" &&
-                       re9RedIni.Get("FrameGen", "FGOutput") == "nofg", "RE9 RedOtter 保持 LoadAsiPlugins=false 且开启 1x 空壳 DLSS-G HUD 保护");
+                       re9RedIni.Get("FrameGen", "Enabled") == "false" &&
+                       re9RedIni.Get("FrameGen", "FGInput") == "nofg" &&
+                       re9RedIni.Get("FrameGen", "FGOutput") == "nofg", "RE9 RedOtter 保持 LoadAsiPlugins=false 且默认 FGInput=nofg（原生 HUDLess 由菜单按需开启）");
                 installer.Install(re9, optOptiOnly, installer.Plan(re9, optOptiOnly, new Settings()), report);
                 Assert(File.ReadAllBytes(Path.Combine(re9.Root, "nvngx_dlssd.dll")).SequenceEqual(vanillaRe9Dlssd) &&
                        !File.Exists(Path.Combine(re9.Root, "OptiScaler", "custom", "OtterRR", "dlssd", "nvngx_dlssd.dll")) &&
@@ -370,7 +370,10 @@ namespace RadeonInstaller
                        !File.Exists(Path.Combine(dx11Game.Root, "OptiScaler", "plugins", "2radeonnr.asi")), "DX11 部署 2radeonnr_dx11.asi + 统一副卡模块且不误装 DX12/Vulkan 插件");
                 var dx11Ini = new Ini(File.ReadAllText(Path.Combine(dx11Game.Root, Installer.OptiIni)));
                 AssertMenuShortcuts(dx11Ini);
-                Assert(dx11Ini.Get("Plugins", "LoadAsiPlugins") == "true" && dx11Ini.Get("FrameGen", "Enabled") == "false", "DX11 配置开启 LoadAsiPlugins 且关闭 DLSSG");
+                Assert(dx11Ini.Get("Plugins", "LoadAsiPlugins") == "true" &&
+                       dx11Ini.Get("FrameGen", "Enabled") == "false" &&
+                       dx11Ini.Get("FrameGen", "FGInput") == "nofg" &&
+                       dx11Ini.Get("FrameGen", "FGOutput") == "nofg", "DX11 配置开启 LoadAsiPlugins 且默认 FGInput=nofg");
                 Assert(installer.Uninstall(dx11Game, report) == 0 &&
                        !File.Exists(Path.Combine(dx11Game.Root, "OptiScaler", "plugins", "2radeonnr_dx11.asi")) &&
                        !File.Exists(Path.Combine(dx11Game.Root, "2radeonnr_vulkan_worker.dll")), "DX11 卸载彻底清理插件与统一副卡模块");

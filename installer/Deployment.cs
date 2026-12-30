@@ -730,6 +730,8 @@ namespace RadeonInstaller
                 {
                     opti.Set("Plugins", "LoadAsiPlugins", "true");
                     opti.Set("FrameGen", "Enabled", "false");
+                    opti.Set("FrameGen", "FGInput", "nofg");
+                    opti.Set("FrameGen", "FGOutput", "nofg");
                 }
                 else
                 {
@@ -744,8 +746,8 @@ namespace RadeonInstaller
                 if (installNr)
                 {
                     opti.Set("Plugins", "LoadAsiPlugins", "true");
-                    opti.Set("FrameGen", "Enabled", "true");
-                    opti.Set("FrameGen", "FGInput", "dlssg");
+                    opti.Set("FrameGen", "Enabled", "false");
+                    opti.Set("FrameGen", "FGInput", "nofg");
                     opti.Set("FrameGen", "FGOutput", "nofg");
                 }
                 else
@@ -764,8 +766,8 @@ namespace RadeonInstaller
                 opti.Set("Spoofing", "Dxgi", "auto");
                 if (installNr)
                 {
-                    opti.Set("FrameGen", "Enabled", "true");
-                    opti.Set("FrameGen", "FGInput", "dlssg");
+                    opti.Set("FrameGen", "Enabled", "false");
+                    opti.Set("FrameGen", "FGInput", "nofg");
                     opti.Set("FrameGen", "FGOutput", "nofg");
                 }
                 else

@@ -9,6 +9,7 @@
 // overlay runs. At the frame's Present the writes are read in the order the GPU runs them: the copy holds the frame
 // without its HUD when the write before it was a scene write, no scene write came after it and it is of this frame's
 // back buffer.
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,6 +25,17 @@ struct WorkerScope {
     WorkerScope(const WorkerScope&) = delete;
     WorkerScope& operator=(const WorkerScope&) = delete;
 };
+
+// Secondary worker ID3D12Device* excluded from process-wide D3D12 device hooks
+// (also covers internal threads spawned by XeFG / DLSSNR that do not carry WorkerScope).
+inline std::atomic<const void*> workerDevice{nullptr};
+inline void SetWorkerDevice(const void* dev) {
+    workerDevice.store(dev, std::memory_order_release);
+}
+inline bool IsWorkerDevice(const void* dev) {
+    const void* w = workerDevice.load(std::memory_order_relaxed);
+    return dev != nullptr && w != nullptr && dev == w;
+}
 
 enum : uint8_t { kLost = 0, kScene = 1, kOverlay = 2, kCopy = 3, kUnknown = 4, kChain = 5 };
 

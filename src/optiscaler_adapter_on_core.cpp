@@ -530,7 +530,7 @@ static NVSDK_NGX_Result __cdecl hk_evaluate(ID3D12GraphicsCommandList* cmd, cons
 
     const bool rr = tCopy.feature == NVSDK_NGX_Feature_RayReconstruction;
     if (!rr && tCopy.feature != NVSDK_NGX_Feature_SuperSampling) {
-        if (AmdNrGetHudProtectMode() != 0) {
+        if (AmdNrGetHudProtectMode() == 1) {
             if (ID3D12Resource* nativeHl = GetRes(p, "DLSSG.HUDLess")) {
                 Step2bDxgi::OnNativeHudless(cmd, nativeHl);
             }
@@ -1222,7 +1222,7 @@ namespace Step2bDxgi {
                 g_bb.deferredHudless.Reset();
                 TwoRadeonD3D12HudCap::OnPresent(qDev.Get(), sc, bb.Get(), g_bb.fmt, g_bb.w, g_bb.h, false);
                 hudSrcKind = 0;
-            } else {
+            } else if (hudMode == 1) {
                 const ULONGLONG nowMs = GetTickCount64();
                 const bool nativeFresh = g_bb.nativeFreshReady &&
                     g_bb.nativeTickMs != 0 && (nowMs - g_bb.nativeTickMs) <= 200 &&
@@ -1258,13 +1258,15 @@ namespace Step2bDxgi {
                              (unsigned long long)s_deferredLogCnt, (unsigned)g_bb.deferredFmt, g_bb.deferredW, g_bb.deferredH,
                              (unsigned)hudSrcState);
                     }
-                } else if (hudMode == 2 && pqSwap && g_bb.pqMissing<3) {
-                    // Enabling HUD in Present can postdate this frame's native tag.
-                    // Do not arm intrusive draw capture for a single untagged frame.
-                    ++g_bb.pqMissing;
-                    TwoRadeonD3D12HudCap::OnPresent(qDev.Get(),sc,bb.Get(),g_bb.fmt,g_bb.w,g_bb.h,false);
-                    hudSrcKind=4;
-                } else if (hudMode == 2) {
+                } else {
+                    TwoRadeonD3D12HudCap::OnPresent(qDev.Get(), sc, bb.Get(), g_bb.fmt, g_bb.w, g_bb.h, false);
+                    hudSrcKind = 4;
+                }
+            } else {
+                // hudMode == 2: pure heuristic / chain capture (no Streamline dependency, no restart needed)
+                g_bb.pqMissing = 0;
+                g_bb.nativeFreshReady = false;
+                if (hudMode == 2) {
                     g_bb.deferredReady = false;
                     g_bb.deferredHudless.Reset();
                     auto& hs = TwoRadeonD3D12HudCap::Detail::S();
@@ -1709,7 +1711,9 @@ namespace Step2bDxgi {
             return hr;
         }
         static void STDMETHODCALLTYPE exec_cmd(ID3D12CommandQueue* q, UINT numLists, ID3D12CommandList* const* lists) {
-            if (!t_creating && q && numLists > 0 && lists && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            if (!t_creating && q && numLists > 0 && lists &&
+                TwoRadeonD3D12HudCap::NeedsExecuteHook() &&
+                q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
                 TwoRadeonD3D12HudCap::OnExecuteCommandLists(numLists, lists, q);
             }
             using Fn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
@@ -2057,7 +2061,7 @@ static void __cdecl OnCoGpuSlHudless(int api, void* resource, void* cmdBuffer,
                                      uint32_t format, uint32_t frameId, int lifecycle) {
     (void)width; (void)height; (void)format; (void)frameId;
     if (api != 0) return; // DX12 only in 2radeonnr.asi / 2radeonnr.dll
-    if (!resource || AmdNrGetHudProtectMode() == 0) {
+    if (!resource || AmdNrGetHudProtectMode() != 1) {
         Step2bDxgi::InvalidateNativeHudless();
         return;
     }

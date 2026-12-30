@@ -674,6 +674,142 @@ int main() {
             ChainInputs(nullptr, stale, false);
             check("Stale destroyed bindless descriptor in directBack never crashes ChainInputs", stale.recs.empty());
         }
+        // Regression: D3D12 descriptor hooks must stay idle when viewsOn==false and must ignore
+        // secondary worker GPU devices & WorkerScope threads to prevent RHI CPU contention.
+        {
+            struct FakeResource final : ID3D12Resource {
+                D3D12_RESOURCE_DESC desc{};
+                HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+                ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+                ULONG STDMETHODCALLTYPE Release() override { return 1; }
+                HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_FAIL; }
+                HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return S_OK; }
+                HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return S_OK; }
+                HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return S_OK; }
+                HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_FAIL; }
+                D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { return desc; }
+                D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return 0; }
+                HRESULT STDMETHODCALLTYPE Map(UINT, const D3D12_RANGE*, void**) override { return E_FAIL; }
+                void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE*) override {}
+                HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT, const D3D12_BOX*, const void*, UINT, UINT) override { return E_FAIL; }
+                HRESULT STDMETHODCALLTYPE ReadFromSubresource(void*, UINT, UINT, UINT, const D3D12_BOX*) override { return E_FAIL; }
+                HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS*) override { return E_FAIL; }
+            };
+            auto makeDesc = [](D3D12_RESOURCE_DIMENSION dim, UINT64 w, UINT h) {
+                D3D12_RESOURCE_DESC d{};
+                d.Dimension = dim;
+                d.Width = w;
+                d.Height = h;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.SampleDesc.Count = 1;
+                d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                return d;
+            };
+            FakeResource bigTex{};   bigTex.desc   = makeDesc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 2560, 1440);
+            FakeResource smallTex{}; smallTex.desc = makeDesc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 256, 256);
+            FakeResource bufRes{};   bufRes.desc   = makeDesc(D3D12_RESOURCE_DIMENSION_BUFFER, 4096, 1);
+
+            auto* gameDev   = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(0x310000));
+            auto* workerDev = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(0x320000));
+
+            real_create_srv = [](ID3D12Device*, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) {};
+            real_create_uav = [](ID3D12Device*, ID3D12Resource*, ID3D12Resource*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) {};
+            real_create_cbv = [](ID3D12Device*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) {};
+            real_create_rtv = [](ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) {};
+            real_copy_desc_simple = [](ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE) {};
+
+            state.views->clear();
+            state.trace.computeViews->clear();
+            state.srvStep.store(32);
+            state.rtvStep.store(32);
+            nr::hudcap::SetWorkerDevice(workerDev);
+
+            // 1) viewsOn defaults to true so hot-switching Off -> Auto sees startup SRV/UAVs,
+            //    while SlotFilter::total==0 keeps empty-table checks O(1) lock-free.
+            const bool defaultOn = state.viewsOn.load();
+            const bool emptyFast = state.views->filter.total.load() == 0 &&
+                                   state.trace.computeViews->filter.total.load() == 0 &&
+                                   !state.views->filter.maybe_in(0x700000, 4096);
+            check("viewsOn stays on for Off->Auto hot-switch and SlotFilter short-circuits when empty",
+                  defaultOn && emptyFast);
+
+            // 2) Worker device and WorkerScope must be excluded from SRV/UAV/RTV device hooks
+            const D3D12_CPU_DESCRIPTOR_HANDLE hWorker{0x710000};
+            hk_create_srv(workerDev, &bigTex, nullptr, hWorker);
+            hk_create_uav(workerDev, &bigTex, nullptr, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hWorker.ptr + 32});
+            hk_create_rtv(workerDev, &bigTex, nullptr, hWorker);
+            {
+                nr::hudcap::WorkerScope scope;
+                hk_create_srv(gameDev, &bigTex, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hWorker.ptr + 64});
+                hk_create_rtv(gameDev, &bigTex, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hWorker.ptr + 64});
+            }
+            size_t workerHits = 0;
+            state.views->each(hWorker.ptr, hWorker.ptr + 96, [&](uint64_t, uint64_t) { ++workerHits; });
+            state.trace.computeViews->each(hWorker.ptr, hWorker.ptr + 96, [&](uint64_t, uint64_t) { ++workerHits; });
+            bool workerRtvRecorded = false;
+            {
+                std::shared_lock<std::shared_mutex> lk(state.objMtx);
+                workerRtvRecorded = state.rtvToRes.count(hWorker.ptr) > 0 || state.rtvToRes.count(hWorker.ptr + 64) > 0;
+            }
+            check("Worker device and WorkerScope are excluded from SRV/UAV/RTV device hooks",
+                  workerHits == 0 && !workerRtvRecorded);
+
+            // 3) On game device, views and computeViews filter out buffers & small textures:
+            //    views keeps >=640x360 2D SRVs, computeViews keeps ONLY >=640x360 2D UAVs
+            //    (never poisoning computeViews SlotFilter with buffer/small-texture SRVs).
+            const D3D12_CPU_DESCRIPTOR_HANDLE hGame{0x720000};
+            D3D12_SHADER_RESOURCE_VIEW_DESC bufSrv{};
+            bufSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC bufUav{};
+            bufUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            hk_create_srv(gameDev, &bufRes, &bufSrv, hGame);
+            hk_create_srv(gameDev, &smallTex, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hGame.ptr + 32});
+            hk_create_uav(gameDev, &bufRes, nullptr, &bufUav, D3D12_CPU_DESCRIPTOR_HANDLE{hGame.ptr + 64});
+            hk_create_uav(gameDev, &smallTex, nullptr, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hGame.ptr + 96});
+            hk_create_srv(gameDev, &bigTex, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hGame.ptr + 128});
+            hk_create_uav(gameDev, &bigTex, nullptr, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hGame.ptr + 160});
+            uint64_t gotBigSrv = 0, gotBigUav = 0;
+            size_t totalViews = 0, totalCompute = 0;
+            state.views->each(hGame.ptr, hGame.ptr + 192, [&](uint64_t at, uint64_t v) {
+                ++totalViews;
+                if (at == hGame.ptr + 128) gotBigSrv = v;
+            });
+            state.trace.computeViews->each(hGame.ptr, hGame.ptr + 192, [&](uint64_t at, uint64_t v) {
+                ++totalCompute;
+                if (at == hGame.ptr + 160) gotBigUav = v;
+            });
+            // Overwriting UAV slot with an SRV must erase the stale UAV from computeViews
+            hk_create_srv(gameDev, &smallTex, nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{hGame.ptr + 160});
+            const bool uavCleared = state.trace.computeViews->filter.total.load() == 0;
+            check("views/computeViews filter out buffers & small textures and keep >=640x360 2D SRV/UAV",
+                  totalViews == 1 && totalCompute == 1 && uavCleared &&
+                  gotBigSrv == reinterpret_cast<uint64_t>(&bigTex) &&
+                  gotBigUav == (reinterpret_cast<uint64_t>(&bigTex) | 1ull));
+
+            // 4) NeedsExecuteHook returns false when disarmed (after initial exec-CL observation)
+            state.hasObservedExecCl.store(true);
+            state.armed.store(false);
+            const bool idleSkip = !TwoRadeonD3D12HudCap::NeedsExecuteHook();
+            state.armed.store(true);
+            const bool armedNeed = TwoRadeonD3D12HudCap::NeedsExecuteHook();
+            bool workerSkip = false;
+            {
+                nr::hudcap::WorkerScope scope;
+                workerSkip = !TwoRadeonD3D12HudCap::NeedsExecuteHook();
+            }
+            check("NeedsExecuteHook skips unarmed and WorkerScope submissions",
+                  idleSkip && armedNeed && workerSkip);
+
+            // Cleanup
+            state.armed.store(false);
+            nr::hudcap::SetWorkerDevice(nullptr);
+            real_create_srv = nullptr;
+            real_create_uav = nullptr;
+            real_create_cbv = nullptr;
+            real_create_rtv = nullptr;
+            real_copy_desc_simple = nullptr;
+        }
         state.trace.log.store(nullptr);
         real_set_targets = nullptr;
     }

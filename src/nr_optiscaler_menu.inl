@@ -279,6 +279,7 @@ static void DrawTwoRadeonNrChainTab(const OptiPluginApi* api, bool amd, bool nv,
             if (netVal == 2) return 2;
             return 0;
         }
+        netVal = NrMenuFamily(netVal);
         if (netVal >= 0 && netVal <= 3) return netVal + 1;
         return 0;
     };
@@ -404,7 +405,7 @@ static void DrawTwoRadeonNrChainTab(const OptiPluginApi* api, bool amd, bool nv,
     if (BeginMenuSection(api, editHeader, true)) {
         // 1. Per-layer Network Model (Item 1)
         int32_t netIdx = netComboIdxFromValue(L.network);
-        char idNet[32];
+        char idNet[64];
         snprintf(idNet, sizeof(idNet), "本层神经网络模型##netL%d", selected + 1);
         if (nv) {
             if (api->Combo && api->Combo(idNet, &netIdx, kNvLayerNetItems, 3, nullptr)) {
@@ -413,9 +414,19 @@ static void DrawTwoRadeonNrChainTab(const OptiPluginApi* api, bool amd, bool nv,
             }
             tip("N 卡后端可为每一层单独选 Model A / Model B，或跟随「模型与显存」页的全局预设。");
         } else {
-            if (api->Combo && api->Combo(idNet, &netIdx, kAmdLayerNetItems, 5, nullptr)) {
-                L.network = netValueFromComboIdx(netIdx);
-                chainDirty = true;
+            TwoRadeonNrStatus status{};
+            if (NrMenuStatus(status)) {
+                const auto models = NrMenuModels(status, true);
+                const auto combo = [api](const char* label, int& value, const char* const* items, int count) {
+                    return api->Combo && api->Combo(label, &value, items, count, nullptr);
+                };
+                int network = -1;
+                if (models.select(combo, idNet, NrMenuFamily(L.network), network)) {
+                    L.network = network;
+                    chainDirty = true;
+                }
+            } else if (api->TextDisabled) {
+                api->TextDisabled("等待核心返回可用模型，暂不能切换本层模型。");
             }
             tip("对应上游 [LayerN] Network：可为本层单独指定模型（底层多模型显存缓存自动并存，不互相顶掉）。");
         }
@@ -952,7 +963,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
                 g_gameFpsLimiter.Reset();
                 Log("菜单(XeFG): FpsCapMode -> %d", capMode);
             }
-            tip("自动锁帧只检测喂给 XeFG 的真帧是否连续：发现真掉帧才降一档，长时间连续后轻微上抬试探，过滤切屏/开关菜单等假不连续。");
+            tip("自动锁帧只检测喂给 XeFG 的真帧是否连续：发现真掉帧才降一档，长时间连续后轻微上抬试探（任意一张显卡占用 >= 99% 时自动跳过上抬），过滤切屏/开关菜单等假不连续。");
             if (capMode == 1 && api->Text) {
                 const double autoFps = g_gameFpsLimiter.AutoTargetFps();
                 const double autoMs  = g_gameFpsLimiter.AutoTargetMs();
@@ -1010,6 +1021,15 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
                 }
                 tip(amd ? "使用加速内核处理光流和融合网络。"
                         : "可在插帧运行中切换。关闭后使用官方网络，保留插帧调度和计时。");
+
+                if (amd) {
+                    bool nativeAco = Plugin::options.nativeAco.load(std::memory_order_relaxed);
+                    if (api->Checkbox && api->Checkbox("V13 ACO 仅网络加速 (9070 XT / 7900 XT，默认关闭)", &nativeAco)) {
+                        Plugin::options.nativeAco.store(nativeAco, std::memory_order_relaxed);
+                        Log("菜单(XeFG): NativeAco -> %d", (int)nativeAco);
+                    }
+                    tip("仅替换光流与融合网络计算内核（保留官方交换链、界面保护与最终混合）；按真实副卡架构严格匹配机器码，失败自动回退原路径。");
+                }
             }
 
             bool dbgLines = Plugin::options.debugLines.load(std::memory_order_relaxed);
@@ -1048,7 +1068,7 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
     // TAB 1: 模型与显存
     // =========================================================================
     else if (s_activeTab == 1) {
-        if (amd && g_backendNgx && BeginMenuSection(api, NgxBackendHas010() ? "全局网络模型与显存 (0.1.1-hotfix)" : "网络模型与显存", true)) {
+        if (amd && g_backendNgx && BeginMenuSection(api, "全局网络模型与显存", true)) {
             DrawNrNetworkMenu(
                 [api](const char* label, int& value, const char* const* items, int count) {
                     return api->Combo && api->Combo(label, &value, items, count, nullptr);
@@ -1084,6 +1104,135 @@ static void DrawTwoRadeonNrOptiMenu(const OptiPluginApi* api, const char* status
                     api->Text((std::string(nrActive ? "等待推理确认  " : "启用 NR 后应用  ") + choices[wanted]).c_str());
                 if (NrNvModel::failed.load() >= 0)
                     api->Text("上次预设请求未成功，请检查 ngx_backend.log 和 xess_proxy.log。");
+            }
+        }
+
+        if (nv && BeginMenuSection(api, "F5 N 卡推理引擎热切换（实验）", true)) {
+            static NvidiaNR::F5Engine::StatusSnapshot s_f5Snap{};
+            static ULONGLONG s_f5LastPoll = 0;
+            static bool s_f5InitializedUi = false;
+            static int32_t s_f5PackSel = 0;
+            static int32_t s_f5WeightSel = 0;
+            static bool s_f5SelectionSynced = false;
+
+            const ULONGLONG nowTick = GetTickCount64();
+            const ULONGLONG pollInterval = s_f5Snap.switching ? 120ULL : 600ULL;
+            if (!s_f5InitializedUi || (nowTick - s_f5LastPoll) >= pollInterval) {
+                s_f5Snap = NgxF5GetStatus();
+                s_f5LastPoll = nowTick;
+                s_f5InitializedUi = true;
+                if (!s_f5SelectionSynced) {
+                    s_f5PackSel = 0;
+                    s_f5WeightSel = 0;
+                    if (s_f5Snap.enabled) {
+                        for (size_t i = 0; i < s_f5Snap.packs.size(); ++i) {
+                            const auto& pk = s_f5Snap.packs[i];
+                            if (_stricmp(pk.kindName.c_str(), s_f5Snap.kindName.c_str()) == 0) {
+                                s_f5PackSel = static_cast<int32_t>(i + 1);
+                                for (size_t wi = 0; wi < pk.weights.size(); ++wi) {
+                                    if (pk.weights[wi].second == s_f5Snap.weights) {
+                                        s_f5WeightSel = static_cast<int32_t>(wi);
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    s_f5SelectionSynced = true;
+                }
+            }
+
+            std::vector<std::string> packLabels;
+            packLabels.reserve(s_f5Snap.packs.size() + 1);
+            packLabels.push_back("默认 NGX 转发（兼容稳定）");
+            for (const auto& pk : s_f5Snap.packs) {
+                std::string lbl = pk.label;
+                if (!pk.gpuRefusal.empty()) lbl += " [当前显卡不支持]";
+                packLabels.push_back(std::move(lbl));
+            }
+            std::vector<const char*> packPtrs;
+            packPtrs.reserve(packLabels.size());
+            for (const auto& s : packLabels) packPtrs.push_back(s.c_str());
+
+            if (s_f5PackSel < 0 || s_f5PackSel >= static_cast<int32_t>(packPtrs.size())) {
+                s_f5PackSel = 0;
+                s_f5WeightSel = 0;
+            }
+            if (api->Combo && api->Combo("引擎路由##f5_engine_route", &s_f5PackSel, packPtrs.data(),
+                                         static_cast<int>(packPtrs.size()), nullptr)) {
+                s_f5WeightSel = 0;
+            }
+
+            if (s_f5PackSel > 0) {
+                const auto& pk = s_f5Snap.packs[static_cast<size_t>(s_f5PackSel - 1)];
+                std::vector<const char*> weightPtrs;
+                weightPtrs.reserve(pk.weights.size());
+                for (const auto& w : pk.weights) weightPtrs.push_back(w.first.c_str());
+                if (s_f5WeightSel < 0 || s_f5WeightSel >= static_cast<int32_t>(weightPtrs.size())) {
+                    s_f5WeightSel = 0;
+                }
+                if (!weightPtrs.empty() && api->Combo) {
+                    api->Combo("权重档位##f5_engine_weights", &s_f5WeightSel, weightPtrs.data(),
+                               static_cast<int>(weightPtrs.size()), nullptr);
+                }
+            }
+
+            if (api->Button && api->Button("应用引擎热切换##f5_apply")) {
+                NvidiaNR::F5Engine::SwitchRequest req{};
+                if (s_f5PackSel > 0 && static_cast<size_t>(s_f5PackSel - 1) < s_f5Snap.packs.size()) {
+                    const auto& pk = s_f5Snap.packs[static_cast<size_t>(s_f5PackSel - 1)];
+                    req.enabled = true;
+                    req.kindName = pk.kindName;
+                    req.packDir = pk.packDir;
+                    req.configPackValue = pk.configPackValue;
+                    req.weights = (!pk.weights.empty() && s_f5WeightSel >= 0 &&
+                                   static_cast<size_t>(s_f5WeightSel) < pk.weights.size())
+                                      ? pk.weights[static_cast<size_t>(s_f5WeightSel)].second
+                                      : 0;
+                    if (pk.hasModelB) {
+                        req.modelBDir = pk.modelBDir;
+                        req.configModelBValue = pk.configModelBValue;
+                        req.modelBWeights = pk.modelBWeights;
+                    }
+                } else {
+                    req.enabled = false;
+                }
+                NgxF5RequestSwitch(req);
+                s_f5Snap = NgxF5GetStatus();
+                s_f5LastPoll = GetTickCount64();
+            }
+            if (api->SameLine) api->SameLine();
+            if (api->Button && api->Button("重新扫描内核包##f5_rescan")) {
+                NgxF5RescanPacks();
+                s_f5SelectionSynced = false;
+                s_f5Snap = NgxF5GetStatus();
+                s_f5LastPoll = GetTickCount64();
+            }
+
+            if (api->TextColored) {
+                if (s_f5Snap.active) {
+                    api->TextColored(0.35f, 0.92f, 0.45f, 1.0f,
+                                     (std::string("当前状态：") + s_f5Snap.statusText).c_str());
+                } else if (s_f5Snap.failed || (s_f5Snap.enabled && !s_f5Snap.ready && s_f5Snap.initialized)) {
+                    api->TextColored(1.0f, 0.65f, 0.25f, 1.0f,
+                                     (std::string("当前状态：") + s_f5Snap.statusText).c_str());
+                } else {
+                    api->TextColored(0.72f, 0.84f, 1.0f, 1.0f,
+                                     (std::string("当前状态：") + s_f5Snap.statusText).c_str());
+                }
+            } else if (api->Text) {
+                api->Text((std::string("当前状态：") + s_f5Snap.statusText).c_str());
+            }
+
+            if (api->TextDisabled) {
+                if (!s_f5Snap.engineDllPresent) {
+                    api->TextDisabled("提示：未检测到 2radeonnr-nvidia\\nr_engine.dll，请使用 1.2.3 安装器重新部署 N 卡副卡后端。");
+                } else if (s_f5Snap.packs.empty()) {
+                    api->TextDisabled("未扫描到内核包：将上游 nvfp4 / fp8 / int8 内核包解压到 2radeonnr-nvidia\\ 后点击「重新扫描内核包」即可免重启热切。");
+                } else {
+                    api->TextDisabled("热切换会自动等待当前帧 GPU 围栏完成后安全替换并保存至 2radeonnr.backend.ini；若显卡或包不兼容会自动回退默认 NGX 转发。");
+                }
             }
         }
 

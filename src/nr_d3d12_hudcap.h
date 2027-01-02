@@ -1,6 +1,10 @@
 #pragma once
-// D3D12 heuristic + full Chain Capture (write-side + SRV input-side) HUD-less engine ported verbatim
-// from upstream TheAutomatic/DLSSNR-AMD (011-dev):
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 mochizuki0323 (DLSSNR-AMD MIT License; full text in Licenses/DLSSNR-AMD-MIT-LICENSE.txt)
+// 2RadeonNR adaptations copyright (C) 2026-2027 kagennotsuki.
+// D3D12 heuristic + full Chain Capture (write-side + SRV input-side) HUD-less engine based on
+// mochizuki0323/DLSSNR-AMD (MIT) commit 94190508 sources (the 5-line D3D11 predication delta in
+// TheAutomatic 011-dev is not included here; these base files match mochizuki MIT 94190508):
 //   - windows/src/pe/nr_asi_hudcap.cpp
 //   - windows/src/pe/nr_hud_capture.hpp
 //   - windows/src/pe/nr_hud_descriptors.hpp

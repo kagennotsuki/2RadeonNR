@@ -44,6 +44,11 @@ Windows x64 · 2026-12-30 v1.2.0（双后端全路线：DX12 / RE 引擎 / Vulka
 - payload\redotter\：RedOtter 2.3.3（原 TheAutomatic）提供的全路线统一主线 OptiScaler 10.0.0-dev、OtterRR 2.0.1（含 RDNA3 HeadFA / L1 Slim / v2.0 全档适配）、Vulkan FFX/XeSS 依赖库及 modeltools\ 权重转换工具。
 - payload\2radeonnr\：2RadeonNR 项目（基于 mochizuki0323 / DLSSNR-AMD 0.1.1-alpha-hotfix 与 TheAutomatic v0.1.1m4，含 D3D12 直通、Tiled SRD、真多层叠层、N 卡 Legacy Passes；相机滤镜上游为 D-PhoebeFOX / CameraFilters v4.1.2：https://github.com/D-PhoebeFOX/CameraFilters）的跨卡 NR 插件（DX12 / RE / Vulkan / DX11）、RE 引擎非 ASI 独立版 OtterRR、praydog REFramework（dinput8.dll）、统一副卡核心 2radeonnr_vulkan_worker.dll 与共享核心 dlssnr_core.dll；副卡后置 XeFG 多倍帧生成（2x–6x）与矩阵/点积加速参考来自 FakeMichau / dlssg-to-xefg（b17/b18/b20/b22 · GPL-3.0，详见 Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt）；官方 XeFG 发牌器（独立均匀发牌调度）唤醒实现参考来自 Coldwood1026 / OptiScalerDp4aUnlock（https://github.com/Coldwood1026/OptiScalerDp4aUnlock · GPL-3.0，详见 Licenses\2RadeonNR-THIRD_PARTY_NOTICES.md）。
 
+许可与对应源码说明
+- 2RadeonNR 主插件、副卡 worker、RE 插件、修改版 OptiScaler 宿主与本安装器按 GNU GPL-3.0 授权（许可全文见 Licenses\2RadeonNR-LICENSE.txt 与 Licenses\GPL-3.0.txt）。接收者依据 GPLv3 享有使用、修改与再分发权利；GPL-3.0 组件不提供担保。官方版本完全免费，收费购买请退款。
+- 对应源码（Corresponding Source）通过同一发布页/对应源码包免费等价提供（含宿主补丁、构建脚本与子模块固定信息）。未修改独立第三方组件各守原许可（OptiPatcher、dlssg_to_fsr3_amd_is_better.dll 为 GPL-3.0 独立组件；PolyForm 独立组件附完整 Required Notice，不限制同包 GPL 组件权利）。
+- TheAutomatic 指定代码部分的特别许可说明见 Licenses\TheAutomatic-Permission.md（原始聊天截图由维护者私密离线留存，质询核验时提供）。来源与防倒卖标注：TheAutomatic 贡献部分官方版本完全免费，作者反对收费倒卖，收费买到请退款；该标注仅说明来源与作者立场，不限制 GPL-3.0 权利。
+
 快捷键与 XeFG / 锁帧调试说明（进游戏后）
 - 通用：Insert 打开 OptiScaler 菜单；Ctrl + F11 循环切换 NR 模型。
 - DX12 / RE 引擎 / Vulkan 统一热键：

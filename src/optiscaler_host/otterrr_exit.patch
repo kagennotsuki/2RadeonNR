@@ -1,0 +1,17 @@
+--- a/asi/src/rr_asi_main.cpp
++++ b/asi/src/rr_asi_main.cpp
+@@ -399,2 +399,4 @@
+ 
++// ExitProcess can release COM objects after the state tables have been destroyed.
++extern std::atomic<bool> g_exiting;
+ ULONG hk_ca_release_impl(size_t slot, void* alloc) {
+@@ -402,3 +404,3 @@
+     const ULONG left = orig(alloc);
+-    if (left == 0 && alloc) {
++    if (left == 0 && alloc && !g_exiting.load(std::memory_order_acquire)) {
+         OnrRrNotifyD3d12AllocatorReleased(alloc);
+@@ -422,3 +424,3 @@
+     const ULONG left = real_cl_release(cl);
+-    if (left == 0 && cl) {
++    if (left == 0 && cl && !g_exiting.load(std::memory_order_acquire)) {
+         OnrRrNotifyD3d12ListReleased(cl);

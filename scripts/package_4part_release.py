@@ -58,6 +58,25 @@ PART0_FIXED_FILES = {
     "payload/2radeonnr/nr/2radeonnr.backend.ini",
 }
 
+PART0_LICENSE_EXTRA_FILES = {
+    "Licenses/2RadeonNR-LICENSE.txt",
+    "Licenses/GPL-3.0.txt",
+    "Licenses/TheAutomatic-Permission.md",
+    "Licenses/DLSSNR-AMD-MIT-LICENSE.txt",
+    "Licenses/ImGui-MIT-LICENSE.txt",
+    "Licenses/MinHook-BSD2-LICENSE.txt",
+    "Licenses/OptiScaler-Plugin-SDK-LICENSE.txt",
+}
+
+PROJECT_LICENSE_REPLACEMENTS = {
+    "Licenses/2RadeonNR-LICENSE.txt": "LICENSE",
+}
+PROJECT_LICENSE_REPLACEMENTS.update({
+    name: "Licenses/" + name.split("/", 1)[1]
+    for name in PART0_LICENSE_EXTRA_FILES
+    if name != "Licenses/2RadeonNR-LICENSE.txt"
+})
+
 
 def sha256_bytes(data: bytes) -> str:
     return sha256(data).hexdigest().upper()
@@ -85,6 +104,8 @@ def build_replacements(repo: Path, installer_dir: Path | None, include_part1: bo
         "payload/2radeonnr/nr/xess_proxy.gpu.txt": repo / "configs" / "xess_proxy.gpu.txt",
         "payload/2radeonnr/nr/2radeonnr.backend.ini": repo / "configs" / "2radeonnr.backend.ini",
     }
+    for arc, rel in PROJECT_LICENSE_REPLACEMENTS.items():
+        rep[arc] = repo / rel
     if include_part1:
         core_dll = repo / "prebuilt" / "dlssnr_core.dll"
         nr_ini = repo / "configs" / "dlssnr-amd.ini"
@@ -269,7 +290,7 @@ def run_full_mode(args: argparse.Namespace, repo: Path) -> None:
     items_by_src = {f["Source"].replace("\\", "/"): f for f in manifest["Files"]}
     part_files: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
     for n in tpl_names:
-        if n in PART0_FIXED_FILES:
+        if n in PART0_FIXED_FILES or n in PART0_LICENSE_EXTRA_FILES:
             part_files[0].append(n)
             continue
         g = items_by_src.get(n, {}).get("Group")
@@ -294,7 +315,10 @@ def run_full_mode(args: argparse.Namespace, repo: Path) -> None:
                 tmp.unlink()
             print(f"[pack-full] Writing Part {pid}: {target.name} ({len(part_files[pid])} files) ...")
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
-                for n in part_files[pid]:
+                part_items = list(part_files[pid])
+                if pid == 0:
+                    part_items += sorted(PART0_LICENSE_EXTRA_FILES - set(part_items))
+                for n in part_items:
                     if n == "payload.json":
                         zout.writestr(n, payload_json_bytes)
                     elif n in docs:
@@ -376,7 +400,7 @@ def run_app_only_mode(args: argparse.Namespace, repo: Path) -> None:
         tmp.unlink()
 
     with zipfile.ZipFile(prev_p0) as zp0, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
-        for n in sorted(p0_names):
+        for n in sorted(set(p0_names) | PART0_LICENSE_EXTRA_FILES):
             if n == "payload.json":
                 zout.writestr(n, payload_json_bytes)
             elif n == "part_manifest.json":

@@ -95,6 +95,7 @@ static void NgxLogOpen() {
 // ------------------------------------------------------------------ NGX parameter block (17 slots)
 #include "nr_ngx_param.h"
 #include "ngx_nvidia_backend.h"
+#include "f5_engine/f5_engine_adapter.h"
 #include "nr_backend_config.h"
 #include "nr_nv_model.h"
 #include "nr_gpu_timing.h"
@@ -261,6 +262,12 @@ extern "C" void NgxBackendSetNeutralOverride(bool neutral) {
 static constexpr unsigned kMaxNvSlots = 32u;
 static NvidiaNR::Session nvSession;
 static NvidiaNR::Feature nvSlots[kMaxNvSlots];
+struct NvFailedCandidate {
+    NvidiaNR::Feature feature{};
+    bool attempted=false;
+    bool submitted=false;
+};
+static NvFailedCandidate nvFailed[2]{};
 static NvidiaNR::Controls nvApplied;
 static bool nvProduced=false;
 static std::atomic<int> g_nvWarmupStage{0};
@@ -278,14 +285,18 @@ static unsigned nvNativeW=0,nvNativeH=0;
 static constexpr unsigned nvLimitW=3840,nvLimitH=2160;
 static ID3D12Fence* nvFence=nullptr; // owned by the worker
 static UINT64 nvLastUse=0;
+static UINT64 nvRecordSerial=1;
+static UINT64 nvSlotRecord[kMaxNvSlots]{};
 struct NvRetired {
     NvidiaNR::Feature slots[kMaxNvSlots]{};
+    NvidiaNR::Feature candidate{};
     ID3D12Resource* output=nullptr;
     ID3D12Resource* outputAlt=nullptr;
     ID3D12Fence* fence=nullptr;
     UINT64 value=0;
 };
 static NvRetired nvPending[8]{};
+static void NvSubmitFailed();
 
 extern "C" void NgxNvNativeSize(unsigned w,unsigned h) {
     nvNativeW=w>nvLimitW?nvLimitW:w;
@@ -296,6 +307,8 @@ extern "C" void NgxNvWillSubmit(ID3D12Fence* fence,UINT64 next) {
     // submitted batch into a completed one. The worker stops on that failure.
     nvFence=fence;
     nvLastUse=next;
+    ++nvRecordSerial;
+    NvSubmitFailed();
 }
 static bool NvComplete(ID3D12Fence* fence,UINT64 value) {
     if(!value) return true;
@@ -305,13 +318,64 @@ static bool NvComplete(ID3D12Fence* fence,UINT64 value) {
 }
 static void NvRelease(NvRetired& item) {
     for(auto& f:item.slots) if(f.handle) nvSession.retire(f);
+    if(item.candidate.handle) nvSession.retire(item.candidate);
     if(item.output) item.output->Release();
     if(item.outputAlt) item.outputAlt->Release();
     if(item.fence) item.fence->Release();
+    nvSession.collect();
     item={};
+}
+static bool NvRetireFailed(unsigned index) {
+    auto& pending=nvFailed[index];
+    if(!pending.attempted) return true;
+    if(!pending.submitted || !nvLastUse) return false;
+    NvRetired immediate{};
+    auto* dst=&immediate;
+    if(!NvComplete(nvFence,nvLastUse)) {
+        if(!nvFence) return false;
+        dst=nullptr;
+        for(auto& e:nvPending) if(!e.fence){dst=&e;break;}
+        if(!dst){NgxLog("NV F5 retirement queue full; retaining failed candidate");return false;}
+        nvFence->AddRef();
+        dst->fence=nvFence;
+        dst->value=nvLastUse;
+    }
+    dst->candidate=pending.feature;
+    pending.feature={};
+    pending.attempted=false;
+    pending.submitted=false;
+    NrR3::log("nv.f5.retire_failed index=%u last=%llu deferred=%d",index,nvLastUse,int(dst!=&immediate));
+    if(dst==&immediate) NvRelease(immediate);
+    return true;
+}
+static void NvSubmitFailed() {
+    for(unsigned i=0;i<2;++i) if(nvFailed[i].attempted){
+        nvFailed[i].submitted=true;
+        NvRetireFailed(i);
+    }
+}
+static void NvRetryFailed() {
+    for(unsigned i=0;i<2;++i) if(nvFailed[i].attempted && nvFailed[i].submitted) NvRetireFailed(i);
+}
+static unsigned NvFailedFree() {
+    unsigned count=0;
+    for(const auto& pending:nvFailed) if(!pending.attempted) ++count;
+    return count;
+}
+static bool NvParkFailed(NvidiaNR::Feature& feature) {
+    for(auto& pending:nvFailed) if(!pending.attempted){
+        pending.feature=feature;
+        feature={};
+        pending.attempted=true;
+        pending.submitted=false;
+        return true;
+    }
+    NgxLog("NV F5 candidate tracking full; retaining ownership without release");
+    return false;
 }
 static void NvCollect() {
     for(auto& e:nvPending) if(e.fence && NvComplete(e.fence,e.value)) NvRelease(e);
+    NvRetryFailed();
 }
 // Transfer ownership only after reserving storage. Queue pressure must
 // never cause an immediate release or partially retire a multipass group.
@@ -331,6 +395,7 @@ static bool NvRetire(std::uint32_t mask,bool output) {
     for(unsigned i=0;i<kMaxNvSlots;++i) if(mask&(1u<<i)){
         dst->slots[i]=nvSlots[i];
         nvSlots[i]={};
+        nvSlotRecord[i]=0;
         g_nb.slotResetPending[i]=true;
     }
     if(output){dst->output=g_nb.out;g_nb.out=nullptr;dst->outputAlt=g_nb.outAlt;g_nb.outAlt=nullptr;g_nb.lastOut=nullptr;}
@@ -340,6 +405,7 @@ static bool NvRetire(std::uint32_t mask,bool output) {
 }
 extern "C" bool NgxRetireNvModel(){
     NvCollect();
+    for(const auto& pending:nvFailed) if(pending.attempted) return false;
     nvProduced=false;
     return NvRetire(0xFFFFFFFFu,false);
 }
@@ -351,7 +417,7 @@ static bool NvEnsure(unsigned w,unsigned h,DXGI_FORMAT fmt,unsigned count) {
     std::uint32_t mask=0;
     for(unsigned i=0;i<kMaxNvSlots;++i){
         const auto& f=nvSlots[i];
-        if(f.handle && (i>=count || w>f.w || h>f.h)) mask|=1u<<i;
+        if(f.handle && (i>=count || (!nvSession.standalone(f) && (w>f.w || h>f.h)))) mask|=1u<<i;
     }
     // Allocate first. If VRAM is exhausted, leave all old owners intact.
     auto* next=replace ? NgxMakeAnswerTex(g_nb.dev,w,h,fmt) : nullptr;
@@ -373,6 +439,129 @@ static bool NvEnsure(unsigned w,unsigned h,DXGI_FORMAT fmt,unsigned count) {
 extern "C" void NgxNativeControls(float intensity,unsigned style,float tone,float structure,float skin,bool mask) {
     const NvidiaNR::Controls next{intensity,structure,tone,skin,int(style),int(mask)};
     nvApplied=next;
+}
+static bool NvRecordF5(NvidiaNR::Feature& f,NvidiaNR::Cmd cmd,NvidiaNR::Res color,
+                       NvidiaNR::Res motion,NvidiaNR::Res depth,NvidiaNR::Res output,
+                       unsigned w,unsigned h,bool reset,bool inverted,float sx,float sy,
+                       const NvidiaNR::Controls& c,unsigned slot) {
+    f.controls=c;
+    f.workW=w;f.workH=h;
+    if(slot<kMaxNvSlots && g_nb.slotResetPending[slot])
+        NrR3::log("nv.f5.evaluate slot=%u handle=%p created=%ux%u work=%ux%u reset=%d",
+                  slot,f.handle,f.w,f.h,w,h,int(reset));
+    if(slot<kMaxNvSlots && &f==&nvSlots[slot]) nvSlotRecord[slot]=nvRecordSerial;
+    NrGpuTiming::eval.begin(cmd);
+    try{
+        nvSession.record(cmd,f,color,motion,depth,output,reset,inverted,sx,sy);
+    }catch(...){
+        NrGpuTiming::eval.end(cmd);
+        throw;
+    }
+    NrGpuTiming::eval.end(cmd);
+    return true;
+}
+static bool NvCompleteF5(NvidiaNR::Feature& f,NvidiaNR::Res output,unsigned slot) {
+    g_nb.lastNvPreset=int(f.preset);
+    nvSlotRecord[slot]=nvRecordSerial;
+    g_nb.slotResetPending[slot]=false;
+    g_nb.lastOut=output;
+    nvProduced=true;
+    g_nvWarmupStage.store(0,std::memory_order_release);
+    return true;
+}
+static bool NvReplayOldF5(NvidiaNR::Feature& f,NvidiaNR::Cmd cmd,NvidiaNR::Res color,
+                          NvidiaNR::Res motion,NvidiaNR::Res depth,NvidiaNR::Res output,
+                          unsigned w,unsigned h,bool reset,bool inverted,float sx,float sy,
+                          const NvidiaNR::Controls& c,unsigned slot) {
+    if(!nvSession.canRecord(f,w,h)) return false;
+    try{
+        NvRecordF5(f,cmd,color,motion,depth,output,w,h,reset || g_nb.slotResetPending[slot],
+                   inverted,sx,sy,c,slot);
+        return NvCompleteF5(f,output,slot);
+    }catch(const std::exception& e){
+        NgxLog("NV F5 old-instance fallback failed: %s",e.what());
+        g_nvWarmupStage.store(0,std::memory_order_release);
+        return false;
+    }
+}
+static bool NvEvalF5(NvidiaNR::Cmd cmd,NvidiaNR::Res color,NvidiaNR::Res motion,NvidiaNR::Res depth,
+                     NvidiaNR::Res output,unsigned w,unsigned h,bool reset,bool inverted,
+                     float sx,float sy,unsigned slot,const NvidiaNR::Controls& c,int wantPreset) {
+    auto& active=nvSlots[slot];
+    const bool activeEngine=nvSession.standalone(active);
+    const bool wantEngine=nvSession.routeStandalone(wantPreset);
+    const std::uint64_t curF5Gen=nvSession.f5ConfigGen();
+    const bool samePreset=active.handle && int(active.preset)==wantPreset;
+    const bool sameWorkSize=activeEngine ? (w==active.w && h==active.h) : (w<=active.w && h<=active.h);
+    const bool sameBackend=(activeEngine==wantEngine) && (!activeEngine || active.f5Gen==curF5Gen);
+    if(active.handle && active.createOk && samePreset && sameWorkSize && sameBackend)
+        return NvReplayOldF5(active,cmd,color,motion,depth,output,w,h,reset,inverted,sx,sy,c,slot);
+    if(NvFailedFree()<2)
+        return NvReplayOldF5(active,cmd,color,motion,depth,output,w,h,reset,inverted,sx,sy,c,slot);
+
+    const unsigned capW=w>nvNativeW?w:nvNativeW;
+    const unsigned capH=h>nvNativeH?h:nvNativeH;
+    NvidiaNR::Feature candidate;
+    bool engine=false;
+    try{
+        const auto start=GetTickCount64();
+        if(g_nvWarmupStartTick.load(std::memory_order_relaxed)==0)
+            g_nvWarmupStartTick.store(start,std::memory_order_relaxed);
+        g_nvWarmupPreset.store(wantPreset,std::memory_order_relaxed);
+        g_nvWarmupStage.store(2,std::memory_order_release);
+        candidate=nvSession.makeCandidate(cmd,w,h,capW,capH,c,NvidiaNR::ModelPreset(wantPreset));
+        engine=nvSession.standalone(candidate);
+        NgxLog("NV F5 candidate engine=%d slot=%u created=%ux%u work=%ux%u create_cpu_ms=%llu",
+               int(engine),slot,candidate.w,candidate.h,w,h,GetTickCount64()-start);
+        g_nvWarmupStage.store(3,std::memory_order_release);
+        NvRecordF5(candidate,cmd,color,motion,depth,output,w,h,true,inverted,sx,sy,c,slot);
+        if(active.handle && (nvSlotRecord[slot]==nvRecordSerial || !NvRetire(1u<<slot,false))){
+            if(!NvParkFailed(candidate)) return false;
+            return NvReplayOldF5(active,cmd,color,motion,depth,output,w,h,reset,inverted,sx,sy,c,slot);
+        }
+        active=candidate;
+        candidate={};
+        NvParkFailed(candidate);
+        NgxLog("NV F5 candidate committed engine=%d slot=%u",int(engine),slot);
+        return NvCompleteF5(active,output,slot);
+    }catch(const std::exception& e){
+        NgxLog("NV F5 candidate failed: %s",e.what());
+        if(!NvParkFailed(candidate)){
+            g_nvWarmupStage.store(0,std::memory_order_release);
+            return false;
+        }
+        if(NvReplayOldF5(active,cmd,color,motion,depth,output,w,h,reset,inverted,sx,sy,c,slot)) return true;
+        if(nvSession.canRecord(active,w,h)){
+            g_nvWarmupStage.store(0,std::memory_order_release);
+            return false;
+        }
+        if(!engine){
+            g_nvWarmupStage.store(0,std::memory_order_release);
+            return false;
+        }
+    }
+
+    NvidiaNR::Feature fallback;
+    try{
+        fallback=nvSession.makeCandidate(cmd,w,h,capW,capH,c,NvidiaNR::ModelPreset(wantPreset));
+        if(nvSession.standalone(fallback)) throw std::runtime_error("F5 fallback unexpectedly reused the engine");
+        NvRecordF5(fallback,cmd,color,motion,depth,output,w,h,true,inverted,sx,sy,c,slot);
+        if(active.handle && (nvSlotRecord[slot]==nvRecordSerial || !NvRetire(1u<<slot,false))){
+            if(!NvParkFailed(fallback)) return false;
+            g_nvWarmupStage.store(0,std::memory_order_release);
+            return false;
+        }
+        active=fallback;
+        fallback={};
+        NvParkFailed(fallback);
+        NgxLog("NV F5 forwarder fallback committed slot=%u capacity=%ux%u",slot,active.w,active.h);
+        return NvCompleteF5(active,output,slot);
+    }catch(const std::exception& e){
+        NgxLog("NV F5 forwarder fallback failed: %s",e.what());
+        if(!NvParkFailed(fallback)) return false;
+        g_nvWarmupStage.store(0,std::memory_order_release);
+        return false;
+    }
 }
 static bool NvEval(NvidiaNR::Cmd cmd,NvidiaNR::Res color,NvidiaNR::Res motion,NvidiaNR::Res depth,
                    unsigned w,unsigned h,bool reset,bool inverted,float sx,float sy,unsigned slot){
@@ -400,6 +589,20 @@ static bool NvEval(NvidiaNR::Cmd cmd,NvidiaNR::Res color,NvidiaNR::Res motion,Nv
     if(slot && !useLayerCtrl) c.tone=0;
     const int wantPreset = (wantNvPresetOverride > 0) ? wantNvPresetOverride : NrNvModel::worker.active;
     auto& f=nvSlots[slot];
+    if(nvSession.standalonePath()) {
+        if (nvSession.hasPendingF5Switch()) {
+            NvCollect();
+            if (nvSession.hasLiveF5Features()) {
+                NvRetire(0xFFFFFFFFu, false);
+                NvCollect();
+            }
+            if (nvSession.hasLiveF5Features()) {
+                return false;
+            }
+            nvSession.applyPendingF5Switch();
+        }
+        return NvEvalF5(cmd,color,motion,depth,targetOut,w,h,reset,inverted,sx,sy,slot,c,wantPreset);
+    }
     try{
         if (f.handle && int(f.preset) != wantPreset) {
             if (!NvRetire(1u << slot, false)) return false;
@@ -869,4 +1072,23 @@ extern "C" void NgxBackendShutdown() {
     g_nb.lastOut = nullptr;
     g_nb.ok = false;
     NgxLog("shutdown");
+}
+
+NvidiaNR::F5Engine::StatusSnapshot NgxF5GetStatus() {
+    if (auto* route = nvSession.f5Route()) return route->Snapshot();
+    const auto base = NrBackend::root();
+    return NvidiaNR::F5Engine::ReadOfflineSnapshot(base / L"2radeonnr-nvidia", base / L"2radeonnr.backend.ini");
+}
+
+void NgxF5RequestSwitch(const NvidiaNR::F5Engine::SwitchRequest& req) {
+    if (auto* route = nvSession.f5Route()) {
+        route->RequestSwitch(req);
+        return;
+    }
+    const auto base = NrBackend::root();
+    NvidiaNR::F5Engine::PersistOfflineSwitch(base / L"2radeonnr.backend.ini", req);
+}
+
+void NgxF5RescanPacks() {
+    if (auto* route = nvSession.f5Route()) route->RescanPacks();
 }

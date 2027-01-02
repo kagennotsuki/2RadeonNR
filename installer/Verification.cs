@@ -10,6 +10,37 @@ namespace RadeonInstaller
     // Runs against new scratch folders and never starts or changes an installed game.
     static class Verification
     {
+        public static int RunFast(string packageRoot, string output)
+        {
+            if (Directory.Exists(output)) return 2;
+            Directory.CreateDirectory(output);
+            var log = new List<string>();
+            try
+            {
+                string state = Path.Combine(output, "records");
+                var installer = new Installer(packageRoot, state, true);
+                string exeRoot = Path.Combine(output, "中文目录");
+                Game vk = FakeGame(Path.Combine(exeRoot, "终末地"), "Endfield.exe");
+                Game unknown = FakeGame(Path.Combine(exeRoot, "CustomGame"), "MyGame.exe");
+
+                VerifyOtaMinVersionGate(output, log);
+                VerifyAnCompatHints(output, installer, log);
+                CaptureLayout(installer, packageRoot, output, unknown, 960, 660, 1F, "layout-normal");
+                CaptureLayout(installer, packageRoot, output, vk, 738, 488, 1F, "layout-compact");
+                CaptureLayout(installer, packageRoot, output, vk, 1120, 810, 1.5F, "layout-150");
+                log.Add("快速自检（OTA 门槛 + A+N 分级提示 + 三 DPI 布局）全部通过。");
+                log.Add("PASS");
+                File.WriteAllLines(Path.Combine(output, "result.txt"), log);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                log.Add(ex.ToString());
+                File.WriteAllLines(Path.Combine(output, "result.txt"), log);
+                return 1;
+            }
+        }
+
         public static int Run(string packageRoot, string output)
         {
             if (Directory.Exists(output)) return 2;
@@ -48,6 +79,7 @@ namespace RadeonInstaller
                 File.WriteAllText(Path.Combine(weightSeed, "CC_SILVER_AARDWOLD.bin"), "seed silver orig");
                 string silverSeed = Path.Combine(weightSeed, Settings.Silver + ".bin");
                 File.WriteAllText(silverSeed, "seed silver");
+                File.WriteAllText(Path.Combine(weightSeed, Settings.Silver + "_RDNA4.bin"), "seed silver rdna4");
                 File.WriteAllText(Path.Combine(weightSeed, Settings.Silver + "_INT4.bin"), "seed silver int4");
 
                 Game unknown = FakeGame(Path.Combine(exeRoot, "UnknownGame"), "Unknown.exe");
@@ -401,8 +433,10 @@ namespace RadeonInstaller
                 Assert(package.Files.Any(f => f.Group == "modeltools" && f.Target == "dlssnr_extract_model.exe") &&
                        package.Files.Any(f => f.Group == "modeltools" && f.Target == "dlssnr-int4-weights.exe") &&
                        package.Files.Any(f => f.Group == "modeltools" && f.Target == @"CC_SILVER_AARDWOLD_OPTIMIZED\CC_SILVER_AARDWOLD_OPTIMIZED.delta") &&
-                       package.Files.Any(f => f.Group == "modeltools" && f.Target == @"CC_SMALL_FP8_OPTIMIZED\CC_SMALL_FP8_OPTIMIZED.delta"),
-                       "离线包附带 RedOtter 模型转换工具与差分表");
+                       package.Files.Any(f => f.Group == "modeltools" && f.Target == @"CC_SILVER_AARDWOLD_OPTIMIZED\CC_SILVER_AARDWOLD_OPTIMIZED_RDNA4.delta") &&
+                       package.Files.Any(f => f.Group == "modeltools" && f.Target == @"CC_SMALL_FP8_OPTIMIZED\CC_SMALL_FP8_OPTIMIZED.delta") &&
+                       package.Files.Any(f => f.Group == "modeltools" && f.Target == @"CC_SMALL_FP8_OPTIMIZED\CC_SMALL_FP8_OPTIMIZED_RDNA4.delta"),
+                       "离线包附带 RedOtter 模型转换工具与 RDNA3/RDNA4 差分表");
 
                 Game cleanDx = FakeGame(Path.Combine(exeRoot, "Clean2077", "bin", "x64"), "Cyberpunk2077.exe");
                 WeightReport wr3108Small = new Settings { Model = Settings.Small, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3108);
@@ -411,10 +445,13 @@ namespace RadeonInstaller
                 WeightReport wr3109Silver = new Settings { Model = Settings.Silver, Level = 3 }.AnalyzeWeights(cleanDx, dlssnr3109);
                 Assert(wr3108Small.SmallRestrictedBy3108 && !wr3108Small.Ready, "310.8.0 权重禁止 Small 模型");
                 Assert(!wr3108Silver.SmallRestrictedBy3108 && wr3108Silver.Ready &&
-                       wr3108Silver.GeneratedItems.Count == 3 &&
-                       !wr3108Silver.GeneratedItems.Any(i => i.StartsWith("CC_SMALL")), "310.8.0 权重仅生成 Silver 3 个权重");
-                Assert(wr3109Small.DllSupportsSmall && wr3109Small.Ready && wr3109Small.GeneratedItems.Count == 7, "310.9.16 权重一并生成 Silver+Small 全部 7 个权重");
-                Assert(wr3109Silver.DllSupportsSmall && wr3109Silver.Ready && wr3109Silver.GeneratedItems.Count == 7, "310.9.16 选 Silver 时同样生成全部 7 个权重");
+                       wr3108Silver.GeneratedItems.Count == 4 &&
+                       wr3108Silver.GeneratedItems.Contains(Settings.Silver + "_RDNA4.bin") &&
+                       !wr3108Silver.GeneratedItems.Any(i => i.StartsWith("CC_SMALL")), "310.8.0 权重仅生成 Silver 4 个权重（含 RDNA4）");
+                Assert(wr3109Small.DllSupportsSmall && wr3109Small.Ready && wr3109Small.GeneratedItems.Count == 9 &&
+                       wr3109Small.GeneratedItems.Contains(Settings.Silver + "_RDNA4.bin") &&
+                       wr3109Small.GeneratedItems.Contains(Settings.Small + "_RDNA4.bin"), "310.9.16 权重一并生成 Silver+Small 全部 9 个权重（含 RDNA4）");
+                Assert(wr3109Silver.DllSupportsSmall && wr3109Silver.Ready && wr3109Silver.GeneratedItems.Count == 9, "310.9.16 选 Silver 时同样生成全部 9 个权重");
 
                 string silverOnlySeed = Path.Combine(output, "silver-only-seed");
                 Directory.CreateDirectory(silverOnlySeed);
@@ -563,6 +600,9 @@ namespace RadeonInstaller
                 Assert(installer.Uninstall(inferredProxy, report) == 0 && !File.Exists(Path.Combine(proxyGame.Root, "version.dll")),
                     "卸载清理接管的 version.dll 代理");
 
+                VerifyOtaMinVersionGate(output, log);
+                VerifyAnCompatHints(output, installer, log);
+
                 CaptureLayout(installer, packageRoot, output, unknown, 960, 660, 1F, "layout-normal");
                 CaptureLayout(installer, packageRoot, output, vk, 738, 488, 1F, "layout-compact");
                 CaptureLayout(installer, packageRoot, output, vk, 1120, 810, 1.5F, "layout-150");
@@ -657,7 +697,7 @@ namespace RadeonInstaller
 
         static void VerifySiblingBounds(Control parent, string layout)
         {
-            var controls = parent.Controls.Cast<Control>().Where(c => c.Width > 0 && c.Height > 0).ToArray();
+            var controls = parent.Controls.Cast<Control>().Where(c => c.Visible && c.Width > 0 && c.Height > 0).ToArray();
             for (int i = 0; i < controls.Length; i++)
             {
                 Control control = controls[i];
@@ -684,6 +724,308 @@ namespace RadeonInstaller
                    ini.Get("Menu", "FpsShortcutKey") == "-1" &&
                    ini.Get("Menu", "FpsCycleShortcutKey") == "-1" &&
                    ini.Get("Menu", "FGShortcutKey") == "-1", "OptiScaler 默认仅保留菜单快捷键");
+        }
+
+        static void VerifyOtaMinVersionGate(string sandbox, List<string> log)
+        {
+            string otaDir = Path.Combine(sandbox, "ota-min-gate");
+            string appLow = Path.Combine(otaDir, "app-low");
+            string appOk = Path.Combine(otaDir, "app-ok");
+            string appFull = Path.Combine(otaDir, "app-full");
+            string zips = Path.Combine(otaDir, "zips");
+            Directory.CreateDirectory(zips);
+
+            Action<string, string, int> seedApp = (dir, ver, code) =>
+            {
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, "2RadeonNR-Installer.exe"), "old-exe-" + ver);
+                File.WriteAllText(Path.Combine(dir, "2RadeonNR-Installer.exe.config"), "<configuration/>");
+                File.WriteAllText(Path.Combine(dir, "payload.json"), "{}");
+                File.WriteAllText(Path.Combine(dir, "base_info_part1.json"), "{\"Part\":1,\"BaseVersion\":\"1.0\"}");
+                File.WriteAllText(Path.Combine(dir, "base_info_part2.json"), "{\"Part\":2,\"BaseVersion\":\"1.0\"}");
+                File.WriteAllText(Path.Combine(dir, "base_info_part3.json"), "{\"Part\":3,\"BaseVersion\":\"1.0\"}");
+                var inv = new HotUpdate.Inventory {
+                    SchemaVersion = 2, Part = 0, AppVersion = ver, AppVersionCode = code,
+                    MinBaseVersion = new Dictionary<string, string> { { "1", "1.0" }, { "2", "1.0" }, { "3", "1.0" } },
+                    Parts = new Dictionary<string, Dictionary<string, string>> {
+                        { "0", new Dictionary<string, string> {
+                            { "2RadeonNR-Installer.exe", Paths.Hash(Path.Combine(dir, "2RadeonNR-Installer.exe")) },
+                            { "2RadeonNR-Installer.exe.config", Paths.Hash(Path.Combine(dir, "2RadeonNR-Installer.exe.config")) },
+                            { "payload.json", Paths.Hash(Path.Combine(dir, "payload.json")) }
+                        } },
+                        { "1", new Dictionary<string, string> { { "base_info_part1.json", Paths.Hash(Path.Combine(dir, "base_info_part1.json")) } } },
+                        { "2", new Dictionary<string, string> { { "base_info_part2.json", Paths.Hash(Path.Combine(dir, "base_info_part2.json")) } } },
+                        { "3", new Dictionary<string, string> { { "base_info_part3.json", Paths.Hash(Path.Combine(dir, "base_info_part3.json")) } } }
+                    }
+                };
+                File.WriteAllText(Path.Combine(dir, "part_manifest.json"), Json.Write(inv));
+            };
+
+            seedApp(appLow, "1.2.0", 120);
+            seedApp(appOk, "1.2.1", 121);
+            seedApp(appFull, "1.2.0", 120);
+
+            string srcNew = Path.Combine(otaDir, "new-src");
+            Directory.CreateDirectory(srcNew);
+            File.WriteAllText(Path.Combine(srcNew, "2RadeonNR-Installer.exe"), "new-exe-1.2.2");
+            File.WriteAllText(Path.Combine(srcNew, "2RadeonNR-Installer.exe.config"), "<configuration/>");
+            File.WriteAllText(Path.Combine(srcNew, "payload.json"), "{}");
+            File.WriteAllText(Path.Combine(srcNew, "base_info_part1.json"), "{\"Part\":1,\"BaseVersion\":\"1.0\"}");
+            File.WriteAllText(Path.Combine(srcNew, "base_info_part2.json"), "{\"Part\":2,\"BaseVersion\":\"1.0\"}");
+            File.WriteAllText(Path.Combine(srcNew, "base_info_part3.json"), "{\"Part\":3,\"BaseVersion\":\"1.0\"}");
+            var newInv = new HotUpdate.Inventory {
+                SchemaVersion = 2, Part = 0, AppVersion = "1.2.2", AppVersionCode = 122,
+                MinAppVersionCode = 121, MinAppVersion = "1.2.1",
+                MinBaseVersion = new Dictionary<string, string> { { "1", "1.0" }, { "2", "1.0" }, { "3", "1.0" } },
+                Parts = new Dictionary<string, Dictionary<string, string>> {
+                    { "0", new Dictionary<string, string> {
+                        { "2RadeonNR-Installer.exe", Paths.Hash(Path.Combine(srcNew, "2RadeonNR-Installer.exe")) },
+                        { "2RadeonNR-Installer.exe.config", Paths.Hash(Path.Combine(srcNew, "2RadeonNR-Installer.exe.config")) },
+                        { "payload.json", Paths.Hash(Path.Combine(srcNew, "payload.json")) }
+                    } },
+                    { "1", new Dictionary<string, string> { { "base_info_part1.json", Paths.Hash(Path.Combine(srcNew, "base_info_part1.json")) } } },
+                    { "2", new Dictionary<string, string> { { "base_info_part2.json", Paths.Hash(Path.Combine(srcNew, "base_info_part2.json")) } } },
+                    { "3", new Dictionary<string, string> { { "base_info_part3.json", Paths.Hash(Path.Combine(srcNew, "base_info_part3.json")) } } }
+                }
+            };
+            File.WriteAllText(Path.Combine(srcNew, "part_manifest.json"), Json.Write(newInv));
+
+            string part0Zip = Path.Combine(zips, "part0.zip");
+            using (var z = System.IO.Compression.ZipFile.Open(part0Zip, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (string f in new[] { "part_manifest.json", "2RadeonNR-Installer.exe", "2RadeonNR-Installer.exe.config", "payload.json" })
+                    System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(z, Path.Combine(srcNew, f), f);
+            }
+            string fullZip = Path.Combine(zips, "full.zip");
+            using (var z = System.IO.Compression.ZipFile.Open(fullZip, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                foreach (string f in new[] { "part_manifest.json", "2RadeonNR-Installer.exe", "2RadeonNR-Installer.exe.config", "payload.json",
+                    "base_info_part1.json", "base_info_part2.json", "base_info_part3.json" })
+                    System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(z, Path.Combine(srcNew, f), f);
+            }
+
+            // 1. 低于 MinAppVersionCode 时精准弹窗文案拦截
+            string blockedMsg = null;
+            try { HotUpdate.Apply(appLow, new[] { part0Zip }); }
+            catch (IOException ex) { blockedMsg = ex.Message; }
+            Assert(blockedMsg == "当前安装器版本（1.2.0）过旧，不适用于此热更新包。请备齐 1.2.0 到 1.2.2 的所有热更新包，或者直接下载 1.2.2 的完整包。",
+                "OTA 低于最低版本门槛精准拦截并输出固定提示文案");
+
+            // 2. 达到 MinAppVersionCode 时正常热更新放行
+            string okMsg = HotUpdate.Apply(appOk, new[] { part0Zip });
+            Assert(okMsg.Contains("已更新至 1.2.2") && File.ReadAllText(Path.Combine(appOk, "2RadeonNR-Installer.exe")) == "new-exe-1.2.2",
+                "OTA 达到最低版本门槛正常放行更新");
+
+            // 3. 完整包直装跳过前置版本门槛正常放行
+            string fullMsg = HotUpdate.Apply(appFull, new[] { fullZip });
+            Assert(fullMsg.Contains("已更新至 1.2.2") && File.ReadAllText(Path.Combine(appFull, "2RadeonNR-Installer.exe")) == "new-exe-1.2.2",
+                "OTA 完整包直装不受前置版本门槛拦截");
+
+            // 4. 单包文件级增量补丁包（hotupdate_patch.json）：版本拦截、本地篡改拦截、跨分包增量更新+删旧文件、缺选装路线跳过
+            string patchBase = Path.Combine(otaDir, "patch-base-123");
+            string patchNoRe = Path.Combine(otaDir, "patch-base-nore");
+            string patchOld = Path.Combine(otaDir, "patch-base-122");
+            string patchDirty = Path.Combine(otaDir, "patch-base-dirty");
+            Action<string, string, int, bool> seedPatchApp = (dir, ver, code, includeRe) =>
+            {
+                Directory.CreateDirectory(Path.Combine(dir, "payload", "shared"));
+                Directory.CreateDirectory(Path.Combine(dir, "payload", "re"));
+                File.WriteAllText(Path.Combine(dir, "2RadeonNR-Installer.exe"), "exe-" + ver);
+                File.WriteAllText(Path.Combine(dir, "2RadeonNR-Installer.exe.config"), "<configuration/>");
+                File.WriteAllText(Path.Combine(dir, "payload.json"), "{\"v\":\"" + ver + "\"}");
+                File.WriteAllText(Path.Combine(dir, "payload", "shared", "keep.bin"), "unchanged-shared-data");
+                File.WriteAllText(Path.Combine(dir, "payload", "shared", "update.bin"), "old-shared-data");
+                File.WriteAllText(Path.Combine(dir, "payload", "shared", "obsolete.bin"), "obsolete-data");
+                File.WriteAllText(Path.Combine(dir, "base_info_part1.json"), "{\"Part\":1,\"BaseVersion\":\"20270102.1\"}");
+                File.WriteAllText(Path.Combine(dir, "base_info_part2.json"), "{\"Part\":2,\"BaseVersion\":\"20270102.1\"}");
+                if (includeRe)
+                {
+                    File.WriteAllText(Path.Combine(dir, "base_info_part3.json"), "{\"Part\":3,\"BaseVersion\":\"20261230.1\"}");
+                    File.WriteAllText(Path.Combine(dir, "payload", "re", "re.dll"), "re-old");
+                }
+                var parts = new Dictionary<string, Dictionary<string, string>> {
+                    { "0", new Dictionary<string, string> {
+                        { "2RadeonNR-Installer.exe", Paths.Hash(Path.Combine(dir, "2RadeonNR-Installer.exe")) },
+                        { "2RadeonNR-Installer.exe.config", Paths.Hash(Path.Combine(dir, "2RadeonNR-Installer.exe.config")) },
+                        { "payload.json", Paths.Hash(Path.Combine(dir, "payload.json")) }
+                    } },
+                    { "1", new Dictionary<string, string> {
+                        { "base_info_part1.json", Paths.Hash(Path.Combine(dir, "base_info_part1.json")) },
+                        { @"payload\shared\keep.bin", Paths.Hash(Path.Combine(dir, "payload", "shared", "keep.bin")) },
+                        { @"payload\shared\update.bin", Paths.Hash(Path.Combine(dir, "payload", "shared", "update.bin")) },
+                        { @"payload\shared\obsolete.bin", Paths.Hash(Path.Combine(dir, "payload", "shared", "obsolete.bin")) }
+                    } },
+                    { "2", new Dictionary<string, string> {
+                        { "base_info_part2.json", Paths.Hash(Path.Combine(dir, "base_info_part2.json")) }
+                    } },
+                    { "3", new Dictionary<string, string> {
+                        { "base_info_part3.json", includeRe ? Paths.Hash(Path.Combine(dir, "base_info_part3.json")) : "0000" },
+                        { @"payload\re\re.dll", includeRe ? Paths.Hash(Path.Combine(dir, "payload", "re", "re.dll")) : "0000" }
+                    } }
+                };
+                var inv = new HotUpdate.Inventory {
+                    SchemaVersion = 2, Part = 0, AppVersion = ver, AppVersionCode = code,
+                    MinBaseVersion = new Dictionary<string, string> { { "1", "20270102.1" }, { "2", "20270102.1" }, { "3", "20261230.1" } },
+                    Parts = parts
+                };
+                File.WriteAllText(Path.Combine(dir, "part_manifest.json"), Json.Write(inv));
+            };
+
+            seedPatchApp(patchBase, "1.2.3", 12003, true);
+            seedPatchApp(patchNoRe, "1.2.3", 12003, false);
+            seedPatchApp(patchOld, "1.2.2", 12002, true);
+            seedPatchApp(patchDirty, "1.2.3", 12003, true);
+            File.WriteAllText(Path.Combine(patchDirty, "payload", "shared", "keep.bin"), "tampered!");
+
+            string patchSrc = Path.Combine(otaDir, "patch-src-124");
+            Directory.CreateDirectory(Path.Combine(patchSrc, "payload", "shared"));
+            Directory.CreateDirectory(Path.Combine(patchSrc, "payload", "re"));
+            File.WriteAllText(Path.Combine(patchSrc, "2RadeonNR-Installer.exe"), "exe-1.2.4");
+            File.WriteAllText(Path.Combine(patchSrc, "payload.json"), "{\"v\":\"1.2.4\"}");
+            File.WriteAllText(Path.Combine(patchSrc, "payload", "shared", "update.bin"), "new-shared-data-124");
+            File.WriteAllText(Path.Combine(patchSrc, "payload", "shared", "added.bin"), "added-data-124");
+            File.WriteAllText(Path.Combine(patchSrc, "payload", "re", "re.dll"), "re-new-124");
+            File.WriteAllText(Path.Combine(patchSrc, "base_info_part1.json"), "{\"Part\":1,\"BaseVersion\":\"20270103.1\"}");
+            File.WriteAllText(Path.Combine(patchSrc, "base_info_part3.json"), "{\"Part\":3,\"BaseVersion\":\"20270103.1\"}");
+
+            var inv124 = new HotUpdate.Inventory {
+                SchemaVersion = 2, Part = 0, AppVersion = "1.2.4", AppVersionCode = 12004,
+                MinAppVersion = "1.2.3", MinAppVersionCode = 12003,
+                MinBaseVersion = new Dictionary<string, string> { { "1", "20270103.1" }, { "2", "20270102.1" }, { "3", "20270103.1" } },
+                Parts = new Dictionary<string, Dictionary<string, string>> {
+                    { "0", new Dictionary<string, string> {
+                        { "2RadeonNR-Installer.exe", Paths.Hash(Path.Combine(patchSrc, "2RadeonNR-Installer.exe")) },
+                        { "2RadeonNR-Installer.exe.config", Paths.Hash(Path.Combine(patchBase, "2RadeonNR-Installer.exe.config")) },
+                        { "payload.json", Paths.Hash(Path.Combine(patchSrc, "payload.json")) }
+                    } },
+                    { "1", new Dictionary<string, string> {
+                        { "base_info_part1.json", Paths.Hash(Path.Combine(patchSrc, "base_info_part1.json")) },
+                        { @"payload\shared\keep.bin", Paths.Hash(Path.Combine(patchBase, "payload", "shared", "keep.bin")) },
+                        { @"payload\shared\update.bin", Paths.Hash(Path.Combine(patchSrc, "payload", "shared", "update.bin")) },
+                        { @"payload\shared\added.bin", Paths.Hash(Path.Combine(patchSrc, "payload", "shared", "added.bin")) }
+                    } },
+                    { "2", new Dictionary<string, string> {
+                        { "base_info_part2.json", Paths.Hash(Path.Combine(patchBase, "base_info_part2.json")) }
+                    } },
+                    { "3", new Dictionary<string, string> {
+                        { "base_info_part3.json", Paths.Hash(Path.Combine(patchSrc, "base_info_part3.json")) },
+                        { @"payload\re\re.dll", Paths.Hash(Path.Combine(patchSrc, "payload", "re", "re.dll")) }
+                    } }
+                }
+            };
+            File.WriteAllText(Path.Combine(patchSrc, "part_manifest.json"), Json.Write(inv124));
+            var pm124 = new HotUpdate.PatchManifest {
+                SchemaVersion = 1, FromAppVersion = "1.2.3", FromAppVersionCode = 12003,
+                ToAppVersion = "1.2.4", ToAppVersionCode = 12004,
+                RemovedFiles = new[] { @"payload\shared\obsolete.bin" }
+            };
+            File.WriteAllText(Path.Combine(patchSrc, "hotupdate_patch.json"), Json.Write(pm124));
+
+            string deltaZip = Path.Combine(zips, "2RadeonNR-HotUpdate-1.2.3-to-1.2.4.zip");
+            using (var z = System.IO.Compression.ZipFile.Open(deltaZip, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                // Intentionally omit unchanged keep.bin, exe.config, base_info_part2.json
+                foreach (string rel in new[] {
+                    "hotupdate_patch.json", "part_manifest.json", "2RadeonNR-Installer.exe", "payload.json",
+                    "base_info_part1.json", @"payload\shared\update.bin", @"payload\shared\added.bin",
+                    "base_info_part3.json", @"payload\re\re.dll" })
+                    System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(z, Path.Combine(patchSrc, rel), rel.Replace('\\', '/'));
+            }
+
+            string patchOldErr = null;
+            try { HotUpdate.Apply(patchOld, new[] { deltaZip }); }
+            catch (IOException ex) { patchOldErr = ex.Message; }
+            Assert(patchOldErr == "当前安装器版本（1.2.2）过旧，不适用于此热更新包。请备齐 1.2.2 到 1.2.4 的所有热更新包，或者直接下载 1.2.4 的完整包。",
+                "增量补丁包拦截低于 FromAppVersionCode 的旧安装器");
+
+            bool dirtyBlocked = false;
+            try { HotUpdate.Apply(patchDirty, new[] { deltaZip }); }
+            catch (IOException ex) { dirtyBlocked = ex.Message.Contains("基线不一致"); }
+            Assert(dirtyBlocked && File.ReadAllText(Path.Combine(patchDirty, "2RadeonNR-Installer.exe")) == "exe-1.2.3",
+                "增量补丁包拦截本地未改动文件被篡改且不破坏原目录");
+
+            string patchOkMsg = HotUpdate.Apply(patchBase, new[] { deltaZip });
+            Assert(patchOkMsg.Contains("已更新至 1.2.4") &&
+                   File.ReadAllText(Path.Combine(patchBase, "2RadeonNR-Installer.exe")) == "exe-1.2.4" &&
+                   File.ReadAllText(Path.Combine(patchBase, "payload", "shared", "keep.bin")) == "unchanged-shared-data" &&
+                   File.ReadAllText(Path.Combine(patchBase, "payload", "shared", "update.bin")) == "new-shared-data-124" &&
+                   File.ReadAllText(Path.Combine(patchBase, "payload", "shared", "added.bin")) == "added-data-124" &&
+                   File.ReadAllText(Path.Combine(patchBase, "payload", "re", "re.dll")) == "re-new-124" &&
+                   !File.Exists(Path.Combine(patchBase, "payload", "shared", "obsolete.bin")) &&
+                   !File.Exists(Path.Combine(patchBase, "hotupdate_patch.json")),
+                "单包文件级增量热更新正确覆盖变更文件、保留未改动文件、清理废弃文件");
+
+            string patchNoReMsg = HotUpdate.Apply(patchNoRe, new[] { deltaZip });
+            Assert(patchNoReMsg.Contains("已更新至 1.2.4") &&
+                   File.ReadAllText(Path.Combine(patchNoRe, "payload", "shared", "update.bin")) == "new-shared-data-124" &&
+                   File.Exists(Path.Combine(patchNoRe, "payload", "re", "re.dll")),
+                "单包增量补丁在缺选装路线目录也能平滑更新");
+
+            log.Add("OTA MinAppVersionCode 与单包文件级增量补丁离线用例全部通过。");
+        }
+
+        static void VerifyAnCompatHints(string sandbox, Installer installer, List<string> log)
+        {
+            string anDir = Path.Combine(sandbox, "an-compat");
+            string cpDir = Path.Combine(anDir, "cp2077");
+            string w3Dir = Path.Combine(anDir, "witcher3");
+            Directory.CreateDirectory(cpDir);
+            Directory.CreateDirectory(w3Dir);
+            string cpExe = Path.Combine(cpDir, "Cyberpunk2077.exe");
+            string w3Exe = Path.Combine(w3Dir, "witcher3.exe");
+            File.WriteAllText(cpExe, "stub");
+            File.WriteAllText(w3Exe, "stub");
+
+            Game cpGame = Game.FromExe(cpExe);
+            Game w3Game = Game.FromExe(w3Exe);
+            var hwAn = new Hardware { Detected = true, Adapters = 2, Radeon = 1, Nvidia = 1 };
+            var hwAa = new Hardware { Detected = true, Adapters = 2, Radeon = 2, Nvidia = 0 };
+
+            // 1. A+N 普通游戏：仅显示通用提示
+            AnCompatNotice gen = AnCompatAdvisor.Evaluate(hwAn, AnGpuRole.AmdRenderNvidiaOutput, cpGame, true);
+            Assert(gen.Level == AnCompatLevel.General && gen.Body == AnCompatAdvisor.GeneralText,
+                "A+N 普通游戏仅显示通用提示");
+
+            // 2. A+N 《巫师三》：仅显示重点提示（含超分影响说明）
+            AnCompatNotice w3 = AnCompatAdvisor.Evaluate(hwAn, AnGpuRole.AmdRenderNvidiaOutput, w3Game, true);
+            Assert(w3.Level == AnCompatLevel.Witcher3 && w3.Body == AnCompatAdvisor.Witcher3Text,
+                "A+N 《巫师三》显示重点提示并替代通用提示");
+
+            // 3. A+A 与 N+A 反向组合：不显示提示
+            Assert(AnCompatAdvisor.Evaluate(hwAa, AnGpuRole.AmdRenderNvidiaOutput, w3Game, true).Level == AnCompatLevel.None,
+                "A+A 组合不显示 A+N 提示");
+            Assert(AnCompatAdvisor.Evaluate(hwAn, AnGpuRole.NvidiaRenderAmdOutput, w3Game, true).Level == AnCompatLevel.None,
+                "N+A 反向组合不显示 A+N 提示");
+
+            // 4. 先正常安装含 OptiPatcher，再模拟用户手动关闭 FakeNVAPI，核对提示状态与升级保留
+            Action<string> noop = _ => { };
+            var optInitial = new InstallOptions { OptiSource = "redotter", OptiPatcher = true, DisableFakeNvapi = false };
+            installer.Install(w3Game, optInitial, installer.Plan(w3Game, optInitial, new Settings()), noop);
+            string w3IniPath = Path.Combine(w3Dir, "OptiScaler.ini");
+            var w3IniEdit = new Ini(File.ReadAllText(w3IniPath));
+            w3IniEdit.Set("fakenvapi", "UseFakenvapi", "false");
+            File.WriteAllText(w3IniPath, w3IniEdit.ToString());
+
+            AnCompatNotice w3Existing = AnCompatAdvisor.Evaluate(hwAn, AnGpuRole.AmdRenderNvidiaOutput, w3Game, false);
+            Assert(w3Existing.HasExistingOptiPatcher && w3Existing.StateLine.Contains("false（已关闭") &&
+                   w3Existing.StateLine.Contains("不会删除已有插件"),
+                "A+N 提示准确显示已有 FakeNVAPI 关闭状态与旧 OptiPatcher 说明");
+
+            var optKeep = new InstallOptions { OptiSource = "redotter", OptiPatcher = false, DisableFakeNvapi = false };
+            installer.Install(w3Game, optKeep, installer.Plan(w3Game, optKeep, new Settings()), noop);
+            var iniAfter = new Ini(File.ReadAllText(w3IniPath));
+            Assert(string.Equals(iniAfter.Get("fakenvapi", "UseFakenvapi"), "false", StringComparison.OrdinalIgnoreCase),
+                "默认升级保留用户已有 UseFakenvapi=false 显式配置");
+
+            var optDisable = new InstallOptions { OptiSource = "redotter", OptiPatcher = false, DisableFakeNvapi = true };
+            installer.Install(cpGame, optDisable, installer.Plan(cpGame, optDisable, new Settings()), noop);
+            var cpIniAfter = new Ini(File.ReadAllText(Path.Combine(cpDir, "OptiScaler.ini")));
+            Assert(string.Equals(cpIniAfter.Get("fakenvapi", "UseFakenvapi"), "false", StringComparison.OrdinalIgnoreCase),
+                "显式勾选关闭 FakeNVAPI 时正确写入 UseFakenvapi=false");
+
+            installer.Uninstall(w3Game, noop);
+            installer.Uninstall(cpGame, noop);
+            log.Add("A+N 分级兼容性提示与升级保留配置验证通过。");
         }
 
         static void Assert(bool condition, string name)

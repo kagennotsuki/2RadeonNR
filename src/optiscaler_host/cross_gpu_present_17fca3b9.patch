@@ -1,0 +1,1216 @@
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -20,6 +20,8 @@
+ #include <fsr4/FSR4DriverProviderVk.h>
+ 
+ #include <misc/FrameLimit.h>
++#include <misc/CustomProviders.h>
++#include "cogpu_vk_present.h"
+ #include <misc/DeferredRelease.h>
+ #include "Reflex_Hooks.h"
+ #include "ExactSwapchain_Vk.h"
+@@ -297,6 +299,419 @@
+     const void* _head = nullptr;
+ };
+ 
++struct CoGpuTrackedSwapchain
++{
++    VkInstance instance{};
++    VkDevice device{};
++    VkPhysicalDevice physical{};
++    VkFormat format{};
++    VkColorSpaceKHR colorSpace{};
++    VkExtent2D extent{};
++    HWND window{};
++    VkImageUsageFlags usage{};
++    VkSharingMode sharing{};
++    uint32_t layers{};
++    std::vector<uint32_t> families;
++    std::vector<VkQueueFamilyProperties> queues;
++    bool submitted{};
++    bool presentFailed{};
++};
++
++static std::mutex _coGpuMutex;
++static std::unordered_map<VkSwapchainKHR, CoGpuTrackedSwapchain> _coGpuSwapchains;
++static std::unordered_set<VkDevice> _coGpuDevices;
++static const CoGpuVkPresentCallbacks* _coGpuCallbacks = nullptr;
++static std::mutex _coGpuTimelineMutex;
++static std::unordered_map<VkDevice, VkPhysicalDevice> _coGpuTimelineDevices;
++struct CoGpuPool {
++    VkDevice device;
++    uint32_t family;
++};
++struct CoGpuCommand {
++    VkCommandPool pool;
++    bool oneTime{};
++    bool rrRecorded{};
++};
++static std::mutex _coGpuCommandsMutex;
++static std::unordered_map<VkCommandPool, CoGpuPool> _coGpuPools;
++static std::unordered_map<VkCommandBuffer, CoGpuCommand> _coGpuCommands;
++
++bool CoGpuRrGuidesAvailable(VkDevice device)
++{
++    std::scoped_lock lock(_coGpuTimelineMutex);
++    return _coGpuTimelineDevices.contains(device);
++}
++
++static bool CoGpuHasMenu(const CoGpuVkPresentCallbacks* callbacks)
++{
++    return callbacks && callbacks->size >= offsetof(CoGpuVkPresentCallbacks, recordRrGuides) && callbacks->releaseMenu;
++}
++
++const CoGpuVkPresentCallbacks* CoGpuPluginCallbacks()
++{
++    auto plugin = CustomProviders::FindPlugin("2RadeonNR Vulkan", CustomProviders::Kind::FfxVk);
++    if (!plugin)
++        return nullptr;
++    const auto get = reinterpret_cast<CoGpuGetVkPresentCallbacks>(
++        plugin->getProc(plugin->userData, "OptiGetVulkanPresentCallbacks"));
++    const auto* callbacks = get ? get() : nullptr;
++    if (!callbacks || callbacks->size < offsetof(CoGpuVkPresentCallbacks, prepareSubmit) ||
++        !callbacks->capture || !callbacks->result || !callbacks->release)
++        return nullptr;
++    return callbacks;
++}
++
++uint32_t CoGpuRrCommandFamily(VkDevice device, VkCommandBuffer command)
++{
++    std::scoped_lock lock(_coGpuCommandsMutex);
++    const auto tracked = _coGpuCommands.find(command);
++    if (tracked == _coGpuCommands.end() || !tracked->second.oneTime)
++        return VK_QUEUE_FAMILY_IGNORED;
++    const auto pool = _coGpuPools.find(tracked->second.pool);
++    if (pool == _coGpuPools.end() || pool->second.device != device)
++        return VK_QUEUE_FAMILY_IGNORED;
++    tracked->second.rrRecorded = true;
++    return pool->second.family;
++}
++
++static void CoGpuForgetRr(VkCommandBuffer cmd)
++{
++    const auto* callbacks = CoGpuPluginCallbacks();
++    if (callbacks && callbacks->size >= sizeof(*callbacks) && callbacks->discardRrGuides)
++        callbacks->discardRrGuides(cmd);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL CoGpuCreatePool(VkDevice device, const VkCommandPoolCreateInfo* info,
++                                                     const VkAllocationCallbacks* allocator, VkCommandPool* pool)
++{
++    const auto result = vkCreateCommandPool(device, info, allocator, pool);
++    if (result == VK_SUCCESS && CoGpuRrGuidesAvailable(device) && !(info->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT))
++    {
++        std::scoped_lock lock(_coGpuCommandsMutex);
++        _coGpuPools.insert_or_assign(*pool, CoGpuPool{device, info->queueFamilyIndex});
++    }
++    return result;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL CoGpuAllocateCommands(VkDevice device, const VkCommandBufferAllocateInfo* info,
++                                                            VkCommandBuffer* commands)
++{
++    const auto result = vkAllocateCommandBuffers(device, info, commands);
++    if (result == VK_SUCCESS && CoGpuRrGuidesAvailable(device) && info->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++    {
++        std::scoped_lock lock(_coGpuCommandsMutex);
++        if (_coGpuPools.contains(info->commandPool))
++            for (uint32_t i = 0; i < info->commandBufferCount; ++i)
++                _coGpuCommands.insert_or_assign(commands[i], CoGpuCommand{info->commandPool});
++    }
++    return result;
++}
++
++static void CoGpuEndRecording(VkCommandBuffer cmd, bool oneTime, bool free)
++{
++    bool discard = false;
++    {
++        std::scoped_lock lock(_coGpuCommandsMutex);
++        const auto entry = _coGpuCommands.find(cmd);
++        if (entry == _coGpuCommands.end()) return;
++        discard = entry->second.rrRecorded;
++        if (free) _coGpuCommands.erase(entry);
++        else entry->second = {entry->second.pool, oneTime, false};
++    }
++    if (discard) CoGpuForgetRr(cmd);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL CoGpuBeginCommand(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info)
++{
++    const auto result = vkBeginCommandBuffer(cmd, info);
++    if (result == VK_SUCCESS)
++        CoGpuEndRecording(cmd, (info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
++                              !(info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT), false);
++    return result;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL CoGpuResetCommand(VkCommandBuffer cmd, VkCommandBufferResetFlags flags)
++{
++    const auto result = vkResetCommandBuffer(cmd, flags);
++    if (result == VK_SUCCESS) CoGpuEndRecording(cmd, false, false);
++    return result;
++}
++
++static VKAPI_ATTR void VKAPI_CALL CoGpuFreeCommands(VkDevice device, VkCommandPool pool, uint32_t count,
++                                                   const VkCommandBuffer* commands)
++{
++    vkFreeCommandBuffers(device, pool, count, commands);
++    for (uint32_t i = 0; i < count; ++i) CoGpuEndRecording(commands[i], false, true);
++}
++
++static void CoGpuResetRecordedPool(VkDevice device, VkCommandPool pool, bool destroy)
++{
++    std::vector<VkCommandBuffer> discarded;
++    {
++        std::scoped_lock lock(_coGpuCommandsMutex);
++        if (pool && !_coGpuPools.contains(pool)) return;
++        for (auto it = _coGpuCommands.begin(); it != _coGpuCommands.end();)
++        {
++            auto& command = it->second;
++            const auto parent = _coGpuPools.find(command.pool);
++            if (parent == _coGpuPools.end() || parent->second.device != device || (pool && pool != command.pool))
++            {
++                ++it;
++                continue;
++            }
++            if (command.rrRecorded) discarded.push_back(it->first);
++            if (destroy) it = _coGpuCommands.erase(it);
++            else { command.oneTime = command.rrRecorded = false; ++it; }
++        }
++        if (destroy)
++            std::erase_if(_coGpuPools, [&](const auto& entry) {
++                return entry.second.device == device && (!pool || pool == entry.first);
++            });
++    }
++    for (auto cmd : discarded) CoGpuForgetRr(cmd);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL CoGpuResetPool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
++{
++    const auto result = vkResetCommandPool(device, pool, flags);
++    if (result == VK_SUCCESS) CoGpuResetRecordedPool(device, pool, false);
++    return result;
++}
++
++static VKAPI_ATTR void VKAPI_CALL CoGpuDestroyPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* alloc)
++{
++    vkDestroyCommandPool(device, pool, alloc);
++    CoGpuResetRecordedPool(device, pool, true);
++}
++
++static PFN_vkVoidFunction CoGpuCommandHook(const char* name)
++{
++    if (std::strcmp(name, "vkCreateCommandPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CoGpuCreatePool);
++    if (std::strcmp(name, "vkDestroyCommandPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CoGpuDestroyPool);
++    if (std::strcmp(name, "vkResetCommandPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CoGpuResetPool);
++    if (std::strcmp(name, "vkAllocateCommandBuffers") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CoGpuAllocateCommands);
++    if (std::strcmp(name, "vkFreeCommandBuffers") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CoGpuFreeCommands);
++    if (std::strcmp(name, "vkBeginCommandBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CoGpuBeginCommand);
++    if (std::strcmp(name, "vkResetCommandBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CoGpuResetCommand);
++    return nullptr;
++}
++
++static const CoGpuVkPresentCallbacks* CoGpuRefreshSelectedCallbacks()
++{
++    const auto* callbacks = CoGpuPluginCallbacks();
++    if (callbacks)
++        _coGpuCallbacks = callbacks;
++    return callbacks;
++}
++
++static const CoGpuVkPresentCallbacks* CoGpuQueueCallbacks(VkDevice device)
++{
++    if (!CoGpuRrGuidesAvailable(device))
++        return nullptr;
++    std::scoped_lock lock(_coGpuMutex);
++    const auto* callbacks = CoGpuRefreshSelectedCallbacks();
++    return callbacks && callbacks->size >= offsetof(CoGpuVkPresentCallbacks, releaseMenu) &&
++        callbacks->prepareSubmit && callbacks->finishSubmit ? callbacks : nullptr;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL CoGpuQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* infos, VkFence fence)
++{
++    const auto device = MenuOverlayVk::QueueDeviceFor(queue);
++    const auto original = vkQueueSubmit;
++    const auto* callbacks = CoGpuQueueCallbacks(device);
++    if (!callbacks || !count || !infos)
++        return original(queue, count, infos, fence);
++    std::vector<VkCommandBuffer> commands;
++    for (uint32_t i = 0; i < count; ++i)
++        if (infos[i].commandBufferCount)
++            commands.insert(commands.end(), infos[i].pCommandBuffers, infos[i].pCommandBuffers + infos[i].commandBufferCount);
++    if (commands.empty())
++        return original(queue, count, infos, fence);
++
++    std::vector<VkSubmitInfo> augmented(infos, infos + count);
++    augmented.reserve(size_t(count) + 1);
++    VkSemaphore semaphore{};
++    uint64_t value{};
++    void* token{};
++    if (!callbacks->prepareSubmit(device, queue, uint32_t(commands.size()), commands.data(), &semaphore, &value, &token))
++        return original(queue, count, infos, fence);
++
++    // Keep the game's waits, signals and pNext chains intact; the tail signals all earlier commands on this queue.
++    const VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
++                                                 0, nullptr, 1, &value};
++    const VkSubmitInfo signal{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline, 0, nullptr, nullptr, 0, nullptr, 1, &semaphore};
++    augmented.push_back(signal);
++    const auto result = original(queue, uint32_t(augmented.size()), augmented.data(), fence);
++    callbacks->finishSubmit(token, result);
++    return result;
++}
++
++template<bool kExtension>
++static VKAPI_ATTR VkResult VKAPI_CALL CoGpuQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* infos, VkFence fence)
++{
++    const auto device = MenuOverlayVk::QueueDeviceFor(queue);
++    const char* name = kExtension ? "vkQueueSubmit2KHR" : "vkQueueSubmit2";
++    const auto original = reinterpret_cast<PFN_vkQueueSubmit2>(
++        device ? VulkanHooks::GetDeviceProcAddr(device, name) : VulkanHooks::GetInstanceProcAddr(_instance, name));
++    if (!original)
++        return VK_ERROR_INITIALIZATION_FAILED;
++    const auto* callbacks = CoGpuQueueCallbacks(device);
++    if (!callbacks || !count || !infos)
++        return original(queue, count, infos, fence);
++    std::vector<VkCommandBuffer> commands;
++    for (uint32_t i = 0; i < count; ++i)
++        for (uint32_t n = 0; n < infos[i].commandBufferInfoCount; ++n)
++            commands.push_back(infos[i].pCommandBufferInfos[n].commandBuffer);
++    if (commands.empty())
++        return original(queue, count, infos, fence);
++
++    std::vector<VkSubmitInfo2> augmented(infos, infos + count);
++    augmented.reserve(size_t(count) + 1);
++    VkSemaphore semaphore{};
++    uint64_t value{};
++    void* token{};
++    if (!callbacks->prepareSubmit(device, queue, uint32_t(commands.size()), commands.data(), &semaphore, &value, &token))
++        return original(queue, count, infos, fence);
++    const VkSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, semaphore, value,
++                                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
++    const VkSubmitInfo2 signal{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 0, nullptr, 1, &timeline};
++    augmented.push_back(signal);
++    const auto result = original(queue, uint32_t(augmented.size()), augmented.data(), fence);
++    callbacks->finishSubmit(token, result);
++    return result;
++}
++
++static PFN_vkVoidFunction CoGpuSubmitHook(const char* name)
++{
++    if (std::strcmp(name, "vkQueueSubmit") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(CoGpuQueueSubmit);
++    if (std::strcmp(name, "vkQueueSubmit2") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(CoGpuQueueSubmit2<false>);
++    if (std::strcmp(name, "vkQueueSubmit2KHR") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(CoGpuQueueSubmit2<true>);
++    return nullptr;
++}
++
++static void CoGpuTrack(VkInstance instance, VkDevice device, VkPhysicalDevice physical, VkSwapchainKHR swapchain,
++                       HWND window, const VkSwapchainCreateInfoKHR& info)
++{
++    if (!physical || (info.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) != 0 ||
++        info.presentMode == VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR ||
++        info.presentMode == VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR)
++        return;
++    CoGpuTrackedSwapchain tracked;
++    tracked.instance = instance;
++    tracked.device = device;
++    tracked.physical = physical;
++    tracked.format = info.imageFormat;
++    tracked.colorSpace = info.imageColorSpace;
++    tracked.extent = info.imageExtent;
++    tracked.window = window;
++    tracked.usage = info.imageUsage;
++    tracked.sharing = info.imageSharingMode;
++    tracked.layers = info.imageArrayLayers;
++    if (info.imageSharingMode == VK_SHARING_MODE_CONCURRENT && info.queueFamilyIndexCount)
++        tracked.families.assign(info.pQueueFamilyIndices, info.pQueueFamilyIndices + info.queueFamilyIndexCount);
++    uint32_t count = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
++    tracked.queues.resize(count);
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, tracked.queues.data());
++    tracked.queues.resize(count);
++    std::scoped_lock lock(_coGpuMutex);
++    _coGpuDevices.insert(device);
++    _coGpuSwapchains.insert_or_assign(swapchain, std::move(tracked));
++}
++
++static void CoGpuCapture(VkQueue queue, VkPresentInfoKHR& info, bool allowed, VkSemaphore& relay)
++{
++    if (info.swapchainCount != 1)
++        return;
++    std::scoped_lock lock(_coGpuMutex);
++    const auto found = _coGpuSwapchains.find(info.pSwapchains[0]);
++    if (found == _coGpuSwapchains.end())
++        return;
++    auto& track = found->second;
++    const auto* selected = CoGpuRefreshSelectedCallbacks();
++    if (!_coGpuCallbacks)
++        return;
++
++    const uint32_t family = MenuOverlayVk::QueueFamilyFor(queue);
++    const bool supported = family < track.queues.size() &&
++        (track.queues[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0 &&
++        (track.sharing != VK_SHARING_MODE_CONCURRENT ||
++         std::find(track.families.begin(), track.families.end(), family) != track.families.end());
++    const bool canDraw = allowed && selected && supported && track.layers == 1 && !MenuCommon::IsVisible();
++    const CoGpuVkPresentInfo capture{sizeof(CoGpuVkPresentInfo), track.physical, track.device,
++        VulkanHooks::GetDeviceProcAddr, queue, family, info.pSwapchains[0], track.format, track.colorSpace, track.extent,
++        track.window, &info, canDraw && (track.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0, track.instance,
++        canDraw && CoGpuHasMenu(selected) && !track.presentFailed &&
++        (track.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 ? 1u : 0u};
++    relay = _coGpuCallbacks->capture(&capture);
++    if (relay)
++    {
++        track.submitted = true;
++        info.waitSemaphoreCount = 1;
++        info.pWaitSemaphores = &relay;
++    }
++}
++
++static void CoGpuResult(VkSwapchainKHR swapchain, VkResult result)
++{
++    std::scoped_lock lock(_coGpuMutex);
++    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
++        if (const auto it = _coGpuSwapchains.find(swapchain); it != _coGpuSwapchains.end())
++            it->second.presentFailed = true;
++    if (_coGpuCallbacks)
++        _coGpuCallbacks->result(swapchain, result);
++}
++
++static void CoGpuRetire(VkDevice device, VkSwapchainKHR swapchain, bool release)
++{
++    const CoGpuVkPresentCallbacks* callbacks = nullptr;
++    const CoGpuVkPresentCallbacks* menuCallbacks = nullptr;
++    bool submitted = false;
++    {
++        std::scoped_lock lock(_coGpuMutex);
++        if (!_coGpuDevices.contains(device))
++            return;
++        if (swapchain)
++        {
++            const auto it = _coGpuSwapchains.find(swapchain);
++            if (it == _coGpuSwapchains.end() || it->second.device != device)
++                return;
++            submitted = it->second.submitted;
++        }
++        else
++        {
++            for (const auto& item : _coGpuSwapchains)
++                submitted |= item.second.device == device && item.second.submitted;
++        }
++        if (!swapchain || !release)
++            menuCallbacks = _coGpuCallbacks;
++        if (release)
++        {
++            callbacks = _coGpuCallbacks;
++            if (!swapchain)
++                _coGpuDevices.erase(device);
++            std::erase_if(_coGpuSwapchains, [device, swapchain](const auto& item) {
++                return item.second.device == device && (!swapchain || item.first == swapchain);
++            });
++        }
++    }
++    if (submitted && (!swapchain || !release))
++    {
++        const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(VulkanHooks::GetDeviceProcAddr(device, "vkDeviceWaitIdle"));
++        if (idle)
++            idle(device);
++    }
++    if (CoGpuHasMenu(menuCallbacks))
++        menuCallbacks->releaseMenu(device, swapchain);
++    if (callbacks)
++        callbacks->release(device, swapchain);
++}
++
++
++
+ // Set while the FG output handles a swapchain call
+ static thread_local bool _inFGCall = false;
+ 
+@@ -1149,11 +1564,17 @@
+ VALIDATE_HOOK(hkvkDestroyDevice, PFN_vkDestroyDevice)
+ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator)
+ {
++    {
++        std::scoped_lock lock(_coGpuTimelineMutex);
++        _coGpuTimelineDevices.erase(device);
++    }
+     LOG_FUNC();
+ 
+     // Objects created on the device have to go before it
+     if (device != VK_NULL_HANDLE)
+     {
++        CoGpuRetire(device, VK_NULL_HANDLE, true);
++        CoGpuResetRecordedPool(device, VK_NULL_HANDLE, true);
+         MenuOverlayVk::ReleaseDevice(device);
+         ExactSwapchain_Vk::ReleaseDevice(device);
+ 
+@@ -1282,6 +1703,20 @@
+ 
+         VulkanSpoofing::hkvkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice, featureState,
+                                          requestedApiVersion);
++
++        if (featureState && !IsDxgiBackedCaller(_ReturnAddress()))
++        {
++            const auto* callbacks = CoGpuPluginCallbacks();
++            const auto extensions = std::span(localCreateInfo.ppEnabledExtensionNames, localCreateInfo.enabledExtensionCount);
++            const auto hasExtension = [&](const char* name) {
++                return std::ranges::any_of(extensions, [&](const char* ext) { return std::strcmp(ext, name) == 0; });
++            };
++            if (callbacks && callbacks->size >= sizeof(*callbacks) && callbacks->recordRrGuides &&
++                hasExtension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
++                hasExtension(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME) &&
++                (requestedApiVersion >= VK_API_VERSION_1_2 || hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)))
++                featureState->EnableTimelineSemaphores(physicalDevice);
++        }
+ 
+         timelineSemaphoresEnabled = TimelineSemaphoresEnabled(&localCreateInfo);
+ 
+@@ -1372,6 +1807,18 @@
+         if (result == VK_SUCCESS && gameDevice && !created)
+             trackDevice(localCreateInfo, {});
+     }
++    if (result == VK_SUCCESS && timelineSemaphoresEnabled && !State::Instance().creatingD3DDevice &&
++        !State::Instance().vulkanSkipHooks)
++    {
++        // The NR worker can create another Vulkan device while the game's device is still live.
++        MenuOverlayVk::DeviceCreated(*pDevice, &localCreateInfo);
++        {
++            std::scoped_lock lock(_coGpuTimelineMutex);
++            _coGpuTimelineDevices.insert_or_assign(*pDevice, physicalDevice);
++        }
++        std::scoped_lock lock(_coGpuMutex);
++        _coGpuDevices.insert(*pDevice);
++    }
+ 
+     if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
+         std::ranges::any_of(std::span(localCreateInfo.ppEnabledExtensionNames, localCreateInfo.enabledExtensionCount),
+@@ -1422,7 +1869,8 @@
+                 LOG_DEBUG("_PD captured: {0:X}", (UINT64) _PD);
+                 _device = *pDevice;
+                 LOG_DEBUG("_device captured: {0:X}", (UINT64) _device);
+-                MenuOverlayVk::DeviceCreated(_device, &localCreateInfo);
++                if (!timelineSemaphoresEnabled)
++                    MenuOverlayVk::DeviceCreated(_device, &localCreateInfo);
+             }
+         }
+ 
+@@ -1653,6 +2101,10 @@
+     if (!dxgiBacked)
+         Lfx2Device::vk_game_present(queue);
+ 
++    VkSemaphore coGpuRelay = VK_NULL_HANDLE;
++    if (!dxgiBacked)
++        CoGpuCapture(queue, localPresentInfo, !fgPresent, coGpuRelay);
++
+     // original call
+     ScopedVulkanCreatingSC scopedVulkanCreatingSC {};
+     VkResult result;
+@@ -1672,6 +2124,8 @@
+     }
+ 
+     // dxvk/vkd3d-proton's are counted by the DXGI swapchain
++    if (coGpuRelay)
++        CoGpuResult(localPresentInfo.pSwapchains[0], result);
+     if (!dxgiBacked)
+         DeferredRelease::Process();
+ 
+@@ -1759,9 +2213,16 @@
+     const bool gameSwapchain = pCreateInfo != nullptr && !State::Instance().vulkanSkipHooks && !dxgiBacked;
+     const bool exactImageCount = gameSwapchain && (State::Instance().gameQuirks & GameQuirk::ExactSwapchainImageCount);
+ 
++    auto swapchainPhysical = _PD;
++    {
++        std::scoped_lock lock(_coGpuTimelineMutex);
++        if (auto owner = _coGpuTimelineDevices.find(device); owner != _coGpuTimelineDevices.end())
++            swapchainPhysical = owner->second;
++    }
++
+     VkSwapchainCreateInfoKHR localCreateInfo {};
+ 
+-    if (gameSwapchain && _PD != VK_NULL_HANDLE)
++    if (gameSwapchain && swapchainPhysical != VK_NULL_HANDLE)
+     {
+         VkImageUsageFlags usage = 0;
+ 
+@@ -1784,7 +2245,7 @@
+ 
+         VkSurfaceCapabilitiesKHR surfaceCaps {};
+         if (usage != 0 &&
+-            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_PD, pCreateInfo->surface, &surfaceCaps) == VK_SUCCESS &&
++            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(swapchainPhysical, pCreateInfo->surface, &surfaceCaps) == VK_SUCCESS &&
+             (usage & surfaceCaps.supportedUsageFlags) != 0)
+         {
+             localCreateInfo = *pCreateInfo;
+@@ -1795,7 +2256,7 @@
+ 
+     // Present mode override, the FG outputs create their swapchains from this create info too. dxvk/vkd3d-proton's
+     // swapchains (D3D games) get it while V-Sync goes through Vulkan.
+-    VkPhysicalDevice modePD = _PD;
++    VkPhysicalDevice modePD = swapchainPhysical;
+     std::optional<int> modeOverride;
+     VkPresentModeKHR dxgiForcedMode = VK_PRESENT_MODE_MAX_ENUM_KHR;
+     ChainCopy createChain {};
+@@ -1816,6 +2277,26 @@
+ 
+     if (pCreateInfo != nullptr && !State::Instance().vulkanSkipHooks && modePD != VK_NULL_HANDLE)
+     {
++        if (!dxgiBacked && (pCreateInfo->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0 &&
++            (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) == 0 &&
++            pCreateInfo->imageArrayLayers == 1 &&
++            pCreateInfo->presentMode != VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR &&
++            pCreateInfo->presentMode != VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR)
++        {
++            bool withMenu = false;
++            {
++                std::scoped_lock lock(_coGpuMutex);
++                withMenu = CoGpuHasMenu(CoGpuRefreshSelectedCallbacks());
++            }
++            VkSurfaceCapabilitiesKHR caps{};
++            if (withMenu && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(swapchainPhysical, pCreateInfo->surface, &caps) == VK_SUCCESS &&
++                (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0)
++            {
++                localCreateInfo = *pCreateInfo;
++                localCreateInfo.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++                pCreateInfo = &localCreateInfo;
++            }
++        }
+         auto& state = State::Instance();
+         state.vkGamePresentMode = pCreateInfo->presentMode;
+ 
+@@ -1991,7 +2472,14 @@
+         Lfx2Device::vk_swapchain_changed();
+ 
+         auto hwnd = VulkanHooks::SurfaceWindow(pCreateInfo->surface);
+-        MenuOverlayVk::CreateSwapchain(device, _PD, _instance, hwnd != nullptr ? hwnd : _hwnd, pCreateInfo, pAllocator,
++        VkInstance gameInstance = VK_NULL_HANDLE;
++        GetPhysicalDeviceApiVersion(swapchainPhysical, &gameInstance);
++        if (!gameInstance)
++            gameInstance = _instance;
++        if (auto owner = State::Instance().currentVkFG; !owner || !owner->OwnsSwapchain(*pSwapchain))
++            CoGpuTrack(gameInstance, device, swapchainPhysical, *pSwapchain, hwnd ? hwnd : _hwnd, *pCreateInfo);
++
++        MenuOverlayVk::CreateSwapchain(device, swapchainPhysical, gameInstance, hwnd != nullptr ? hwnd : _hwnd, pCreateInfo, pAllocator,
+                                        pSwapchain);
+     }
+ 
+@@ -2028,7 +2516,9 @@
+             return;
+     }
+ 
++    CoGpuRetire(device, swapchain, false);
+     o_DestroySwapchainKHR(device, swapchain, pAllocator);
++    CoGpuRetire(device, swapchain, true);
+ }
+ 
+ VALIDATE_HOOK(hkvkGetSwapchainImagesKHR, PFN_vkGetSwapchainImagesKHR)
+@@ -2216,6 +2706,11 @@
+     if (auto lowLatencyInput = LowLatencyInputHook(pName, orgFunc, _ReturnAddress(), false))
+         return lowLatencyInput;
+ 
++    if (auto command = CoGpuCommandHook(pName))
++        return command;
++    if (std::strcmp(pName, "vkQueueSubmit") == 0)
++        return reinterpret_cast<PFN_vkVoidFunction>(CoGpuQueueSubmit);
++
+     auto result = VulkanSpoofing::hkvkGetInstanceProcAddr(orgFunc, pName);
+     if (result != VK_NULL_HANDLE)
+         return result;
+@@ -2289,6 +2784,14 @@
+ 
+     if (auto lowLatencyInput = LowLatencyInputHook(pName, orgFunc, _ReturnAddress(), true))
+         return lowLatencyInput;
++
++    if (CoGpuRrGuidesAvailable(device))
++    {
++        if (auto command = CoGpuCommandHook(pName))
++            return command;
++        if (auto submit = CoGpuSubmitHook(pName))
++            return submit;
++    }
+ 
+     auto result = VulkanSpoofing::hkvkGetDeviceProcAddr(orgFunc, pName);
+     if (result != VK_NULL_HANDLE)
+diff --git a/OptiScaler/hooks/cogpu_dx11.h b/OptiScaler/hooks/cogpu_dx11.h
+new file mode 100644
+--- /dev/null
++++ b/OptiScaler/hooks/cogpu_dx11.h
+@@ -0,0 +1,34 @@
++#pragma once
++
++#include <cstdint>
++#include <d3d11.h>
++#include <dxgi1_6.h>
++
++struct TwoRadeonNrDx11Rect {
++    uint32_t x, y, width, height;
++};
++
++struct TwoRadeonNrDx11Guides {
++    uint32_t size;
++    ID3D11DeviceContext* context;
++    uintptr_t feature;
++    ID3D11Resource* motion;
++    ID3D11Resource* depth;
++    TwoRadeonNrDx11Rect motionRect, depthRect;
++    uint32_t renderWidth, renderHeight, allocationWidth, allocationHeight;
++    uint32_t ngxFlags, reset;
++    float jitterX, jitterY, motionScaleX, motionScaleY;
++};
++
++using TwoRadeonNrDx11Record = uint64_t (*)(const TwoRadeonNrDx11Guides*);
++using TwoRadeonNrDx11Finish = void (*)(uint64_t capture, bool success);
++using TwoRadeonNrDx11Present = void (*)(IDXGISwapChain* swapchain, HWND window, DXGI_COLOR_SPACE_TYPE colorSpace, bool allowed);
++using TwoRadeonNrDx11AfterPresent = void (*)(IDXGISwapChain* swapchain, HRESULT result);
++using TwoRadeonNrDx11Detach = void (*)(IDXGISwapChain* swapchain);
++
++template<typename Callback>
++Callback CoGpuDx11Callback(const char* name)
++{
++    const HMODULE module = GetModuleHandleW(L"2radeonnr_dx11.asi");
++    return module ? reinterpret_cast<Callback>(GetProcAddress(module, name)) : nullptr;
++}
+diff --git a/OptiScaler/hooks/cogpu_vk_present.h b/OptiScaler/hooks/cogpu_vk_present.h
+new file mode 100644
+--- /dev/null
++++ b/OptiScaler/hooks/cogpu_vk_present.h
+@@ -0,0 +1,71 @@
++#pragma once
++
++#include <vulkan/vulkan.h>
++#include <cstdint>
++
++// Optional entry returned by the registered 2RadeonNR Vulkan plugin.
++struct TwoRadeonNrVkPresentInfo {
++    uint32_t size;
++    VkPhysicalDevice physical;
++    VkDevice device;
++    PFN_vkGetDeviceProcAddr deviceProc;
++    VkQueue queue;
++    uint32_t queueFamily;
++    VkSwapchainKHR swapchain;
++    VkFormat format;
++    VkColorSpaceKHR colorSpace;
++    VkExtent2D extent;
++    void* window;
++    const VkPresentInfoKHR* present;
++    bool captureAllowed;
++    VkInstance instance;
++    uint32_t menuAllowed;
++};
++
++struct TwoRadeonNrVkRrImage {
++    VkImageView view;
++    VkExtent2D size;
++    VkOffset2D origin;
++};
++
++struct TwoRadeonNrVkRrGuides {
++    uint32_t size;
++    VkInstance instance;
++    VkPhysicalDevice physical;
++    VkDevice device;
++    PFN_vkGetDeviceProcAddr deviceProc;
++    VkCommandBuffer command;
++    uint32_t queueFamily;
++    uintptr_t feature;
++    TwoRadeonNrVkRrImage motion, depth;
++    VkExtent2D renderSize, outputSize, colorSize;
++    float jitterX, jitterY, motionScaleX, motionScaleY;
++    uint32_t ngxFlags;
++    uint32_t reset;
++};
++
++struct TwoRadeonNrVkPresentCallbacks {
++    uint32_t size;
++    VkSemaphore (*capture)(const TwoRadeonNrVkPresentInfo*);
++    void (*result)(VkSwapchainKHR, VkResult);
++    void (*release)(VkDevice, VkSwapchainKHR);
++    // Optional (v2): intercept queue submissions containing tracked ffxDispatch command buffers.
++    bool (*prepareSubmit)(VkDevice device, VkQueue queue, uint32_t cmdCount, const VkCommandBuffer* cmds,
++                          VkSemaphore* outSignalSem, uint64_t* outSignalValue, void** outToken);
++    void (*finishSubmit)(void* token, VkResult result);
++    // Optional (v3): release swapchain image views before the host destroys their images.
++    void (*releaseMenu)(VkDevice device, VkSwapchainKHR swapchain);
++    // Optional (v4): record the NGX Ray Reconstruction guides and accept them on successful evaluation.
++    int (*recordRrGuides)(const TwoRadeonNrVkRrGuides*);
++    void (*finishRrGuides)(VkCommandBuffer command, int capture, bool success);
++    void (*discardRrGuides)(VkCommandBuffer command);
++};
++
++using TwoRadeonNrGetVkPresentCallbacks = const TwoRadeonNrVkPresentCallbacks* (*)();
++
++using CoGpuVkPresentInfo = TwoRadeonNrVkPresentInfo;
++using CoGpuVkPresentCallbacks = TwoRadeonNrVkPresentCallbacks;
++using CoGpuGetVkPresentCallbacks = TwoRadeonNrGetVkPresentCallbacks;
++const CoGpuVkPresentCallbacks* CoGpuPluginCallbacks();
++bool CoGpuRrGuidesAvailable(VkDevice device);
++uint32_t CoGpuRrCommandFamily(VkDevice device, VkCommandBuffer command);
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
+--- a/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
+@@ -15,6 +15,7 @@
+ #include <with_dx12/with_dx12.h>
+ #include "FG/Upscaler_Inputs_Dx11wDx12.h"
+ #include <hudfix/Hudfix_Dx11.h>
++#include <hooks/cogpu_dx11.h>
+ 
+ #include <ankerl/unordered_dense.h>
+ #include <imgui/ImGuiNotify.hpp>
+@@ -28,6 +29,61 @@
+ static thread_local bool _skipInit = false;
+ static NVNGXClients _clients;
+ 
++static uint64_t CoGpuRecordDx11(TwoRadeonNrDx11Record record, ID3D11DeviceContext* context, unsigned handle,
++                               const NVSDK_NGX_Parameter* params, IFeature_Dx11& feature)
++{
++    const auto resource = [&](const char* name) {
++        ID3D11Resource* value = nullptr;
++        if (params->Get(name, &value) != NVSDK_NGX_Result_Success || !value)
++            params->Get(name, reinterpret_cast<void**>(&value));
++        return value;
++    };
++    const auto get = [&](const char* key, unsigned fallback = 0u) {
++        unsigned value{};
++        return params->Get(key, &value) == NVSDK_NGX_Result_Success ? value : fallback;
++    };
++    const auto real = [&](const char* key, float fallback = 0.0f) {
++        float value{};
++        return params->Get(key, &value) == NVSDK_NGX_Result_Success && std::isfinite(value) ? value : fallback;
++    };
++    TwoRadeonNrDx11Guides guides{};
++    guides.size = sizeof(guides);
++    guides.context = context;
++    guides.feature = handle;
++    guides.motion = resource(NVSDK_NGX_Parameter_MotionVectors);
++    if (!guides.motion) guides.motion = resource("DLSSD.MotionVectors");
++    guides.depth = resource(NVSDK_NGX_Parameter_Depth);
++    if (!guides.depth) guides.depth = resource("DLSSD.Depth");
++    auto* color = resource(NVSDK_NGX_Parameter_Color);
++    if (!color) color = resource("DLSSD.Color");
++    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
++    if (!guides.motion || !guides.depth || !color || FAILED(color->QueryInterface(IID_PPV_ARGS(&texture)))) return 0;
++    D3D11_TEXTURE2D_DESC desc{};
++    texture->GetDesc(&desc);
++    guides.allocationWidth = desc.Width;
++    guides.allocationHeight = desc.Height;
++    const auto width = get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, feature.RenderWidth());
++    const auto height = get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, feature.RenderHeight());
++    guides.renderWidth = std::min(width ? width : desc.Width, desc.Width);
++    guides.renderHeight = std::min(height ? height : desc.Height, desc.Height);
++    const auto motionW = feature.LowResMV() ? guides.renderWidth : feature.DisplayWidth();
++    const auto motionH = feature.LowResMV() ? guides.renderHeight : feature.DisplayHeight();
++    guides.motionRect = {get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X),
++                         get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y), motionW, motionH};
++    guides.depthRect = {get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),
++                        get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y), guides.renderWidth, guides.renderHeight};
++    if (feature.IsHdr()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
++    if (feature.LowResMV()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++    if (feature.DepthInverted()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
++    if (feature.AutoExposure()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++    guides.reset = get(NVSDK_NGX_Parameter_Reset);
++    guides.jitterX = real(NVSDK_NGX_Parameter_Jitter_Offset_X);
++    guides.jitterY = real(NVSDK_NGX_Parameter_Jitter_Offset_Y);
++    guides.motionScaleX = real(NVSDK_NGX_Parameter_MV_Scale_X, 1.0f);
++    guides.motionScaleY = real(NVSDK_NGX_Parameter_MV_Scale_Y, 1.0f);
++    return record(&guides);
++}
++
+ class ScopedInitDx11
+ {
+   private:
+@@ -791,7 +847,11 @@
+     if (suppressDx11HudfixTracking)
+         Hudfix_Dx11::SetSkipStatus(true);
+ 
++    const auto record = CoGpuDx11Callback<TwoRadeonNrDx11Record>("TwoRadeonNrDx11RecordGuides");
++    const auto finish = record ? CoGpuDx11Callback<TwoRadeonNrDx11Finish>("TwoRadeonNrDx11FinishGuides") : nullptr;
++    const uint64_t capture = finish ? CoGpuRecordDx11(record, InDevCtx, handleId, InParameters, *deviceContext) : 0;
+     auto upscaleResult = deviceContext->Evaluate(InDevCtx, InParameters);
++    if (capture) finish(capture, upscaleResult);
+     activeContext->lastEvalFrame = state.frameCount;
+ 
+     if (upscaleResult)
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+--- a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+@@ -17,6 +17,8 @@
+ #include <ankerl/unordered_dense.h>
+ #include <imgui/ImGuiNotify.hpp>
+ #include <misc/IdentifyGpu.h>
++#include <hooks/Vulkan_Hooks.h>
++#include <hooks/cogpu_vk_present.h>
+ 
+ VkInstance vkInstance;
+ VkPhysicalDevice vkPD;
+@@ -30,6 +32,84 @@
+ static bool shutdown = false;
+ static thread_local bool _skipInit = false;
+ static NVNGXClients _clients;
++
++static const NVSDK_NGX_ImageViewInfo_VK* CoGpuRrImage(const NVSDK_NGX_Parameter* params,
++                                                     const char* key, const char* alias)
++{
++    for (const char* name : {key, alias})
++    {
++        void* value = nullptr;
++        if (params->Get(name, &value) != NVSDK_NGX_Result_Success || !value)
++            continue;
++        const auto* resource = static_cast<const NVSDK_NGX_Resource_VK*>(value);
++        if (resource->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW && resource->Resource.ImageViewInfo.Image &&
++            resource->Resource.ImageViewInfo.ImageView)
++            return &resource->Resource.ImageViewInfo;
++    }
++    return nullptr;
++}
++
++static int CoGpuRecordRr(const CoGpuVkPresentCallbacks& callbacks, VkCommandBuffer command, unsigned handle,
++                        const NVSDK_NGX_Parameter* params, IFeature_Vk& feature)
++{
++    const auto* motion = CoGpuRrImage(params, "MotionVectors", "DLSSD.MotionVectors");
++    const auto* depth = CoGpuRrImage(params, "Depth", "DLSSD.Depth");
++    const auto* color = CoGpuRrImage(params, "Color", "DLSSD.Color");
++    const auto* output = CoGpuRrImage(params, "Output", "DLSSD.Output");
++    if (!motion || !depth || !color || !output)
++        return -1;
++    if (motion->SubresourceRange.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
++        (depth->SubresourceRange.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT &&
++         depth->SubresourceRange.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT))
++        return -1;
++
++    const auto get = [&](const char* key, unsigned fallback = 0u) {
++        unsigned value{};
++        return params->Get(key, &value) == NVSDK_NGX_Result_Success ? value : fallback;
++    };
++    const auto getFloat = [&](const char* key, float fallback) {
++        float value{};
++        return params->Get(key, &value) == NVSDK_NGX_Result_Success && std::isfinite(value) ? value : fallback;
++    };
++    const auto size = [&](const char* key, unsigned active, unsigned limit) {
++        const auto value = get(key, active);
++        return std::min(value ? value : limit, limit);
++    };
++    const auto origin = [&](const char* x, const char* y) {
++        return VkOffset2D{static_cast<int32_t>(get(x)), static_cast<int32_t>(get(y))};
++    };
++    TwoRadeonNrVkRrGuides guides{};
++    guides.size = sizeof(guides);
++    guides.instance = vkInstance;
++    guides.physical = vkPD;
++    guides.device = vkDevice;
++    guides.deviceProc = VulkanHooks::GetDeviceProcAddr;
++    guides.command = command;
++    guides.queueFamily = CoGpuRrCommandFamily(vkDevice, command);
++    if (guides.queueFamily == VK_QUEUE_FAMILY_IGNORED) return -1;
++    guides.feature = handle;
++    guides.colorSize = {color->Width, color->Height};
++    guides.renderSize = {size(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, feature.RenderWidth(), color->Width),
++                         size(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, feature.RenderHeight(), color->Height)};
++    guides.outputSize = {std::min(feature.DisplayWidth() ? feature.DisplayWidth() : output->Width, output->Width),
++                         std::min(feature.DisplayHeight() ? feature.DisplayHeight() : output->Height, output->Height)};
++    guides.motion = {motion->ImageView, {motion->Width, motion->Height},
++        origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y)};
++    guides.depth = {depth->ImageView, {depth->Width, depth->Height},
++        origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y)};
++    guides.jitterX = getFloat(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.0f);
++    guides.jitterY = getFloat(NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.0f);
++    guides.motionScaleX = getFloat(NVSDK_NGX_Parameter_MV_Scale_X, 1.0f);
++    guides.motionScaleY = getFloat(NVSDK_NGX_Parameter_MV_Scale_Y, 1.0f);
++    if (guides.motionScaleX == 0.0f) guides.motionScaleX = 1.0f;
++    if (guides.motionScaleY == 0.0f) guides.motionScaleY = 1.0f;
++    if (feature.IsHdr()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
++    if (feature.LowResMV()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++    if (feature.DepthInverted()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
++    if (feature.AutoExposure()) guides.ngxFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++    guides.reset = get(NVSDK_NGX_Parameter_Reset);
++    return callbacks.recordRrGuides(&guides);
++}
+ 
+ class ScopedInitVk
+ {
+@@ -1116,7 +1196,18 @@
+     NVSDK_NGX_Resource_VK* output = nullptr;
+     InParameters->Get(NVSDK_NGX_Parameter_Output, (void**) &output);
+ 
++    const bool rayReconstruction = state.rrHandles.contains(handleId);
++    const CoGpuVkPresentCallbacks* callbacks = nullptr;
++    int rrCapture = -1;
++    if (rayReconstruction && CoGpuRrGuidesAvailable(vkDevice))
++    {
++        callbacks = CoGpuPluginCallbacks();
++        if (callbacks && callbacks->size >= sizeof(*callbacks) && callbacks->recordRrGuides && callbacks->finishRrGuides)
++            rrCapture = CoGpuRecordRr(*callbacks, InCmdList, handleId, InParameters, *deviceContext);
++    }
+     auto upscaleResult = deviceContext->Evaluate(InCmdList, InParameters);
++    if (rrCapture >= 0)
++        callbacks->finishRrGuides(InCmdList, rrCapture, upscaleResult);
+ 
+     if (upscaleResult)
+     {
+@@ -1126,7 +1217,6 @@
+     else
+         ImGui::InsertNotification({ ImGuiToastType::Error, 10000, "Upscaler failed to run!" });
+ 
+-    const bool rayReconstruction = state.rrHandles.contains(handleId);
+     const auto configuredBackend =
+         rayReconstruction ? Nvngx_RR::Backend(API::Vulkan) : Config::Instance()->VulkanUpscaler.value_or_default();
+ 
+diff --git a/OptiScaler/menu/menu_common.cpp b/OptiScaler/menu/menu_common.cpp
+--- a/OptiScaler/menu/menu_common.cpp
++++ b/OptiScaler/menu/menu_common.cpp
+@@ -4367,7 +4367,7 @@
+             // Display the active preset right next to the combo box instead of using a table
+             // The active preset can be left over from another module, so a custom one checks its own hook
+             ImGui::SameLine();
+-            if (customUpscaler != nullptr && !FSR4Presets::IsModuleHooked(customUpscaler->module.dll))
++            if (customUpscaler != nullptr && !FSR4Presets::IsModuleHooked(customUpscaler->settingsModule))
+                 ImGui::TextDisabled("(Failed to hook)");
+             else if (state.currentFsr4Preset.has_value())
+                 ImGui::TextDisabled("(Active: %d)", state.currentFsr4Preset.value());
+@@ -4379,7 +4379,7 @@
+             // FSR 4 Models of the module running the selected upscaler, only listed when the GPU can run more than one
+             HMODULE upscalerModule = nullptr;
+             if (customUpscaler != nullptr)
+-                upscalerModule = customUpscaler->module.dll;
++                upscalerModule = customUpscaler->settingsModule;
+             else if (auto versions = GetFfxVersionList(currentBackend, state.api);
+                      versions != nullptr && config->FfxUpscalerIndex.value_or_default() >= 0 &&
+                      config->FfxUpscalerIndex.value_or_default() < versions->ids.size())
+diff --git a/OptiScaler/menu/menu_overlay_vk.cpp b/OptiScaler/menu/menu_overlay_vk.cpp
+--- a/OptiScaler/menu/menu_overlay_vk.cpp
++++ b/OptiScaler/menu/menu_overlay_vk.cpp
+@@ -27,7 +27,12 @@
+ static std::mutex _vkCleanMutex;
+ 
+ // Family of every queue, games can present from queues the menu can't submit to
+-static std::unordered_map<VkQueue, uint32_t> _queueFamilies;
++struct QueueOwner
++{
++    VkDevice device;
++    uint32_t family;
++};
++static std::unordered_map<VkQueue, QueueOwner> _queueFamilies;
+ static std::mutex _queueFamiliesMutex;
+ 
+ // imgui stuff
+@@ -670,6 +675,9 @@
+ {
+     if (device != VK_NULL_HANDLE && device == _ImVulkan_Info.Device)
+         DestroyVulkanObjects(false);
++
++    std::scoped_lock lock(_queueFamiliesMutex);
++    std::erase_if(_queueFamilies, [device](const auto& entry) { return entry.second.device == device; });
+ }
+ 
+ void MenuOverlayVk::DeviceCreated(VkDevice device, const VkDeviceCreateInfo* pCreateInfo)
+@@ -680,17 +688,42 @@
+     {
+         auto& info = pCreateInfo->pQueueCreateInfos[i];
+ 
+-        // Queues with flags need vkGetDeviceQueue2, not presented from in practice
+-        if (info.flags != 0)
++        const auto getQueue2 = info.flags ? reinterpret_cast<PFN_vkGetDeviceQueue2>(
++            vkGetDeviceProcAddr(device, "vkGetDeviceQueue2")) : nullptr;
++        if (info.flags && !getQueue2)
+             continue;
+ 
+         for (uint32_t index = 0; index < info.queueCount; index++)
+         {
+             VkQueue queue = VK_NULL_HANDLE;
+-            vkGetDeviceQueue(device, info.queueFamilyIndex, index, &queue);
+-            _queueFamilies[queue] = info.queueFamilyIndex;
+-        }
+-    }
++            if (getQueue2)
++            {
++                const VkDeviceQueueInfo2 queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, nullptr, info.flags,
++                                                   info.queueFamilyIndex, index};
++                getQueue2(device, &queueInfo, &queue);
++            }
++            else
++            {
++                vkGetDeviceQueue(device, info.queueFamilyIndex, index, &queue);
++            }
++            if (queue)
++                _queueFamilies.insert_or_assign(queue, QueueOwner{device, info.queueFamilyIndex});
++        }
++    }
++}
++
++uint32_t MenuOverlayVk::QueueFamilyFor(VkQueue queue)
++{
++    std::scoped_lock lock(_queueFamiliesMutex);
++    const auto it = _queueFamilies.find(queue);
++    return it == _queueFamilies.end() ? VK_QUEUE_FAMILY_IGNORED : it->second.family;
++}
++
++VkDevice MenuOverlayVk::QueueDeviceFor(VkQueue queue)
++{
++    std::scoped_lock lock(_queueFamiliesMutex);
++    const auto it = _queueFamilies.find(queue);
++    return it == _queueFamilies.end() ? VK_NULL_HANDLE : it->second.device;
+ }
+ 
+ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
+@@ -728,7 +761,8 @@
+         {
+             std::lock_guard lock(_queueFamiliesMutex);
+             if (auto it = _queueFamilies.find(queue);
+-                it != _queueFamilies.end() && it->second == _ImVulkan_Info.QueueFamily)
++                it != _queueFamilies.end() && it->second.device == _ImVulkan_Info.Device &&
++                it->second.family == _ImVulkan_Info.QueueFamily)
+             {
+                 menuQueue = queue;
+             }
+diff --git a/OptiScaler/menu/menu_overlay_vk.h b/OptiScaler/menu/menu_overlay_vk.h
+--- a/OptiScaler/menu/menu_overlay_vk.h
++++ b/OptiScaler/menu/menu_overlay_vk.h
+@@ -10,6 +10,8 @@
+                      VkSwapchainKHR* pSwapchain);
+ void DeviceCreated(VkDevice device, const VkDeviceCreateInfo* pCreateInfo);
+ bool QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo);
++uint32_t QueueFamilyFor(VkQueue queue);
++VkDevice QueueDeviceFor(VkQueue queue);
+ // With a swapchain, only when the menu is still on it
+ void DestroyVulkanObjects(bool shutdown, VkDevice device = VK_NULL_HANDLE, VkSwapchainKHR swapchain = VK_NULL_HANDLE);
+ 
+diff --git a/OptiScaler/proxies/FfxApi_Proxy.h b/OptiScaler/proxies/FfxApi_Proxy.h
+--- a/OptiScaler/proxies/FfxApi_Proxy.h
++++ b/OptiScaler/proxies/FfxApi_Proxy.h
+@@ -62,6 +62,7 @@
+     std::string name;
+     FfxModule module;
+     State::FfxVersionList versions;
++    HMODULE settingsModule = nullptr;
+ };
+ 
+ class FfxApiProxy
+@@ -2547,14 +2548,23 @@
+             module.filePath = exports.path.wstring();
+             module.vkBackendV2 = !exports.IsLegacyFfxVk();
+ 
+-            // FSR4 presets and models are patched in the dll, a plugin has neither
+-            if (module.dll != nullptr)
+-            {
+-                FSR4Presets::Hook(module.dll);
+-                FSR4Models::Hook(module.dll);
+-            }
+-
+             GetMethods(module, exports);
++            auto& settingsModule = it->second.settingsModule;
++            settingsModule = module.dll;
++            if (exports.getProc != nullptr && kind == CustomProviders::Kind::FfxVk)
++            {
++                // A registered provider can forward FFX to a module it owns.
++                // This optional resolver entry must keep the module loaded.
++                using GetBackendModule = HMODULE (*)();
++                if (const auto getBackend = reinterpret_cast<GetBackendModule>(exports("OptiGetFfxBackendModule")))
++                    settingsModule = getBackend();
++            }
++
++            if (settingsModule != nullptr)
++            {
++                FSR4Presets::Hook(settingsModule);
++                FSR4Models::Hook(settingsModule);
++            }
+         }
+ 
+         return module.CreateContext != nullptr && module.Query != nullptr ? &it->second : nullptr;
+diff --git a/OptiScaler/wrapped/wrapped_swapchain.cpp b/OptiScaler/wrapped/wrapped_swapchain.cpp
+--- a/OptiScaler/wrapped/wrapped_swapchain.cpp
++++ b/OptiScaler/wrapped/wrapped_swapchain.cpp
+@@ -1,4 +1,6 @@
+ #include "pch.h"
++#include <hooks/cogpu_dx11.h>
++#include <menu/menu_common.h>
+ #include "wrapped_swapchain.h"
+ 
+ #include <Util.h>
+@@ -346,7 +348,7 @@
+ 
+ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
+                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
+-                            bool isCurrent)
++                            bool isCurrent, DXGI_COLOR_SPACE_TYPE coGpuColorSpace)
+ {
+     if (State::Instance().isShuttingDown)
+     {
+@@ -502,6 +504,11 @@
+         // Tick features to let them know if they're frozen
+         auto currentFg = State::Instance().currentFG;
+         UpscalerInstances::TickFrozenCheck(currentFg != nullptr ? currentFg->GetInterpolatedFrameCount() : 1);
++
++        if (isD3D11 && isCurrent)
++            if (auto capture = CoGpuDx11Callback<TwoRadeonNrDx11Present>("TwoRadeonNrDx11BeforePresent"))
++                capture(pSwapChain, hWnd, coGpuColorSpace, !MenuCommon::IsVisible() &&
++                        (fg == nullptr || !fg->IsActive() || fg->IsPaused()));
+ 
+         // Draw overlay
+         MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
+@@ -539,6 +546,10 @@
+         presentResult = pSwapChain->Present(SyncInterval, Flags);
+     else
+         presentResult = ((IDXGISwapChain1*) pSwapChain)->Present1(SyncInterval, Flags, pPresentParameters);
++
++    if (willPresent && isD3D11 && isCurrent)
++        if (auto presented = CoGpuDx11Callback<TwoRadeonNrDx11AfterPresent>("TwoRadeonNrDx11PresentResult"))
++            presented(pSwapChain, presentResult);
+ 
+     DeferredRelease::Process();
+ 
+@@ -687,7 +698,11 @@
+     LOG_INFO("{} created, real: {:X}, refCount: {}", _id, (UINT64) real, refCount);
+ }
+ 
+-WrappedIDXGISwapChain4::~WrappedIDXGISwapChain4() {}
++WrappedIDXGISwapChain4::~WrappedIDXGISwapChain4()
++{
++    if (auto detach = CoGpuDx11Callback<TwoRadeonNrDx11Detach>("TwoRadeonNrDx11ReleaseSwapchain"))
++        detach(_real);
++}
+ 
+ //
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::QueryInterface(REFIID riid, void** ppvObject)
+@@ -905,7 +920,8 @@
+     if ((Flags & DXGI_PRESENT_TEST) == 0)
+     {
+         auto isCurrent = IsCurrentSwapchain(this) || State::Instance().currentSwapchain == nullptr;
+-        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, isCurrent);
++        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, isCurrent,
++                              _coGpuColorSpace.load(std::memory_order_relaxed));
+ 
+         // When Reflex can't be used to limit, sleep in present
+         // DXVK's DXGI presents through Vulkan where the limiter already sleeps
+@@ -1172,7 +1188,8 @@
+     if ((Flags & DXGI_PRESENT_TEST) == 0)
+     {
+         auto isCurrent = IsCurrentSwapchain(this) || State::Instance().currentSwapchain == nullptr;
+-        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, isCurrent);
++        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, isCurrent,
++                              _coGpuColorSpace.load(std::memory_order_relaxed));
+ 
+         // When Reflex can't be used to limit, sleep in present
+         // DXVK's DXGI presents through Vulkan where the limiter already sleeps
+@@ -1270,6 +1287,7 @@
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace)
+ {
+     auto result = _real3->SetColorSpace1(ColorSpace);
++    if (SUCCEEDED(result)) _coGpuColorSpace.store(ColorSpace, std::memory_order_relaxed);
+ 
+     if (SUCCEEDED(result) && IsGameOutput(this, _handle))
+     {
+diff --git a/OptiScaler/wrapped/wrapped_swapchain.h b/OptiScaler/wrapped/wrapped_swapchain.h
+--- a/OptiScaler/wrapped/wrapped_swapchain.h
++++ b/OptiScaler/wrapped/wrapped_swapchain.h
+@@ -13,6 +13,8 @@
+ 
+ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChain4 final : public IDXGISwapChain4
+ {
++    std::atomic<DXGI_COLOR_SPACE_TYPE> _coGpuColorSpace{DXGI_COLOR_SPACE_CUSTOM};
++
+   public:
+     WrappedIDXGISwapChain4(IDXGISwapChain* real, IUnknown* pDevice, HWND hWnd, UINT flags, bool isUWP,
+                            IUnknown* owner = nullptr);

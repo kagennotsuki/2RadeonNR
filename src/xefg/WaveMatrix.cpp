@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 #include "WaveMatrix.h"
 #include "../nr_backend_config.h"
 #include "Log.h"
@@ -158,6 +165,8 @@ namespace
 
 	struct Blob { const uint8_t* data; size_t size; };
 
+	constexpr GUID kTestedAcoLayoutGuid = { 0xad0b462b, 0xdf0e, 0x4599, { 0x9b, 0x53, 0xd2, 0x7c, 0xa1, 0x6c, 0x91, 0x1a } };
+
 	std::atomic<AmdLayout> amdLayout = AmdLayout::None;
 	std::atomic<LinAlgShape> linAlgShape = LinAlgShape::None;
 	std::atomic<WaveMatrix::LinAlgTuning> linAlgTuning = WaveMatrix::LinAlgTuning::Rtx30;
@@ -171,12 +180,14 @@ namespace
 	using CreateRootSignatureFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID,
 		void**);
 
-	CreateComputePipelineStateFn originalCreateComputePipelineState = nullptr;
-	CreateRootSignatureFn originalCreateRootSignature = nullptr;
+	std::atomic<CreateComputePipelineStateFn> originalCreateComputePipelineState{ nullptr };
+	std::atomic<CreateRootSignatureFn> originalCreateRootSignature{ nullptr };
 	std::atomic<HMODULE> xefgModule = nullptr;
 	std::atomic<uint32_t> replacedPipelines = 0;
 	std::atomic<Path> usedPath = Path::None;
 	std::atomic<uint64_t> framePixels = 0;
+	std::recursive_mutex initLock;
+	std::atomic<ID3D12Device*> scopeDevice{ nullptr };
 
 	const char* Name(Path path)
 	{
@@ -184,10 +195,10 @@ namespace
 			: path == Path::DotProduct ? "int8 dot products" : "AMD intrinsics";
 	}
 
-	__declspec(noinline) bool FromXeFG(void* returnAddress)
+	__declspec(noinline) bool FromXeFG(ID3D12Device* device, void* returnAddress)
 	{
 		bool layered = false;
-		if (!CalledFrom(xefgModule, returnAddress, &layered))
+		if (scopeDevice.load(std::memory_order_acquire) != device || !CalledFrom(xefgModule, returnAddress, &layered))
 			return false;
 
 		static std::once_flag logged;
@@ -199,7 +210,7 @@ namespace
 					GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
 						GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(returnAddress), &hook);
 					Log::Info("Wave matrices: XeFG's pipelines reach the dll through {}'s hook",
-						hook ? ModulePath(hook).filename().string() : "another");
+						hook ? XeFG::PathText(ModulePath(hook).filename()) : "another");
 				});
 		}
 
@@ -230,13 +241,14 @@ namespace
 	__declspec(noinline) HRESULT CreateXeFGRootSignature(ID3D12Device* self, UINT nodeMask, const Replacement& r,
 		const void* blob, SIZE_T size, REFIID riid, void** rootSignature)
 	{
-		HRESULT hr = originalCreateRootSignature(self, nodeMask, r.shader, r.size, riid, rootSignature);
+		auto orig = originalCreateRootSignature.load(std::memory_order_acquire);
+		HRESULT hr = orig(self, nodeMask, r.shader, r.size, riid, rootSignature);
 
 		if (SUCCEEDED(hr))
 			return hr;
 
 		Log::Warn("Wave matrices: root signature creation failed ({:X}), using XeFG's", (uint32_t)hr);
-		return originalCreateRootSignature(self, nodeMask, blob, size, riid, rootSignature);
+		return orig(self, nodeMask, blob, size, riid, rootSignature);
 	}
 
 	// The device hooks only tail call the original for everyone else's calls, so hooks behind them see their caller's
@@ -245,17 +257,18 @@ namespace
 	HRESULT STDMETHODCALLTYPE CreateRootSignature(ID3D12Device* self, UINT nodeMask, const void* blob, SIZE_T size,
 		REFIID riid, void** rootSignature)
 	{
-		if (auto r = Find(blob, size); r && r->path == Path::AmdIntrinsics && FromXeFG(_ReturnAddress()))
+		if (auto r = Find(blob, size); r && r->path == Path::AmdIntrinsics && FromXeFG(self, _ReturnAddress()))
 			return CreateXeFGRootSignature(self, nodeMask, *r, blob, size, riid, rootSignature);
 
-		return originalCreateRootSignature(self, nodeMask, blob, size, riid, rootSignature);
+		return originalCreateRootSignature.load(std::memory_order_acquire)(self, nodeMask, blob, size, riid, rootSignature);
 	}
 
 	// The network port learns XeFG's pipelines by their own bytecode
 	HRESULT Created(HRESULT hr, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
 	{
 		if (SUCCEEDED(hr) && pipelineState && *pipelineState && riid == __uuidof(ID3D12PipelineState))
-			NetworkPort::OnPipeline(static_cast<ID3D12PipelineState*>(*pipelineState), desc->CS.pShaderBytecode,
+			NetworkPort::OnPipeline(static_cast<ID3D12PipelineState*>(*pipelineState), desc->pRootSignature,
+				desc->CS.pShaderBytecode,
 				desc->CS.BytecodeLength);
 		return hr;
 	}
@@ -263,6 +276,7 @@ namespace
 	__declspec(noinline) HRESULT CreateXeFGPipeline(ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
 		REFIID riid, void** pipelineState)
 	{
+		auto orig = originalCreateComputePipelineState.load(std::memory_order_acquire);
 		const auto always = NetworkPort::Replacement(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
 
 		if (!always.empty())
@@ -270,7 +284,7 @@ namespace
 			auto replaced = *desc;
 			replaced.CS = { always.data(), always.size() };
 			replaced.CachedPSO = {};
-			HRESULT hr = originalCreateComputePipelineState(self, &replaced, riid, pipelineState);
+			HRESULT hr = orig(self, &replaced, riid, pipelineState);
 
 			if (SUCCEEDED(hr))
 				return Created(hr, desc, riid, pipelineState);
@@ -283,7 +297,7 @@ namespace
 			auto replaced = *desc;
 			replaced.CS = { r->shader, r->size };
 			replaced.CachedPSO = {};
-			HRESULT hr = originalCreateComputePipelineState(self, &replaced, riid, pipelineState);
+			HRESULT hr = orig(self, &replaced, riid, pipelineState);
 
 			if (SUCCEEDED(hr))
 			{
@@ -297,16 +311,16 @@ namespace
 				(uint32_t)hr);
 		}
 
-		return Created(originalCreateComputePipelineState(self, desc, riid, pipelineState), desc, riid, pipelineState);
+		return Created(orig(self, desc, riid, pipelineState), desc, riid, pipelineState);
 	}
 
 	HRESULT STDMETHODCALLTYPE CreateComputePipelineState(ID3D12Device* self,
 		const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipelineState)
 	{
-		if (desc && FromXeFG(_ReturnAddress()))
+		if (desc && FromXeFG(self, _ReturnAddress()))
 			return CreateXeFGPipeline(self, desc, riid, pipelineState);
 
-		return originalCreateComputePipelineState(self, desc, riid, pipelineState);
+		return originalCreateComputePipelineState.load(std::memory_order_acquire)(self, desc, riid, pipelineState);
 	}
 
 	// AMD's driver extension factory of device, null on any other GPU or driver
@@ -638,6 +652,7 @@ namespace
 		if (found != AmdLayout::None)
 		{
 			amdLayout = found;
+			device->SetPrivateData(kTestedAcoLayoutGuid, sizeof(found), &found);
 			Log::Info("Wave matrices: AMD intrinsics layout {}", LayoutName(found));
 			return true;
 		}
@@ -826,34 +841,69 @@ namespace
 		return found;
 	}
 
-	template <class T> void Patch(void** vtable, size_t slot, void* hook, T& original)
+	template <class T> void Patch(void** vtable, size_t slot, void* hook, std::atomic<T>& original)
 	{
-		DWORD protection;
-		VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &protection);
-		original = reinterpret_cast<T>(vtable[slot]);
-		vtable[slot] = hook;
-		VirtualProtect(&vtable[slot], sizeof(void*), protection, &protection);
+		DWORD protection = 0;
+		if (!VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &protection))
+		{
+			Log::Warn("Wave matrices: VirtualProtect failed on device vtable slot {} (err={})", slot, GetLastError());
+			return;
+		}
+		original.store(reinterpret_cast<T>(vtable[slot]), std::memory_order_release);
+		InterlockedExchangePointer(&vtable[slot], hook);
+		DWORD ignored = 0;
+		VirtualProtect(&vtable[slot], sizeof(void*), protection, &ignored);
 	}
 } // namespace
 
 WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 {
-	static const Support support = [device]
+	if (!device)
+		return {};
+	std::scoped_lock guard(initLock);
+	// Keep the original function pointers tied to their device class. Never patch the same slots twice.
+	static void** hookedTable = nullptr;
+	auto vtable = *reinterpret_cast<void***>(device);
+	xefgModule = XeFG::Module();
+	if (!xefgModule || (hookedTable && hookedTable != vtable))
+		return {};
+	if (!hookedTable)
+	{
+		PinThisModule();
+		Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
+			originalCreateRootSignature);
+		Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
+			originalCreateComputePipelineState);
+		hookedTable = vtable;
+	}
+	if (!originalCreateComputePipelineState || !originalCreateRootSignature)
+		return {};
+
+	// Intrinsics are enabled per device. Keep our layout and tuning with the upstream support record.
+	struct DeviceSupport
+	{
+		Support support;
+		AmdLayout layout;
+		LinAlgShape shape;
+		LinAlgTuning tuning;
+	};
+	static_assert(std::is_trivially_copyable_v<DeviceSupport>);
+	DeviceSupport cached{};
+	UINT size = sizeof(cached);
+	if (SUCCEEDED(device->GetPrivateData(PrivateDataId(2), &size, &cached)) && size == sizeof(cached))
+	{
+		amdLayout = cached.layout;
+		linAlgShape = cached.shape;
+		linAlgTuning = cached.tuning;
+		dotWaveSize = cached.support.dots.subgroupSize;
+		return cached.support;
+	}
+
+	amdLayout = AmdLayout::None;
+	linAlgShape = LinAlgShape::None;
+	linAlgTuning = LinAlgTuning::Rtx30;
+	const Support support = [device]
 		{
-			xefgModule = GetModuleHandleW(XeFG::Library().path.c_str());
-
-			if (!xefgModule)
-				return Support{};
-
-			// Without wave matrices too: the network port learns XeFG's pipelines here and the flow upsample is replaced
-			// ponytail: patches the shared vtable of the game's device class for good, everyone else passes through
-			auto vtable = *reinterpret_cast<void***>(device);
-			PinThisModule();
-			Patch(vtable, SlotCreateRootSignature, reinterpret_cast<void*>(&CreateRootSignature),
-				originalCreateRootSignature);
-			Patch(vtable, SlotCreateComputePipelineState, reinterpret_cast<void*>(&CreateComputePipelineState),
-				originalCreateComputePipelineState);
-
 			const auto dots = CheckDotProducts(device);
 			dotWaveSize = dots.subgroupSize;
 
@@ -889,12 +939,24 @@ WaveMatrix::Support WaveMatrix::Prepare(ID3D12Device* device)
 			return found;
 		}();
 
+	cached = { support, amdLayout.load(), linAlgShape.load(), linAlgTuning.load() };
+	device->SetPrivateData(PrivateDataId(2), sizeof(cached), &cached);
 	return support;
 }
 
 WaveMatrix::AmdLayout WaveMatrix::Layout()
 {
 	return amdLayout;
+}
+
+bool WaveMatrix::TestedAcoLayout(ID3D12Device* device, AmdLayout expected)
+{
+	if (!device || expected == AmdLayout::None || Layout() != expected)
+		return false;
+	AmdLayout recorded = AmdLayout::None;
+	UINT bytes = sizeof(recorded);
+	return SUCCEEDED(device->GetPrivateData(kTestedAcoLayoutGuid, &bytes, &recorded)) &&
+		bytes == sizeof(recorded) && recorded == expected;
 }
 
 WaveMatrix::LinAlgShape WaveMatrix::LinAlg()
@@ -912,6 +974,13 @@ uint32_t WaveMatrix::DotWaveSize()
 	return dotWaveSize;
 }
 
+bool WaveMatrix::IsRdna4(ID3D12Device* device)
+{
+	// Build 35: Navi 48 and 44. Use the worker's physical PCI IDs, not a spoofed DXGI description.
+	const uint32_t ids = KernelPciIds(device->GetAdapterLuid()), id = ids & 0xFFFF;
+	return ids >> 16 == 0x1002 && ((id >= 0x7550 && id <= 0x755F) || (id >= 0x7590 && id <= 0x759F));
+}
+
 bool WaveMatrix::HasAmdExtension(ID3D12Device* device)
 {
 	return AmdFactory(device) != nullptr;
@@ -923,4 +992,22 @@ void WaveMatrix::Use(Path path, uint32_t width, uint32_t height)
 
 	if (usedPath.exchange(path) != path)
 		Log::Info("Wave matrices: {} for XeFG's next pipelines", path == Path::None ? "off" : Name(path));
+}
+
+WaveMatrix::Scope::Scope(ID3D12Device* device, Path path, uint32_t width, uint32_t height)
+	: guard(initLock), previousDevice(scopeDevice.load()), previousPath(usedPath.load()), previousPixels(framePixels.load())
+{
+	Use(path, width, height);
+	scopeDevice.store(device, std::memory_order_release);
+}
+
+WaveMatrix::Scope::~Scope()
+{
+	scopeDevice.store(nullptr, std::memory_order_release);
+	if (previousDevice)
+	{
+		usedPath = previousPath;
+		framePixels = previousPixels;
+		scopeDevice.store(previousDevice, std::memory_order_release);
+	}
 }

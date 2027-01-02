@@ -47,11 +47,14 @@ $cppSrcs = @(
     (Join-Path $src 'dx11\imgui_impl_dx11.cpp'),
     (Join-Path $src 'ngx_f18_backend.cpp'),
     (Join-Path $src 'ngx_nvidia_backend.cpp'),
+    (Join-Path $src 'f5_engine\f5_engine_adapter.cpp'),
     (Join-Path $src 'camera_filters\auto_exposure.cpp'),
     (Join-Path $src 'camera_filters\cfx_state.cpp'),
     (Join-Path $src 'camera_filters\d3d12_worker_filter.cpp'),
+    (Join-Path $src 'camera_filters\game_hdr.cpp'),
     (Join-Path $src 'camera_filters\histogram.cpp'),
     (Join-Path $src 'camera_filters\i18n.cpp'),
+    (Join-Path $src 'camera_filters\json_lite.cpp'),
     (Join-Path $src 'camera_filters\luminance_readback.cpp'),
     (Join-Path $src 'camera_filters\lut.cpp'),
     (Join-Path $src 'camera_filters\perf_stats.cpp'),
@@ -74,21 +77,24 @@ $cppSrcs = @(
 ) | ForEach-Object { "`"$_`"" }
 
 $cl = @(
-    'cl /nologo /LD /O2 /Ob2 /MT /GR /EHsc /std:c++20 /utf-8',
+    'cl /MP4 /nologo /LD /O2 /Ob2 /MT /GR /EHsc /std:c++20 /utf-8',
     '/DWIN32 /D_WINDOWS /DNDEBUG /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN',
     '/DTWO_RADEON_NR_VULKAN_WORKER /Dffx_on_core_EXPORTS /DCMAKE_INTDIR="Release" /DIMGUI_IMPL_VULKAN_NO_PROTOTYPES',
     ($incs -join ' '),
     ($cSrcs -join ' '),
     ($cppSrcs -join ' '),
+    "`"$Out\profile.obj`"",
     "/Fo`"$Out\\`" /Fd`"$Out\vc.pdb`"",
     '/link',
+    "`"$Out\NativeAco.res`"",
     "/IMPLIB:`"$Out\2radeonnr_vulkan_worker.lib`"",
     "/OUT:`"$Out\2radeonnr_vulkan_worker.dll`"",
     '/MACHINE:x64 d3d12.lib dxgi.lib dxguid.lib dxcore.lib dcomp.lib d3d11.lib d3dcompiler.lib psapi.lib',
     'kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib'
 ) -join ' '
 
-$cmd = "`"$vcvars`" >nul 2>&1 && cd /d `"$src`" && $cl"
+$prof = Join-Path $src 'camera_filters\profile.cpp'
+$cmd = "`"$vcvars`" >nul 2>&1 && cd /d `"$src`" && rc.exe /nologo /I xefg /fo `"$Out\NativeAco.res`" xefg\NativeAco.rc && cl /nologo /c /O2 /MT /EHsc /std:c++20 /Zc:char8_t- /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DNDEBUG `"$prof`" /Fo`"$Out\profile.obj`" && $cl"
 & cmd.exe /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "compile failed exit=$LASTEXITCODE" }
 $dll = Join-Path $Out '2radeonnr_vulkan_worker.dll'

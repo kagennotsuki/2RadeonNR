@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 // XeFG frame interpolation called directly, without XeFG's proxy swap chain.
 //
 // libxess_fg.dll only exports the xefgSwapChain* API, but internally the swap chain drives a lower level, unexported
@@ -11,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 // Same values as xefg_swapchain_result_t: 0 = success, > 0 warning, < 0 error
 using xefgd_result_t = int32_t;
@@ -137,6 +145,13 @@ static_assert(sizeof(xefgd_exec_params_t) == 608);
 
 namespace XeFG
 {
+	// Logging a path with string() can throw when the system code page cannot represent it.
+	inline std::string PathText(const std::filesystem::path& path)
+	{
+		const auto text = path.u8string();
+		return { text.begin(), text.end() };
+	}
+
 	enum class LoadState
 	{
 		NotTried,

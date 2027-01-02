@@ -1,0 +1,59 @@
+diff --git a/OptiScaler/misc/CustomProviders.h b/OptiScaler/misc/CustomProviders.h
+--- a/OptiScaler/misc/CustomProviders.h
++++ b/OptiScaler/misc/CustomProviders.h
+@@ -286,6 +286,7 @@ inline std::vector<Upscaler> Upscalers(const std::string& name, API api)
+         add(Upscaler::FFX, Kind::FfxVk, "ffxCreateContext");
+         add(Upscaler::FFX_on12, Kind::Ffx);
+         add(Upscaler::DLSS, Kind::Dlss, vkDlss);
++        add(Upscaler::DLSS_on12, Kind::Dlss, dx12Dlss);
+     }
+     else
+     {
+diff --git a/OptiScaler/upscalers/FeatureProvider_Vk.cpp b/OptiScaler/upscalers/FeatureProvider_Vk.cpp
+--- a/OptiScaler/upscalers/FeatureProvider_Vk.cpp
++++ b/OptiScaler/upscalers/FeatureProvider_Vk.cpp
+@@ -69,9 +69,9 @@ bool FeatureProvider_Vk::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_
+         }
+ 
+     case Upscaler::DLSS_on12:
+-        if (primaryGpu.dlssCapable && state.NVNGX_DLSS_Path.has_value())
++        if (!custom.empty() || (primaryGpu.dlssCapable && state.NVNGX_DLSS_Path.has_value()))
+         {
+-            *feature = std::make_unique<DLSSFeatureVkOnDx12>(handleId, parameters);
++            *feature = std::make_unique<DLSSFeatureVkOnDx12>(handleId, parameters, custom);
+             break;
+         }
+         else
+diff --git a/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.h b/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.h
+--- a/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.h
++++ b/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.h
+@@ -1,10 +1,12 @@
+ #pragma once
+ #include <upscalers/IFeature_VkwDx12.h>
++#include <string>
+ 
+ class DLSSFeatureVkOnDx12 : public IFeature_VkwDx12
+ {
+   public:
+     Upscaler GetUpscalerType() const final { return Upscaler::DLSS_on12; }
+ 
+-    DLSSFeatureVkOnDx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters);
++    DLSSFeatureVkOnDx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters,
++                        const std::string& customUpscaler = "");
+ };
+diff --git a/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.cpp b/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.cpp
+--- a/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.cpp
++++ b/OptiScaler/upscalers/dlss/DLSSFeature_VkOnDx12.cpp
+@@ -3,9 +3,10 @@
+ #include "DLSSFeature_VkOnDx12.h"
+ #include <upscalers/dlss/DLSSFeature_Dx12.h>
+ 
+-DLSSFeatureVkOnDx12::DLSSFeatureVkOnDx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters)
++DLSSFeatureVkOnDx12::DLSSFeatureVkOnDx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters,
++                                         const std::string& customUpscaler)
+     : IFeature_VkwDx12(InHandleId, InParameters), IFeature_Vk(InHandleId, InParameters),
+       IFeature(InHandleId, InParameters)
+ {
+-    dx12Feature = std::make_unique<DLSSFeatureDx12>(InHandleId, InParameters);
++    dx12Feature = std::make_unique<DLSSFeatureDx12>(InHandleId, InParameters, customUpscaler);
+ }

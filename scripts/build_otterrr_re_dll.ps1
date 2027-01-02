@@ -1,7 +1,7 @@
 ﻿# Build standalone non-ASI RE Engine OtterRR provider (nvngx_dlssd.dll) via local MinGW-w64.
 param(
-    [string]$OtterSource = (Join-Path $PSScriptRoot '..\out\otter7-20261220\pr-rdna3-20261222'),
-    [string]$Out = (Join-Path $PSScriptRoot '..\out\re-otterrr-dll'),
+    [string]$OtterSource = (Join-Path $PSScriptRoot '..\out\re-otterrr-dll\upstream213'),
+    [string]$Out = (Join-Path $PSScriptRoot '..\out\re-otterrr-dll\candidate213'),
     [string]$MingwBin = (Join-Path $PSScriptRoot '..\..\工具链\mingw64\bin'),
     [switch]$ApplyPatch,
     [switch]$AllowUnknownBase
@@ -37,18 +37,21 @@ function Invoke-GitCheck([string]$RepoDir, [string[]]$GitArgs) {
     }
 }
 
-$expectedBase = '5680c6a'
-$headShort = ''
-try {
-    $h = (& git -C $OtterSource rev-parse --short HEAD 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $h) { $headShort = $h.Trim() }
-} catch {}
-if ($headShort -and $headShort -ne $expectedBase) {
-    if (-not $AllowUnknownBase) {
-        throw "OtterSource HEAD is '$headShort' (expected baseline '$expectedBase'). Pass -AllowUnknownBase to override."
-    }
-    Write-Warning "OtterSource HEAD is '$headShort' (expected baseline '$expectedBase'); continuing due to -AllowUnknownBase."
+$legacyBase = '5680c6abbf6a43e4b96f675a51104632fc7f3a4f'
+$base213 = '9ac6c5685e8ddb4333dbf5a442056afcc09e0cd6'
+$head = (& git -C $OtterSource rev-parse --verify HEAD 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $head) { throw "Cannot identify OtterRR source HEAD." }
+$head = $head.Trim()
+if ($head -notin @($legacyBase, $base213)) {
+    if (-not $AllowUnknownBase) { throw "Unsupported OtterRR source HEAD '$head'." }
+    Write-Warning "Unverified OtterRR source HEAD '$head'."
 }
+if ($head -eq $base213) {
+    $patchFile = Join-Path $repo 'src\optiscaler_host\re_otterrr_dlssd_213.patch'
+    if (-not (Test-Path -LiteralPath $patchFile -PathType Leaf)) { throw "Missing patch: $patchFile" }
+}
+$rawCapture = Test-Path -LiteralPath (Join-Path $OtterSource 'asi/src/rr_raw_capture.cpp') -PathType Leaf
+if ($head -eq $base213 -and -not $rawCapture) { throw 'Missing OtterRR 2.1.3 raw capture source.' }
 
 $isFullyApplied = Invoke-GitCheck $OtterSource @('apply', '--ignore-whitespace', '--reverse', '--check', $patchFile)
 if (-not $isFullyApplied) {
@@ -73,6 +76,7 @@ if (-not $isFullyApplied) {
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
 $objDir = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'obj')).FullName
 
+$savedPath = $env:PATH
 Push-Location $OtterSource
 try {
     $stamp = 're9'
@@ -111,6 +115,10 @@ try {
         @('gpu/src/weights.cpp', 'gpu_weights.o'),
         @('gpu/src/engine.cpp', 'gpu_engine.o')
     )
+    # v2.1.3 links raw capture with the upstream standalone flags.
+    if ($rawCapture) {
+        $cxxJobs += ,@('asi/src/rr_raw_capture.cpp', 'rr_raw_capture.o')
+    }
     $cJobs = @(
         @("$minhook/src/hook.c", 'mh_hook.o'),
         @("$minhook/src/trampoline.c", 'mh_trampoline.o'),
@@ -118,11 +126,17 @@ try {
         @("$minhook/src/hde/hde64.c", 'mh_hde.o')
     )
 
+    # Preserve the existing MinGW escaped macro quotes under PowerShell 7.3+.
+    $PSNativeCommandArgumentPassing = 'Legacy'
     $env:PATH = "$MingwBin;$env:PATH"
     Write-Host "[1/4] Compiling OtterRR C++/C/RC sources..."
     foreach ($job in $cxxJobs) {
         $o = Join-Path $objDir $job[1]
-        & $gxx @commonCxx -c $job[0] -o $o
+        if ($job[1] -eq 'rr_raw_capture.o') {
+            & $gxx -std=c++20 -O2 -fno-strict-aliasing -DNDEBUG @prefixFlags "-DOPENRR_BUILD_STAMP=\`"$stamp\`"" -Iasi/src "-I$minhook/include" -c $job[0] -o $o
+        } else {
+            & $gxx @commonCxx -c $job[0] -o $o
+        }
         if ($LASTEXITCODE -ne 0) { throw "g++ failed on $($job[0]) ($LASTEXITCODE)" }
     }
     foreach ($job in $cJobs) {
@@ -249,5 +263,6 @@ void rr_vk_use_loader(int yes) {
     Write-Host ("[build-otterrr-re-dll] OK {0} bytes | SHA256={1} -> {2}" -f $item.Length, $hash, $dllOut)
     Write-Host ("  NGX exports: {0} | Static imports: {1}" -f $ngxExports.Count, ($imports -join '; '))
 } finally {
+    $env:PATH = $savedPath
     Pop-Location
 }

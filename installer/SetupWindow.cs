@@ -23,6 +23,8 @@ namespace RadeonInstaller
             Application.SetCompatibleTextRenderingDefault(false);
             if (args.Length == 2 && args[0] == "--verify")
                 return Verification.Run(AppDomain.CurrentDomain.BaseDirectory, args[1]);
+            if (args.Length == 2 && args[0] == "--verify-fast")
+                return Verification.RunFast(AppDomain.CurrentDomain.BaseDirectory, args[1]);
             using (var app = new Mutex(false, @"Local\2RadeonNR.Installer"))
             {
                 bool locked;
@@ -65,13 +67,15 @@ namespace RadeonInstaller
         readonly Label weights = LabelText("");
         readonly Label credits = LabelText(
             "组件来源、作者与仓库：\r\n" +
-            "• 2RadeonNR 与本安装器：kagennotsuki（https://github.com/kagennotsuki/2RadeonNR · PolyForm Noncommercial 1.0.0）\r\n" +
-            "• 跨卡 NR 核心上游：mochizuki0323 / DLSSNR-AMD 0.1.1-alpha-hotfix + TheAutomatic v0.1.1m4（D3D12 直通 / Tiled SRD / 多层叠层）\r\n" +
-            "• 相机滤镜上游：D-PhoebeFOX / CameraFilters v4.1.2（https://github.com/D-PhoebeFOX/CameraFilters）\r\n" +
-            "• XeFG 帧生成加速与发牌器参考：FakeMichau / dlssg-to-xefg（b17/b18/b20/b22）· Coldwood1026 / OptiScalerDp4aUnlock（GPL-3.0）\r\n" +
-            "• N 卡副卡转发器参考：janblade / OptiScaler-F5-DLSSNR-Multipass（离线包不含任何 NVIDIA 专有权重）\r\n" +
-            "• 全路线统一宿主（OptiScaler 10.0.0-dev + OtterRR 2.0.1 含 RDNA3 全档与 RE 引擎非 ASI 独立版）与权重转换工具：RedOtter 2.3.3（TheAutomatic）\r\n" +
-            "• RE 引擎插件加载框架（REFramework）：praydog（旧 OpenNR 0.7.2 底座已弃用）"
+            "• 2RadeonNR 与本安装器：kagennotsuki（https://github.com/kagennotsuki/2RadeonNR · GPL-3.0）\r\n" +
+            "• 跨卡 NR 核心上游：mochizuki0323 / DLSSNR-AMD 0.1.1-alpha-hotfix（MIT）+ TheAutomatic m9/m4 指定修改（特别许可纳入 GPL-3.0）\r\n" +
+            "• 相机滤镜上游：D-PhoebeFOX / CameraFilters v4.1.2（https://github.com/D-PhoebeFOX/CameraFilters · MIT）\r\n" +
+            "• XeFG 帧生成加速与发牌器参考：FakeMichau / dlssg-to-xefg · Coldwood1026 / OptiScalerDp4aUnlock（均 GPL-3.0）\r\n" +
+            "• N 卡副卡转发器参考：janblade / OptiScaler-F5-DLSSNR-Multipass（GPL-3.0；离线包不含 NVIDIA 专有 DLL 与 CC_*.bin）\r\n" +
+            "• 全路线统一宿主（修改版 OptiScaler GPL-3.0 + 独立 OtterRR）与权重工具：RedOtter / TheAutomatic（独立 PolyForm 组件按原许可）\r\n" +
+            "• 许可与无担保：GPL-3.0 组件按 GPLv3 自由使用/修改/分发且不附担保；对应源码见同发布页与 Sources/Licenses 说明\r\n" +
+            "• 来源与防倒卖标注：TheAutomatic 贡献部分官方版本完全免费，作者反对收费倒卖，收费买到请退款（不限制 GPL-3.0 权利）\r\n" +
+            "• RE 引擎插件加载框架（REFramework）：praydog（MIT；旧 OpenNR 0.7.2 底座已弃用）"
         );
         readonly ComboBox gameRoute = Combo("游戏接口");
         readonly ComboBox proxySelect = Combo("代理 DLL");
@@ -83,6 +87,17 @@ namespace RadeonInstaller
         readonly CheckBox optOpenRr = new CheckBox { Text = "安装 OpenRR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
         readonly CheckBox optNr = new CheckBox { Text = "安装 跨卡 NR", Checked = true, AutoSize = true, Margin = new Padding(0, 3, 10, 3) };
         readonly CheckBox optNvBackend = new CheckBox { Text = "同时安装 N 卡副卡后端（实验）", Checked = false, AutoSize = true, Margin = new Padding(0, 3, 0, 3) };
+        readonly Label anRoleLabel = LabelText("双卡分工");
+        readonly ComboBox anRole = Combo("双卡主副卡分工");
+        readonly FlowLayoutPanel anCompatPanel = new FlowLayoutPanel {
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8, 6, 8, 6), Margin = new Padding(0, 4, 0, 4), Visible = false
+        };
+        readonly Label anCompatTitle = new Label { AutoSize = true, Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold), Margin = new Padding(0, 0, 0, 2) };
+        readonly Label anCompatBody = new Label { AutoSize = true, Margin = new Padding(0, 0, 0, 3) };
+        readonly Label anCompatState = new Label { AutoSize = true, ForeColor = Color.FromArgb(70, 70, 70), Margin = new Padding(0, 0, 0, 3) };
+        readonly CheckBox optDisableFakeNvapi = new CheckBox { Text = "本次安装时关闭 FakeNVAPI（写入 UseFakenvapi=false，默认保留原设置）", Checked = false, AutoSize = true, Margin = new Padding(0) };
         readonly TextBox dlssdPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "OpenRR DLSSD 文件" };
         readonly Button browseDlssd = new Button { Text = "选 DLSSD…", AutoSize = true, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(6, 1, 0, 1) };
         readonly TextBox weightPath = new TextBox { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 2), AccessibleName = "权重来源" };
@@ -282,8 +297,12 @@ namespace RadeonInstaller
             choices.Controls.Add(model, 1, nextRow++);
             choices.Controls.Add(LabelText("默认档位"), 0, nextRow);
             choices.Controls.Add(level, 1, nextRow++);
+            choices.Controls.Add(anRoleLabel, 0, nextRow);
+            choices.Controls.Add(anRole, 1, nextRow++);
             choices.Controls.Add(enableNr, 1, nextRow);
             AddRow(details, choices);
+            anCompatPanel.Controls.AddRange(new Control[] { anCompatTitle, anCompatBody, anCompatState, optDisableFakeNvapi });
+            AddRow(details, anCompatPanel);
             AddRow(details, weights);
             AddRow(details, credits);
             var actions = Flow(install, adopt, remove);
@@ -297,7 +316,17 @@ namespace RadeonInstaller
             {
                 int width = Math.Max(180, scroll.ClientSize.Width - scroll.Padding.Horizontal - 18);
                 status.MaximumSize = weights.MaximumSize = credits.MaximumSize = new Size(width, 0);
+                int noticeW = Math.Max(160, width - 20);
+                anCompatTitle.MaximumSize = anCompatBody.MaximumSize = anCompatState.MaximumSize = new Size(noticeW, 0);
             };
+
+            anRole.Items.AddRange(new object[] {
+                "AMD 主卡渲染 + NVIDIA 副卡输出（A+N）",
+                "NVIDIA 主卡渲染 + AMD 副卡输出（N+A）"
+            });
+            anRole.SelectedIndex = 0;
+            anRole.SelectedIndexChanged += (sender, args) => { if (!refreshing) UpdateState(); };
+            optDisableFakeNvapi.CheckedChanged += (sender, args) => { if (!refreshing) UpdateState(); };
 
             gameRoute.Items.AddRange(new object[] {
                 "DX12（常规游戏）",
@@ -452,6 +481,7 @@ namespace RadeonInstaller
             return new InstallOptions {
                 OptiSource = "redotter",
                 OptiPatcher = optPatcher.Checked,
+                DisableFakeNvapi = anCompatPanel.Visible && optDisableFakeNvapi.Checked,
                 OpenRr = !isVulkan && !isDx11 && optOpenRr.Checked,
                 CrossGpuNr = nr,
                 NvidiaBackend = nr && installer.HasNvidiaBackendPayload && optNvBackend.Checked,
@@ -487,6 +517,23 @@ namespace RadeonInstaller
             weightPath.Enabled = browseDll.Enabled = browseWeights.Enabled = model.Enabled = enableNr.Enabled = !busy && installNr;
             nvDllPath.Enabled = browseNvDll.Enabled = !busy && installNr && installer.HasNvidiaBackendPayload && optNvBackend.Checked;
             level.Enabled = model.Enabled && model.SelectedIndex < 2;
+            bool showAnRole = hardware != null && hardware.HasBothAmdAndNvidia;
+            anRoleLabel.Visible = anRole.Visible = showAnRole;
+            anRole.Enabled = !busy && showAnRole;
+            AnGpuRole role = !showAnRole ? AnGpuRole.Unknown
+                : (anRole.SelectedIndex == 0 ? AnGpuRole.AmdRenderNvidiaOutput : AnGpuRole.NvidiaRenderAmdOutput);
+            AnCompatNotice anNotice = AnCompatAdvisor.Evaluate(hardware, role, game, optPatcher.Checked);
+            anCompatPanel.Visible = anNotice.Level != AnCompatLevel.None;
+            if (anCompatPanel.Visible)
+            {
+                bool w3 = anNotice.Level == AnCompatLevel.Witcher3;
+                anCompatPanel.BackColor = w3 ? Color.FromArgb(255, 243, 224) : Color.FromArgb(238, 245, 255);
+                anCompatTitle.ForeColor = w3 ? Color.FromArgb(180, 60, 0) : Color.FromArgb(25, 80, 150);
+                anCompatTitle.Text = anNotice.Title;
+                anCompatBody.Text = anNotice.Body;
+                anCompatState.Text = anNotice.StateLine;
+                optDisableFakeNvapi.Enabled = !busy;
+            }
             adopt.Enabled = !busy && hasGame;
             remove.Enabled = !busy && hasGame && managed.Contains(game.Executable, StringComparer.OrdinalIgnoreCase);
             removeAll.Enabled = !busy && managed.Length > 0;
@@ -653,6 +700,7 @@ namespace RadeonInstaller
                 if (pIdx < 0) { proxySelect.Items.Add(proxyName); pIdx = proxySelect.Items.Count - 1; }
                 proxySelect.SelectedIndex = pIdx;
                 optPatcher.Checked = modeId != null ? (patcherInstalled ?? false) : !game.IsReframework;
+                optDisableFakeNvapi.Checked = false;
                 optNvBackend.Checked = installer.HasNvidiaBackendPayload && (nvInstalled ?? false);
                 if (modeId == "full") { optOpenRr.Checked = !noRrApi; optNr.Checked = true; }
                 else if (modeId == "nr") { optOpenRr.Checked = false; optNr.Checked = true; }
@@ -718,8 +766,8 @@ namespace RadeonInstaller
         async Task UpdateInstaller()
         {
             using (var pick = new OpenFileDialog {
-                Title = "选择一个完整包，或选择一个或多个编号分包",
-                Filter = "全部更新包 (*.zip)|*.zip|编号分包|2RadeonNR-0-*.zip;2RadeonNR-1-*.zip;2RadeonNR-2-*.zip;2RadeonNR-3-*.zip|完整安装包|*Full*.zip",
+                Title = "选择一个增量热更新包、完整包，或一个或多个编号分包",
+                Filter = "全部更新包 (*.zip)|*.zip|增量热更新包|*HotUpdate*.zip|编号分包|2RadeonNR-0-*.zip;2RadeonNR-1-*.zip;2RadeonNR-2-*.zip;2RadeonNR-3-*.zip|完整安装包|*Full*.zip",
                 Multiselect = true, RestoreDirectory = true })
             {
                 if (pick.ShowDialog(this) != DialogResult.OK) return;

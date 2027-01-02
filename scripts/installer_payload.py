@@ -22,6 +22,25 @@ def digest(path):
     return h.hexdigest().upper()
 
 
+PROJECT_LICENSE_FILES = (
+    "GPL-3.0.txt",
+    "TheAutomatic-Permission.md",
+    "DLSSNR-AMD-MIT-LICENSE.txt",
+    "ImGui-MIT-LICENSE.txt",
+    "MinHook-BSD2-LICENSE.txt",
+    "OptiScaler-Plugin-SDK-LICENSE.txt",
+)
+
+
+def stage_project_license_files(root: Path) -> None:
+    lic_dir = root / "Licenses"
+    lic_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "LICENSE", lic_dir / "2RadeonNR-LICENSE.txt")
+    shutil.copyfile(ROOT / "THIRD_PARTY_NOTICES.md", lic_dir / "2RadeonNR-THIRD_PARTY_NOTICES.md")
+    for name in PROJECT_LICENSE_FILES:
+        shutil.copyfile(ROOT / "Licenses" / name, lic_dir / name)
+
+
 def validate(manifest, dual=None):
     rows = defaultdict(list)
     sources, targets = {}, set()
@@ -363,6 +382,7 @@ def stage_dual_from_dir(args):
         if pf.name == "re_opennr_dlssg_hudless.patch":
             continue
         shutil.copyfile(pf, patches / pf.name)
+    stage_project_license_files(args.root)
 
     if args.update_lock:
         lock_data["dual"] = compute_group_hashes(pkg)
@@ -392,6 +412,7 @@ if __name__ == "__main__":
         patches.mkdir(exist_ok=True, parents=True)
         for filename in ("cross_gpu_present.patch", "vulkan_nr_frame_limit.patch", "vulkan_upscaler_decouple.patch"):
             shutil.copyfile(ROOT / "src/optiscaler_host" / filename, patches / filename)
+        stage_project_license_files(args.root)
         history(pkg)
         verify(args.root, pkg, bool(args.template))
         path.write_text(json.dumps(pkg, ensure_ascii=False), encoding="utf8")

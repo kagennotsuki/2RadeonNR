@@ -1,3 +1,7 @@
+Subject: 2RadeonNR RE custom-provider adaptation for OtterRR
+License-Info: OtterRR upstream portions Copyright (c) 2026 TheAutomatic; 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+License-Grant: Modifications distributed under GPL-3.0 as part of 2RadeonNR per Licenses/TheAutomatic-Permission.md; non-sale term applied as non-binding source/anti-resale notice.
+
 diff --git a/asi/src/rr_asi_main.cpp b/asi/src/rr_asi_main.cpp
 index b3710e2..c39ccb8 100644
 --- a/asi/src/rr_asi_main.cpp

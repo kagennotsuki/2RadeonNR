@@ -273,9 +273,9 @@ OpenNR Upstream Source & Redistribution Notices
    Upstream: https://github.com/MatheusFerreiraS/OpenNR-OptiScaler
    License : GPL-3.0 (see OptiScaler_GPL3_LICENSE.txt)
 
-3. OpenNR OpenRR (0.2.0, opennr-rr.aco)
+3. OpenRR (upstream 0.2.0: GPL-3.0-or-later per upstream README; 0.1.0-0.1.7 MIT)
    Upstream: https://github.com/OpenNeuralRendering/OpenRR
-   Permission / notice: see THEAUTOMATIC-PERMISSION.md
+   License / notice: see upstream LICENSE and the RedOtter packaged OpenRR notice files; also see THIRD_PARTY_NOTICES.md Section 7
 
 4. REFramework (reframework / dinput8.dll, MIT)
    Upstream: https://github.com/praydog/REFramework
@@ -284,6 +284,18 @@ OpenNR Upstream Source & Redistribution Notices
 [System.IO.File]::WriteAllText((Get-Destination 'Licenses\OpenNR\OpenNR_SOURCE.txt'), $openNrSourceText, (New-Object System.Text.UTF8Encoding($false)))
 Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination (Get-Destination 'Licenses\2RadeonNR-THIRD_PARTY_NOTICES.md')
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Get-Destination 'Licenses\2RadeonNR-LICENSE.txt')
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Get-Destination 'Licenses\GPL-3.0.txt')
+# 原始聊天截图由维护者私密离线留存，不复制进发布包；包内附文字版许可说明与原话摘录。
+$permDoc = Join-Path $repo 'Licenses\TheAutomatic-Permission.md'
+if (Test-Path -LiteralPath $permDoc -PathType Leaf) {
+    Copy-Item -LiteralPath $permDoc -Destination (Get-Destination 'Licenses\TheAutomatic-Permission.md')
+}
+foreach ($thirdPartyLic in @('DLSSNR-AMD-MIT-LICENSE.txt', 'ImGui-MIT-LICENSE.txt', 'MinHook-BSD2-LICENSE.txt', 'OptiScaler-Plugin-SDK-LICENSE.txt')) {
+    $tpPath = Join-Path $repo ('Licenses\' + $thirdPartyLic)
+    if (Test-Path -LiteralPath $tpPath -PathType Leaf) {
+        Copy-Item -LiteralPath $tpPath -Destination (Get-Destination ('Licenses\' + $thirdPartyLic))
+    }
+}
 $xefgLic = Join-Path $repo 'Licenses\dlssg-to-xefg-GPL3-LICENSE.txt'
 if (Test-Path -LiteralPath $xefgLic -PathType Leaf) {
     Copy-Item -LiteralPath $xefgLic -Destination (Get-Destination 'Licenses\2RadeonNR-dlssg-to-xefg-GPL3-LICENSE.txt')
@@ -303,7 +315,7 @@ $originDoc = @'
 ## 1. `payload\redotter\` —— 来源于 RedOtter（原 TheAutomatic，`E:\RedOtter`，版本 `2.3.0-alpha1`）
 - **`host\`**：`OptiScaler.dll`（主线 `10.0.0-dev`）—— 用于**普通 DX12 游戏**（如赛博朋克 2077）以及**仅安装 OptiScaler**路线。
 - **`optiini\`**：`OptiScaler.ini` —— RedOtter 配套默认配置文件。
-- **`base\`**：`OptiScaler\` 下的 DX12 依赖库（`D3D12Core.dll`、`amd_fidelityfx_*_dx12.dll`、`dlssg_to_fsr3_amd_is_better.dll`、`libxell.dll`、`libxess*.dll`）。
+- **`base\`**：`OptiScaler\` 下的 DX12 依赖库（`D3D12Core.dll`、`amd_fidelityfx_*_dx12.dll`、`dlssg_to_fsr3_amd_is_better.dll`、`libxell.dll`、`libxess*.dll`；其中 `dlssg_to_fsr3_amd_is_better.dll` 源自 Nukem9/dlssg-to-fsr3，GPL-3.0 独立运行库）。
 - **`vkbase\`**：`OptiScaler\` 下的 Vulkan 依赖库（`amd_fidelityfx_*_vk.dll`）。
 - **`optipatcher\`**：`OptiScaler\plugins\OptiPatcher.asi`（来自 `optiscaler/OptiPatcher`，GPL-3.0，安装器内可按需勾选；启用时自动配置 `LoadAsiPlugins=true` 以在支持游戏中解锁原生 DLSS/DLSS-FG 选项）。
 - **`dxopenrr\`**：**普通 DX12 游戏使用 RedOtter 2.3.3 配套 OtterRR 2.0.1 组件**（ASI 插件形态）：
@@ -328,13 +340,15 @@ $originDoc = @'
 - **`vulkan\`**：`2radeonnr_vulkan_worker.dll` 与 `OptiScaler\plugins\2radeonnr_vk.asi`。
 - **`dx12\`**：`OptiScaler\plugins\2radeonnr.asi`（普通 DX12 插件）。
 - **`reframework\`**：`reframework\plugins\2radeonnr.dll`（RE 引擎 REFramework 原生插件）。
-- **`nr\` 与 `nrini\`**：`dlssnr_core.dll`、`dlssnr-amd.ini`、`xess_proxy.gpu.txt`、`dlssnr-amd\` 下的全套档位资产目录（含 `CC_SILVER_AARDWOLD_OPTIMIZED*`、`CC_SMALL_FP8_OPTIMIZED*`、`aco\`、`shaders\`、`lang\` 及 RDNA3 偏置文件）与 `LICENSE-DLSSNR-AMD.txt`（共享核心上游为 `mochizuki0323` `DLSSNR-AMD 0.1.1-alpha-hotfix + m4`）。
+- **`nr\` 与 `nrini\`**：`dlssnr_core.dll`、`dlssnr-amd.ini`、`xess_proxy.gpu.txt`、`dlssnr-amd\` 下的全套档位资产目录（含 `CC_SILVER_AARDWOLD_OPTIMIZED*`、`CC_SMALL_FP8_OPTIMIZED*`、`aco\`、`shaders\`、`lang\` 及 RDNA3 偏置文件）与 `LICENSE-DLSSNR-AMD.txt`（共享核心上游为 `mochizuki0323` MIT 基线 + TheAutomatic m9/m4 修改，后两部分按特别许可纳入 GPL-3.0 组合，见 `Licenses\TheAutomatic-Permission.md`）。
 - **副卡后置 XeFG 帧生成参考来源**：[`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（作者：`FakeMichau`，GNU GPL-3.0；运行时按需动态加载本地 `libxess_fg.dll`，包内不夹带专有运行库）。
 
 ## 4. `Licenses\` 与署名说明
-- `Licenses\RedOtter\`：来源于 RedOtter（原 TheAutomatic，OptiScaler `10.0.0-dev` 与 DX12 `OtterRR`）。
-- `Licenses\OpenNR\`：来源于 OpenNR（`zmodelerlover/OpenNR-Installer`、`MatheusFerreiraS/OpenNR-OptiScaler 0.7.2-opennr` 与 `praydog` `REFramework`）。
-- `Licenses\2RadeonNR-*` 与 `Licenses\Vulkan-Host-Patches\`：`2RadeonNR` 项目自身许可、`dlssg-to-xefg` GPL-3.0 许可全文与宿主补丁。
+- `Licenses\2RadeonNR-LICENSE.txt` 与 `Licenses\GPL-3.0.txt`：GNU GPL-3.0 许可全文。2RadeonNR 主插件、副卡 worker、RE 插件与本安装器代码、修改版 OptiScaler 宿主补丁及二进制按 GPL-3.0 授权，包含 `dlssg-to-xefg`/`XeFGPacing` GPL-3.0 代码的二进制整体按 GPL-3.0 分发。
+- `Licenses\TheAutomatic-Permission.md`：TheAutomatic 对指定代码部分的特别许可留档说明（对话原话摘录与私密离线截图 SHA-256；截图原件由维护者私密留存，不随包分发，核验时可提供）。未纳入重许可的未修改独立 PolyForm 组件仍按其原许可提供。
+- `Licenses\RedOtter\`：RedOtter（TheAutomatic）原包许可与声明。未修改的独立 PolyForm 组件（如独立 `OtterRR.asi`、参数预设包、上游列为 PolyForm 的资源）按 PolyForm Noncommercial 1.0.0 提供并附完整 `Required Notice:`；按 GPL-3.0 第 5 条独立聚合理解，这些条款不限制同包 GPL-3.0 组件接收者的权利。
+- `Licenses\` 下的 `*-MIT-LICENSE.txt`、`MinHook-BSD2-LICENSE.txt`、`OptiScaler-Plugin-SDK-LICENSE.txt`：对应 MIT / BSD 组件许可副本；Intel XeSS 等专有运行库遵循各自 Intel 许可（见 `Licenses\RedOtter\XeSS_LICENSE.txt`）。`dlssg_to_fsr3_amd_is_better.dll` 为 GPL-3.0 组件，来源为 Nukem9/dlssg-to-fsr3。
+- `Licenses\Vulkan-Host-Patches\` 与 `Sources\`：GPL-3.0 宿主补丁与随包对应源码（Corresponding Source）材料；发布时须保证其对应实际编译二进制的提交、完整补丁集与构建脚本。
 '@
 [IO.File]::WriteAllText((Join-Path $out '来源目录说明.md'), $originDoc, [Text.UTF8Encoding]::new($false))
 

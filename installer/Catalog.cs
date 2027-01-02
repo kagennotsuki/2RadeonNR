@@ -86,15 +86,18 @@ namespace RadeonInstaller
     sealed class Hardware
     {
         public int Radeon;
+        public int Nvidia;
         public int Adapters;
         public bool Detected;
+        public bool HasBothAmdAndNvidia { get { return Detected && Radeon > 0 && Nvidia > 0; } }
         public string Description
         {
             get
             {
-                return Detected
-                    ? string.Format("检测到 {0} 个显示适配器，其中 {1} 个 AMD。", Adapters, Radeon)
-                    : "未能读取显卡信息。";
+                if (!Detected) return "未能读取显卡信息。";
+                return Nvidia > 0
+                    ? string.Format("检测到 {0} 个显示适配器，其中 {1} 个 AMD、{2} 个 NVIDIA。", Adapters, Radeon, Nvidia)
+                    : string.Format("检测到 {0} 个显示适配器，其中 {1} 个 AMD。", Adapters, Radeon);
             }
         }
 
@@ -115,6 +118,7 @@ namespace RadeonInstaller
                         {
                             result.Adapters++;
                             if (id.IndexOf("VEN_1002", StringComparison.OrdinalIgnoreCase) >= 0) result.Radeon++;
+                            if (id.IndexOf("VEN_10DE", StringComparison.OrdinalIgnoreCase) >= 0) result.Nvidia++;
                         }
                     }
                     result.Detected = result.Adapters > 0;
@@ -123,6 +127,95 @@ namespace RadeonInstaller
             catch (Exception ex) when (ex is ManagementException || ex is UnauthorizedAccessException ||
                                        ex is System.Runtime.InteropServices.COMException) { }
             return result;
+        }
+    }
+
+    enum AnGpuRole
+    {
+        Unknown = 0,
+        AmdRenderNvidiaOutput = 1,
+        NvidiaRenderAmdOutput = 2
+    }
+
+    enum AnCompatLevel
+    {
+        None = 0,
+        General = 1,
+        Witcher3 = 2
+    }
+
+    sealed class AnCompatNotice
+    {
+        public AnCompatLevel Level;
+        public string Title;
+        public string Body;
+        public string StateLine;
+        public bool HasExistingOptiPatcher;
+    }
+
+    static class AnCompatAdvisor
+    {
+        public const string GeneralText =
+            "部分游戏启动时可能闪退。遇到此问题可尝试关闭 FakeNVAPI（模拟 NVIDIA 驱动接口），必要时再停用 OptiPatcher（DLSS 伪装增强插件）。调整后部分游戏可能无法在 AMD 主卡上开启 DLSS 超分辨率。";
+
+        public const string Witcher3Text =
+            "《巫师三》DX12 在 AMD 渲染、NVIDIA 输出的设备上曾出现启动闪退。实测关闭 FakeNVAPI 并移除 OptiPatcher 后可启动。建议优先关闭 FakeNVAPI，停用插件为可选排查步骤。调整后部分游戏可能无法在 AMD 主卡上开启 DLSS 超分辨率。";
+
+        public static bool IsWitcher3(Game game)
+        {
+            if (game == null) return false;
+            string exe = game.Executable ?? "";
+            string file = Path.GetFileName(exe) ?? "";
+            string name = game.Name ?? "";
+            return string.Equals(file, "witcher3.exe", StringComparison.OrdinalIgnoreCase) ||
+                exe.IndexOf("Witcher 3", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                exe.IndexOf("Witcher3", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("巫师三", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("巫师 3", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("巫师3", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Witcher 3", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static AnCompatNotice Evaluate(Hardware hardware, AnGpuRole role, Game game, bool optPatcherChecked)
+        {
+            var notice = new AnCompatNotice();
+            if (hardware == null || !hardware.HasBothAmdAndNvidia || role != AnGpuRole.AmdRenderNvidiaOutput ||
+                game == null || !game.Supported)
+                return notice;
+
+            bool isW3 = IsWitcher3(game);
+            notice.Level = isW3 ? AnCompatLevel.Witcher3 : AnCompatLevel.General;
+            notice.Title = isW3 ? "【A+N 重点提示 · 《巫师三》】" : "【A+N 兼容性通用提示】";
+            notice.Body = isW3 ? Witcher3Text : GeneralText;
+
+            string fakeState = "未写入（默认开启）";
+            try
+            {
+                string iniPath = Paths.Under(game.Root, "OptiScaler.ini");
+                if (File.Exists(iniPath))
+                {
+                    var ini = new Ini(File.ReadAllText(iniPath));
+                    string val = ini.Get("fakenvapi", "UseFakenvapi");
+                    if (string.Equals(val, "false", StringComparison.OrdinalIgnoreCase) || val == "0")
+                        fakeState = "false（已关闭，升级保留）";
+                    else if (string.Equals(val, "true", StringComparison.OrdinalIgnoreCase) || val == "1")
+                        fakeState = "true（开启）";
+                    else if (!string.IsNullOrWhiteSpace(val))
+                        fakeState = val + "（升级保留）";
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+
+            string patcherPath = Paths.Under(game.Root, Installer.OptiPatcherTarget);
+            bool hasPatcher = File.Exists(patcherPath);
+            notice.HasExistingOptiPatcher = hasPatcher;
+            string patcherState = hasPatcher
+                ? (optPatcherChecked ? "游戏目录已存在（本次继续保留/更新）" : "游戏目录已存在（仅取消勾选不会删除已有插件，如需停用请卸载或手动移除）")
+                : (optPatcherChecked ? "游戏目录尚无（本次将安装）" : "游戏目录尚无（本次不安装）");
+
+            notice.StateLine = "当前设置：FakeNVAPI=" + fakeState + " · OptiPatcher=" + patcherState + "。可保留当前设置直接继续安装。";
+            return notice;
         }
     }
 
@@ -365,9 +458,11 @@ namespace RadeonInstaller
             {
                 "CC_SILVER_AARDWOLD.bin",
                 Silver + ".bin",
+                Silver + "_RDNA4.bin",
                 Silver + "_INT4.bin",
                 "CC_SMALL_FP8.bin",
                 Small + ".bin",
+                Small + "_RDNA4.bin",
                 Small + "_INT4.bin",
                 Small + "_INT4_SINK.bin"
             };
@@ -375,11 +470,15 @@ namespace RadeonInstaller
 
         static bool CanGenerateFromSource(Game game, string weightSource, string rel, WeightReport report, string[] extraDirs)
         {
+            bool isSilverRdna4 = rel.Equals("CC_SILVER_AARDWOLD_OPTIMIZED_RDNA4.bin", StringComparison.OrdinalIgnoreCase);
+            bool isSmallRdna4 = rel.Equals("CC_SMALL_FP8_OPTIMIZED_RDNA4.bin", StringComparison.OrdinalIgnoreCase);
             bool isSilverWeight = rel.Equals("CC_SILVER_AARDWOLD.bin", StringComparison.OrdinalIgnoreCase) ||
                 rel.Equals("CC_SILVER_AARDWOLD_OPTIMIZED.bin", StringComparison.OrdinalIgnoreCase) ||
+                isSilverRdna4 ||
                 rel.Equals("CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin", StringComparison.OrdinalIgnoreCase);
             bool isSmallWeight = rel.Equals("CC_SMALL_FP8.bin", StringComparison.OrdinalIgnoreCase) ||
                 rel.Equals("CC_SMALL_FP8_OPTIMIZED.bin", StringComparison.OrdinalIgnoreCase) ||
+                isSmallRdna4 ||
                 rel.Equals("CC_SMALL_FP8_OPTIMIZED_INT4.bin", StringComparison.OrdinalIgnoreCase) ||
                 rel.Equals("CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin", StringComparison.OrdinalIgnoreCase);
 
@@ -387,14 +486,14 @@ namespace RadeonInstaller
             {
                 if (report.DllSupportsSilver) return true;
                 if (ResolveWeightSource(game, weightSource, "CC_SILVER_AARDWOLD.bin", extraDirs) != null) return true;
-                if (!rel.Equals("CC_SILVER_AARDWOLD.bin", StringComparison.OrdinalIgnoreCase) &&
+                if (!rel.Equals("CC_SILVER_AARDWOLD.bin", StringComparison.OrdinalIgnoreCase) && !isSilverRdna4 &&
                     ResolveWeightSource(game, weightSource, "CC_SILVER_AARDWOLD_OPTIMIZED.bin", extraDirs) != null) return true;
             }
             if (isSmallWeight)
             {
                 if (report.DllSupportsSmall) return true;
                 if (ResolveWeightSource(game, weightSource, "CC_SMALL_FP8.bin", extraDirs) != null) return true;
-                if (!rel.Equals("CC_SMALL_FP8.bin", StringComparison.OrdinalIgnoreCase) &&
+                if (!rel.Equals("CC_SMALL_FP8.bin", StringComparison.OrdinalIgnoreCase) && !isSmallRdna4 &&
                     ResolveWeightSource(game, weightSource, "CC_SMALL_FP8_OPTIMIZED.bin", extraDirs) != null) return true;
             }
             return false;
@@ -434,9 +533,9 @@ namespace RadeonInstaller
         public IReadOnlyList<string> RequiredWeights()
         {
             if (Model == Silver)
-                return new[] { "CC_SILVER_AARDWOLD.bin", Silver + ".bin", Silver + "_INT4.bin" };
+                return new[] { "CC_SILVER_AARDWOLD.bin", Silver + ".bin", Silver + "_RDNA4.bin", Silver + "_INT4.bin" };
             if (Model == Small)
-                return new[] { Small + ".bin", Small + "_INT4.bin", Small + "_INT4_SINK.bin" };
+                return new[] { Small + ".bin", Small + "_RDNA4.bin", Small + "_INT4.bin", Small + "_INT4_SINK.bin" };
             return new[] { Model + ".bin" };
         }
 
@@ -785,6 +884,7 @@ namespace RadeonInstaller
     {
         public string OptiSource = "redotter";
         public bool OptiPatcher;
+        public bool DisableFakeNvapi;
         public bool OpenRr;
         public bool CrossGpuNr;
         public bool NvidiaBackend;

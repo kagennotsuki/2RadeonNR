@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 // The dlssg-to-xefg tab of OptiScaler's menu. Its settings are kept in [Plugin.<name>] of OptiScaler.ini when this dll
 // is in OptiScaler's custom\<name>\dlssg, without OptiScaler the defaults are used
 #pragma once
@@ -34,6 +41,8 @@ namespace Plugin
 		std::atomic<WaveMatrices> waveMatrices = WaveMatrices::Auto;
 		// The dll's own kernels for whole parts of the default network (NetworkPort), on those wave matrices
 		std::atomic_bool networkPort = true;
+		// Overclockers v13-preview network-only ACO ELF kernels (RDNA4 gfx1201 / RDNA3 gfx1100), default off
+		std::atomic_bool nativeAco = false;
 		// XeFG interpolates the UI with the scene. Off lets it composite the UI from the game's HUDless color, where
 		// the game gives one
 		std::atomic_bool uiInterpolation = true;

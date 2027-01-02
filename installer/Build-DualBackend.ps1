@@ -31,6 +31,11 @@ if ($LASTEXITCODE -ne 0) { throw "Installer compile failed: $LASTEXITCODE" }
 
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'App.config') -Destination "$exe.config" -Force
 Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $out 'Licenses/2RadeonNR-THIRD_PARTY_NOTICES.md') -Force
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $out 'Licenses/2RadeonNR-LICENSE.txt') -Force
+foreach ($licFile in @('GPL-3.0.txt', 'TheAutomatic-Permission.md', 'DLSSNR-AMD-MIT-LICENSE.txt', 'ImGui-MIT-LICENSE.txt', 'MinHook-BSD2-LICENSE.txt', 'OptiScaler-Plugin-SDK-LICENSE.txt')) {
+    $licSrc = Join-Path $repo ('Licenses/' + $licFile)
+    if (Test-Path -LiteralPath $licSrc -PathType Leaf) { Copy-Item -LiteralPath $licSrc -Destination (Join-Path $out ('Licenses/' + $licFile)) -Force }
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot '使用帮助.txt') -Destination $out -Force
 $forwarder=Join-Path $repo 'out\nvidia-nr\dx12-p1-test\2RadeonNR-NVIDIA-DX12-P1'
 $sourceDir=Join-Path $out 'Sources\NvidiaForwarder'

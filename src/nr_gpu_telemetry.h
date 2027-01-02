@@ -59,6 +59,7 @@ struct FrameMetrics {
     double outMs = 0.0;
     double nrEvalMs = 0.0;
     bool diagLogEnabled = false;
+    bool needUtilSampling = false;
 };
 
 struct GpuSample {
@@ -593,6 +594,19 @@ public:
         if (ev) CloseHandle(ev);
     }
 
+    // Lock-free query for the latest sampled primary & secondary GPU core utilization (%).
+    // Returns true if either GPU reached >= thresholdPct within the last 5 seconds.
+    bool EitherGpuUtilAtLeast(double thresholdPct, double* outPri = nullptr, double* outSec = nullptr) const {
+        const ULONGLONG tick = latestSampleTick_.load(std::memory_order_acquire);
+        const ULONGLONG now = GetTickCount64();
+        const bool fresh = (tick != 0 && now >= tick && (now - tick) <= 5000ULL);
+        const double pri = fresh ? latestPrimaryUtilPct_.load(std::memory_order_relaxed) : -1.0;
+        const double sec = fresh ? latestSecondaryUtilPct_.load(std::memory_order_relaxed) : -1.0;
+        if (outPri) *outPri = pri;
+        if (outSec) *outSec = sec;
+        return fresh && ((pri >= thresholdPct) || (sec >= thresholdPct));
+    }
+
     ~Sampler() { Stop(); }
 
 private:
@@ -703,7 +717,10 @@ private:
 
             if (!fm.diagLogEnabled) {
                 closeCsv();
-                continue;
+                if (!fm.needUtilSampling) {
+                    latestSampleTick_.store(0, std::memory_order_release);
+                    continue;
+                }
             }
 
             GpuSample priS{}, secS{};
@@ -720,6 +737,14 @@ private:
                 secS.copyPct = secPdh.copyPct;
                 if (priS.utilPct < 0.0 && priPdh.fallbackUtilPct >= 0.0) priS.utilPct = priPdh.fallbackUtilPct;
                 if (secS.utilPct < 0.0 && secPdh.fallbackUtilPct >= 0.0) secS.utilPct = secPdh.fallbackUtilPct;
+            }
+
+            latestPrimaryUtilPct_.store(priS.utilPct, std::memory_order_relaxed);
+            latestSecondaryUtilPct_.store(secS.utilPct, std::memory_order_relaxed);
+            latestSampleTick_.store(GetTickCount64(), std::memory_order_release);
+
+            if (!fm.diagLogEnabled) {
+                continue;
             }
 
             SYSTEMTIME st{};
@@ -775,6 +800,9 @@ private:
     GpuTarget primary_{};
     GpuTarget secondary_{};
     std::atomic<uint64_t> gpuGeneration_{0};
+    std::atomic<double> latestPrimaryUtilPct_{-1.0};
+    std::atomic<double> latestSecondaryUtilPct_{-1.0};
+    std::atomic<ULONGLONG> latestSampleTick_{0};
     HANDLE stopEvent_ = nullptr;
     HANDLE thread_ = nullptr;
 };

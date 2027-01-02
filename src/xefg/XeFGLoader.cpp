@@ -1,7 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 // Adapted from FakeMichau/dlssg-to-xefg (GPL-3.0) XeFGLoader.cpp for 2RadeonNR.
 // Adds OptiScaler\ / mgpu\ priority search and unique-basename shadow-copy isolation
 // when the host game has already preloaded an older libxess_fg.dll (e.g. Cyberpunk 2077 1.1.0.19).
 #include "XeFG.h"
+#include "../pbz_fg_diag.h"
 #include "Log.h"
 #include "Util.h"
 
@@ -53,7 +61,7 @@ namespace
 
 	bool TryModule(HMODULE module)
 	{
-		Log::Info("Trying {}", ModulePath(module).string());
+		Log::Info("Trying {}", XeFG::PathText(ModulePath(module)));
 
 		if (XeFG::Resolve(module))
 			return true;
@@ -86,11 +94,14 @@ namespace
 					(unsigned long)fad.nFileSizeLow,
 					(unsigned long)fad.ftLastWriteTime.dwLowDateTime);
 				std::wstring shadowPath = cacheDir + shadowName;
+				PBZ_MARK("FG.shadow.copy.check");
 				if (GetFileAttributesW(shadowPath.c_str()) == INVALID_FILE_ATTRIBUTES)
 					CopyFileW(wantFull, shadowPath.c_str(), FALSE);
+				PBZ_MARK("FG.shadow.load.begin");
 				if (HMODULE sm = LoadLibraryExW(shadowPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))
 				{
-					Log::Info("Isolated clean libxess_fg.dll via shadow copy ({})", path.string());
+					PBZ_MARK("FG.shadow.load.end");
+					Log::Info("Isolated clean libxess_fg.dll via shadow copy ({})", XeFG::PathText(path));
 					module = sm;
 					isShadow = true;
 				}
@@ -98,14 +109,16 @@ namespace
 		}
 		if (!module)
 		{
+			PBZ_MARK("FG.original.load.begin");
 			module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 		}
 		if (!module)
 		{
-			Log::Warn("Can't load {}", path.string());
+			Log::Warn("Can't load {}", XeFG::PathText(path));
 			return false;
 		}
 
+		PBZ_MARK("FG.resolve.begin");
 		if (TryModule(module))
 		{
 			XeFG::SetSourceDirectory(path.parent_path());

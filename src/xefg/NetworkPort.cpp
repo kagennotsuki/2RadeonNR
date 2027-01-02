@@ -1,10 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 #include "NetworkPort.h"
+#include "NativeAco.h"
+#include "Timing.h"
 #include "D3D12Vtables.h"
 #include "Log.h"
 #include "Util.h"
 #include "shaders/PortCoarse.h"
 #include "shaders/PortCoop.h"
 #include "shaders/PortConvAgs.h"
+#include "shaders/PortConvAgsEarly.h"
 #include "shaders/PortConvLinAlg.h"
 #include "shaders/PortConvLinAlgK32.h"
 #include "shaders/PortConvLinAlgK32Rtx50.h"
@@ -16,6 +26,7 @@
 #include "shaders/PortRefineLinAlg.h"
 #include "shaders/PortRefineRdna3.h"
 #include "shaders/PortUNetAgs.h"
+#include "shaders/PortUNetAgsEarly.h"
 #include "shaders/PortUNetLinAlg.h"
 #include "shaders/PortUNetLinAlgK32.h"
 #include "shaders/PortUNetLinAlgK32Rtx50.h"
@@ -33,6 +44,7 @@
 #include "shaders/PortUNetUp.h"
 #include "shaders/XeFGFlowUp.h"
 #include "shaders/XeFGSplatPadded.h"
+#include "shaders/XeFGSplatPaddedInverted.h"
 
 #include <Windows.h>
 #include <wrl/client.h>
@@ -58,6 +70,16 @@
 
 using Microsoft::WRL::ComPtr;
 using Path = WaveMatrix::Path;
+
+#ifdef NR_XEFG_TEST_BINDINGS
+// Implemented only by the isolated D3D12 verification fixture.
+namespace XeFgBindings
+{
+	void Pipeline(ID3D12PipelineState*, size_t, uint64_t, const void*);
+	void Dispatch(ID3D12GraphicsCommandList*, ID3D12PipelineState*, const NetworkPort::DispatchProbe&,
+		const char*, UINT, UINT, UINT);
+}
+#endif
 
 namespace
 {
@@ -257,7 +279,7 @@ namespace
 		R operator()(ID3D12GraphicsCommandList* list, Args... args) const
 		{
 			auto vtable = *reinterpret_cast<void***>(list);
-			const size_t count = classCount;
+			const size_t count = classCount.load(std::memory_order_acquire);
 			size_t i = 0;
 			while (i + 1 < count && listClasses[i].vtable != vtable)
 				i++;
@@ -297,6 +319,9 @@ namespace
 		bool scaled = false;           // the flow upsample got its scales
 		uint32_t span = 0;             // dispatches of the flow nets: counted while they run, expected while left out
 		std::vector<Capture> skipped;  // the dispatches left out so far, should XeFG record something else than expected
+		NetworkPort::DispatchProbe* probe = nullptr;
+		bool splatBound = false;
+		bool nativeAco = false;
 	};
 
 	thread_local Recording* recording = nullptr;
@@ -310,10 +335,15 @@ namespace
 	constexpr uint32_t Layers = 9;      // XeFG's dispatches per ported flow net
 	constexpr uint32_t UNetLayers = 12; // and of the U-Net
 
+	enum class TensorOrder : uint8_t { Planar, ChannelRow };
+
 	struct Kernel
 	{
 		ComPtr<ID3D12RootSignature> rootSignature;
 		ComPtr<ID3D12PipelineState> pso;
+		NativeAco::Pipeline acoDedicated, acoCoarseRows, acoRefineRow, acoColumnPool, acoColumnLoad, acoPaddedDecoder;
+		uint16_t acoRepackIdx = 0xFFFF;
+		bool acoAttempted = false;
 	};
 
 	struct Tensor
@@ -321,6 +351,7 @@ namespace
 		ComPtr<ID3D12Resource> buffer;
 		uint32_t width = 0, height = 0, channels = 0, padded = 0, rows = 0; // padded: WP, pixels per buffer row; rows
 		                                                                // per channel block, halo included
+		TensorOrder order = TensorOrder::Planar;
 	};
 
 	// A ported part's repacked weights and params per layer and its tensors between the layers (ups: the U-Net's up
@@ -365,12 +396,24 @@ namespace
 		uint32_t matrixTestFrames = 0;            // recordings since the test's
 		uint32_t dotTable = 0; // 32 or 64 lanes
 		Part coarse, refine, unet;
+		Tensor refineRowTensors[8];
 		std::vector<ComPtr<ID3D12Resource>> retired; // tensors of other sizes, maybe still in flight
 		bool failed = false;
+		bool earlyLoads = false;
+		bool quadUps = false;
+		bool acoTested = false;
+		NetworkPort::AcoSupport acoSupport = NetworkPort::AcoSupport::Unsupported;
 	};
+
+	std::atomic<bool> g_acoActive{ false };
+	std::atomic<const char*> g_acoTarget{ "none" };
 
 	// Never destroyed: at process exit the device may be gone before static destructors run
 	Port& port = *new Port;
+
+	// Called only for a failed job of the current device generation, with lock held.
+	bool FallBackKernel(const uint8_t* blob);
+	void PopulateAcoKernel(ID3D12Device* device, const uint8_t* data, Kernel& kernel);
 
 	uint64_t Fnv(const void* data, size_t size)
 	{
@@ -438,6 +481,13 @@ namespace
 		creatingKernel = true;
 		const HRESULT result = job.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&kernel.pso));
 		creatingKernel = false;
+		if (SUCCEEDED(result) && (WaveMatrix::Layout() == WaveMatrix::AmdLayout::Rdna4 ||
+			WaveMatrix::Layout() == WaveMatrix::AmdLayout::Rdna3))
+		{
+			const auto details = NativeAco::QueryDriver(job.device.Get());
+			if (details.support == NetworkPort::AcoSupport::Known || details.support == NetworkPort::AcoSupport::Passed)
+				PopulateAcoKernel(job.device.Get(), data, kernel);
+		}
 		return SUCCEEDED(result);
 	}
 
@@ -459,7 +509,7 @@ namespace
 
 			const bool stale = job.generation != generation;
 			Kernel kernel;
-			bool ok = true;
+			bool ok = true, fallback = false;
 			if (!stale)
 			{
 				if (!created)
@@ -474,12 +524,14 @@ namespace
 				{
 					if (ok)
 						port.kernels[job.blob.data] = std::move(kernel);
-					else
+					else if (!(fallback = FallBackKernel(job.blob.data)))
 						port.failed = true;
 				}
 			}
 
-			if (!ok && !stale)
+			if (fallback)
+				Log::Warn("Network port: optional RDNA4 kernel failed, retrying with the standard kernels");
+			else if (!ok && !stale)
 				Log::Error("Network port: creating a kernel failed, XeFG's shaders run");
 
 			// Nothing of the job's device is held once the worker is idle (Release waits for that)
@@ -626,11 +678,13 @@ namespace
 		return (kind == ConvKind::In64 ? in64 : stride2In32)[linAlg][sizeClass];
 	}
 
-	Blob ConvBlob(Path path, ConvKind kind, int sizeClass)
+	Blob ConvBlob(Path path, ConvKind kind, int sizeClass, bool early)
 	{
 #define PORT_CONV(prefix, layer) \
 	{ { prefix##layer##Small, sizeof(prefix##layer##Small) }, { prefix##layer##Medium, sizeof(prefix##layer##Medium) }, \
 	  { prefix##layer##Large, sizeof(prefix##layer##Large) } }
+		static constexpr Blob agsEarly[4][3] = { PORT_CONV(PortConvAgsEarly, In224), PORT_CONV(PortConvAgsEarly, Stride2In112),
+			PORT_CONV(PortConvAgsEarly, In64), PORT_CONV(PortConvAgsEarly, Stride2In32) };
 		static constexpr Blob ags[4][3] = { PORT_CONV(PortConvAgs, In224), PORT_CONV(PortConvAgs, Stride2In112),
 			PORT_CONV(PortConvAgs, In64), PORT_CONV(PortConvAgs, Stride2In32) };
 		static constexpr Blob linAlg[4][3] = { PORT_CONV(PortConvLinAlg, In224), PORT_CONV(PortConvLinAlg, Stride2In112),
@@ -680,7 +734,7 @@ namespace
 			return rdna3Emu[int(kind)][sizeClass];
 #endif
 		default:
-			return ags[int(kind)][sizeClass];
+			return (early ? agsEarly : ags)[int(kind)][sizeClass];
 		}
 	}
 
@@ -717,7 +771,7 @@ namespace
 	}
 
 	// The U-Net's kernels per size class and layer
-	const PortUNetVariant (*UNetVariants(Path path))[12]
+	const PortUNetVariant (*UNetVariants(Path path, bool early))[12]
 	{
 		if (path == Path::LinAlg)
 		{
@@ -747,8 +801,41 @@ namespace
 			return PortUNetRdna3EmuLayers;
 #endif
 		default:
-			return PortUNetAgsLayers;
+			return early ? PortUNetAgsEarlyLayers : PortUNetAgsLayers;
 		}
+	}
+
+	// Build 35 SetFailed: only a distinct early blob can retry on the standard set.
+	// Several entries intentionally alias the standard kernel.
+	bool FallBackKernel(const uint8_t* blob)
+	{
+		if (blob == PortUNetUpQuad || blob == PortUNetUpTexQuad)
+		{
+			port.quadUps = false;
+			return true;
+		}
+		for (int size = 0; size < 3; size++)
+		{
+			for (const auto kind : { ConvKind::In224, ConvKind::Stride2In112, ConvKind::In64, ConvKind::Stride2In32 })
+				if (blob == ConvBlob(Path::AmdIntrinsics, kind, size, true).data &&
+					blob != ConvBlob(Path::AmdIntrinsics, kind, size, false).data)
+				{
+					port.earlyLoads = false;
+					return true;
+				}
+			for (int layer = 0; layer < 12; layer++)
+				if (blob == PortUNetAgsEarlyLayers[size][layer].blob && blob != PortUNetAgsLayers[size][layer].blob)
+				{
+					port.earlyLoads = false;
+					return true;
+				}
+		}
+		return false;
+	}
+
+	bool Early(Path path)
+	{
+		return port.earlyLoads && path == Path::AmdIntrinsics && WaveMatrix::Layout() == WaveMatrix::AmdLayout::Rdna4;
 	}
 
 	// PortUNetConvDot.comp's (and .hlsl's) groups along x for outW x outH output pixels (its header comment)
@@ -772,11 +859,19 @@ namespace
 
 		for (auto& recorded : recordedPath)
 			recorded.store(Path::None, std::memory_order_relaxed);
+		g_acoActive.store(false, std::memory_order_relaxed);
+		g_acoTarget.store("none", std::memory_order_relaxed);
 		port = Port{};
 		port.device = device;
 		generation++;
 		port.increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		port.dotTable = WaveMatrix::DotWaveSize() == 64;
+		if (WaveMatrix::IsRdna4(device))
+		{
+			char setting[8]{};
+			port.earlyLoads = !GetEnvironmentVariableA("DLSSG_TO_XEFG_EARLY_LOADS", setting, sizeof(setting)) || setting[0] != '0';
+			port.quadUps = !GetEnvironmentVariableA("DLSSG_TO_XEFG_QUAD_UPS", setting, sizeof(setting)) || setting[0] != '0';
+		}
 		if (!(port.magic = CreateBuffer(4096)))
 		{
 			port.failed = true;
@@ -787,7 +882,8 @@ namespace
 	}
 
 	// XeFG's descriptor for register reg of type type in the captured dispatch
-	D3D12_GPU_DESCRIPTOR_HANDLE Descriptor(const Capture& c, D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg)
+	template<class Bindings>
+	D3D12_GPU_DESCRIPTOR_HANDLE Descriptor(const Bindings& c, D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg)
 	{
 		for (UINT i = 0; i < c.shader->params.size(); i++)
 		{
@@ -831,6 +927,8 @@ namespace
 	{
 		D3D12_RESOURCE_BARRIER b{ D3D12_RESOURCE_BARRIER_TYPE_UAV };
 		barrier(list, 1, &b);
+		if (auto* r = On(list); r && r->probe)
+			++r->probe->barriers;
 	}
 
 	void Use(ID3D12GraphicsCommandList* list, const Kernel& kernel)
@@ -895,14 +993,164 @@ namespace
 		return port.matrixTest == MatrixTest::Passed;
 	}
 
-	// halo: rows of zeros around the image (the U-Net's pooling convs read 2 past it)
-	bool EnsureTensor(Tensor& t, uint32_t width, uint32_t height, uint32_t channels, uint32_t halo = 2)
+	void PopulateAcoKernel(ID3D12Device* device, const uint8_t* data, Kernel& kernel)
 	{
-		if (t.buffer && t.width == width && t.height == height && t.channels == channels && t.rows == height + halo)
+		if (!device || !data || kernel.acoAttempted)
+			return;
+		kernel.acoAttempted = true;
+		auto load = [&](WORD id, UINT threads, NativeAco::Pipeline& dst) {
+			dst = NativeAco::Import(device, NativeAco::kRootNetwork, id, threads, 1);
+		};
+		const uint8_t* const repacks[8] = {
+			PortRepack6468, PortRepackConv, PortRepackParams, PortRepackHead,
+			PortRepackHeadBias, PortRepack16432, PortRepackUNet, PortRepackUNetParams
+		};
+		for (uint16_t i = 0; i < 8; ++i)
+		{
+			if (data == repacks[i])
+			{
+				kernel.acoRepackIdx = i;
+				load(WORD(530 + i), 64, kernel.acoDedicated);
+				return;
+			}
+		}
+		if (data == PortCoarseIn) { load(541, 128, kernel.acoDedicated); return; }
+		if (data == PortCoarseHead) { load(542, 128, kernel.acoDedicated); return; }
+		if (data == RefineInBlob().data) { load(610, 128, kernel.acoRefineRow); return; }
+		if (data == PortRefineHead) { load(613, 128, kernel.acoRefineRow); return; }
+
+		for (int sc = 0; sc < 3; ++sc)
+		{
+			for (bool early : { false, true })
+			{
+				if (data == ConvBlob(Path::AmdIntrinsics, ConvKind::Stride2In112, sc, early).data)
+				{
+					load(505, 128, kernel.acoDedicated);
+					return;
+				}
+				if (data == ConvBlob(Path::AmdIntrinsics, ConvKind::In224, sc, early).data)
+				{
+					load(653, 128, kernel.acoCoarseRows);
+					return;
+				}
+				if (data == ConvBlob(Path::AmdIntrinsics, ConvKind::Stride2In32, sc, early).data)
+				{
+					load(611, 128, kernel.acoRefineRow);
+					return;
+				}
+				if (data == ConvBlob(Path::AmdIntrinsics, ConvKind::In64, sc, early).data)
+				{
+					load(612, 128, kernel.acoRefineRow);
+					return;
+				}
+			}
+		}
+
+		const auto matchUNetTable = [&](const PortUNetVariant (*table)[12]) -> bool {
+			for (int sc = 0; sc < 3; ++sc)
+			{
+				for (uint32_t i = 0; i <= 10; ++i)
+				{
+					if (table[sc][i].blob == data)
+					{
+						if (i <= 3)
+							load(WORD(645 + i), 128, kernel.acoColumnPool);
+						else if (i % 2 == 0)
+							load(WORD(641 + (i - 4) / 2), 128, kernel.acoColumnLoad);
+						else if (i == 5 || i == 7 || i == 9)
+							load(WORD(669 + (i - 5) / 2), 128, kernel.acoPaddedDecoder);
+						return true;
+					}
+				}
+			}
+			return false;
+		};
+		if (matchUNetTable(PortUNetAgsLayers)) return;
+		if (matchUNetTable(PortUNetAgsEarlyLayers)) return;
+		matchUNetTable(PortUNetRdna3Layers);
+	}
+
+	bool EnsureAcoReady(ID3D12Device* device, bool requested)
+	{
+		if (!requested)
+		{
+			g_acoActive.store(false, std::memory_order_relaxed);
+			return false;
+		}
+		if (!port.acoTested)
+		{
+			port.acoTested = true;
+			port.acoSupport = NativeAco::TestDriver(device);
+			const auto details = NativeAco::QueryDriver(device);
+			g_acoTarget.store(NativeAco::TargetName(details.expected, details.deviceId), std::memory_order_relaxed);
+		}
+		if (port.acoSupport != NetworkPort::AcoSupport::Known &&
+			port.acoSupport != NetworkPort::AcoSupport::Passed)
+		{
+			g_acoActive.store(false, std::memory_order_relaxed);
+			return false;
+		}
+		for (auto& [blob, k] : port.kernels)
+			if (!k.acoAttempted)
+				PopulateAcoKernel(device, blob, k);
+		return true;
+	}
+
+	struct NativeArgs
+	{
+		UINT words[48]{};
+
+		void Buffer(UINT slot, ID3D12Resource* resource, UINT offset = 0)
+		{
+			const auto va = resource->GetGPUVirtualAddress() + offset;
+			UINT* descriptor = words + 16 + 4 * slot;
+			descriptor[0] = UINT(va);
+			descriptor[1] = UINT(va >> 32) & 0xffffu;
+			descriptor[2] = UINT(std::min<UINT64>(resource->GetDesc().Width - offset, UINT_MAX));
+			descriptor[3] = 0x22014facu;
+		}
+
+		void Bind(ID3D12GraphicsCommandList* list, const NativeAco::Pipeline& pipeline, UINT usedSlots) const
+		{
+			setRootSignature(list, pipeline.root.Get());
+			setPipelineState(list, pipeline.pso.Get());
+			setConstants(list, 0, 16 + 4 * usedSlots, words, 0);
+		}
+	};
+
+	struct TableBind { UINT slot; D3D12_GPU_DESCRIPTOR_HANDLE handle; };
+
+	template<size_t N>
+	bool AcoEdgePass(ID3D12GraphicsCommandList* list, const NativeAco::Pipeline& pipeline, const UINT (&constants)[N],
+		std::initializer_list<ID3D12Resource*> buffers, std::initializer_list<TableBind> tables,
+		UINT x, UINT y, UINT z)
+	{
+		if (!pipeline.Active())
+			return false;
+		NativeArgs args;
+		std::copy_n(constants, N, args.words);
+		UINT slot = 0;
+		for (auto* buffer : buffers)
+			args.Buffer(slot++, buffer);
+		args.Bind(list, pipeline, slot);
+		for (const auto& t : tables)
+			setTable(list, t.slot, t.handle);
+		dispatch(list, x, y, z);
+		g_acoActive.store(true, std::memory_order_relaxed);
+		return true;
+	}
+
+	// halo: rows of zeros around the image (the U-Net's pooling convs read 2 past it)
+	bool EnsureTensor(Tensor& t, uint32_t width, uint32_t height, uint32_t channels, uint32_t halo = 2,
+		TensorOrder order = TensorOrder::Planar)
+	{
+		const uint32_t pitch = order == TensorOrder::Planar ? (width + 15) / 16 * 16 + 18 : (width + 24 + 15) / 16 * 16;
+		if (t.buffer && t.width == width && t.height == height && t.channels == channels &&
+			t.rows == height + halo && t.order == order && t.padded == pitch)
 			return true;
 		if (t.buffer)
 			port.retired.push_back(std::move(t.buffer));
-		t = { nullptr, width, height, channels, (width + 15) / 16 * 16 + 18, height + halo };
+		t = { nullptr, width, height, channels, pitch, height + halo, order };
 		// The tail takes the reads of pixels past the image and the convs' stores of lanes outside it
 		t.buffer = CreateBuffer(uint64_t(channels / 16) * t.rows * t.padded * 16 + 65536);
 		return t.buffer != nullptr;
@@ -910,8 +1158,23 @@ namespace
 
 	// One repacking dispatch (PortCoarse.hlsl KIND 10..15): count threads, XeFG's buffers t0 / t1 -> out
 	void Repack(ID3D12GraphicsCommandList* list, const Kernel& kernel, ID3D12Resource* out, uint32_t count,
-		uint32_t cout, uint32_t chunks, uint32_t group, D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1 = {})
+		uint32_t cout, uint32_t chunks, uint32_t group, D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1 = {},
+		bool useAco = false)
 	{
+		if (useAco && kernel.acoDedicated.Active() && kernel.acoRepackIdx < 8)
+		{
+			constexpr UINT perLane[8] = { 4, 16, 4, 4, 4, 8, 16, 8 };
+			const UINT n = count / perLane[kernel.acoRepackIdx];
+			NativeArgs args{ n, cout, chunks, group };
+			args.Buffer(0, out);
+			args.Bind(list, kernel.acoDedicated, 1);
+			setTable(list, 2, t0);
+			if (t1.ptr)
+				setTable(list, 3, t1);
+			dispatch(list, (n + 63) / 64, 1, 1);
+			g_acoActive.store(true, std::memory_order_relaxed);
+			return;
+		}
 		Use(list, kernel);
 		const uint32_t constants[4] = { count, cout, chunks, group };
 		setConstants(list, 0, 4, constants, 0);
@@ -961,8 +1224,37 @@ namespace
 	// One of the port's 3x3 convs (PortConv.hlsl, PortConvDot.comp / .hlsl) from tensor src to dst, UAV barrier after it
 	void RecordConv(ID3D12GraphicsCommandList* list, Path path, const Kernel& kernel, const ConvConfig& cfg,
 		const Tensor& src, const Tensor& dst, ID3D12Resource* weights, ID3D12Resource* params, uint32_t posScale,
-		uint32_t shifts, uint32_t clamp)
+		uint32_t shifts, uint32_t clamp, bool useAco = false)
 	{
+		if (useAco && path == Path::AmdIntrinsics && dst.order == src.order)
+		{
+			const NativeAco::Pipeline* selected = nullptr;
+			if (dst.order == TensorOrder::ChannelRow && kernel.acoRefineRow.Active())
+				selected = &kernel.acoRefineRow;
+			else if (dst.order == TensorOrder::Planar && kernel.acoCoarseRows.Active())
+				selected = &kernel.acoCoarseRows;
+			else if (dst.order == TensorOrder::Planar && kernel.acoDedicated.Active())
+				selected = &kernel.acoDedicated;
+			if (selected)
+			{
+				NativeArgs args{ dst.width, dst.height, dst.padded, dst.rows, posScale, shifts, clamp,
+					src.width, src.height, src.padded, src.rows };
+				args.Buffer(0, weights);
+				args.Buffer(1, params);
+				args.Buffer(2, dst.buffer.Get());
+				args.Buffer(3, src.buffer.Get());
+				args.Bind(list, *selected, 4);
+				if (selected == &kernel.acoRefineRow)
+					dispatch(list, (dst.width + 15) / 16, (dst.height + 3) / 4, 1);
+				else if (selected == &kernel.acoCoarseRows)
+					dispatch(list, (dst.width + 15) / 16, (dst.height + 3) / 4, (dst.channels + 63) / 64);
+				else
+					dispatch(list, (dst.width + 3) / 4, (dst.height + 3) / 4, (dst.channels + 63) / 64);
+				g_acoActive.store(true, std::memory_order_relaxed);
+				UavBarrier(list);
+				return;
+			}
+		}
 		Use(list, kernel);
 		const bool dot = path == Path::DotProduct;
 		const uint32_t unitsX = dot ? 0 : ((dst.width + 15) / 16 + cfg.MT - 1) / cfg.MT;
@@ -1048,8 +1340,8 @@ namespace
 		const auto& k0 = *k[0];
 		const uint32_t w0 = k0[4], h0 = k0[5], w1 = (*k[1])[4], h1 = (*k[1])[5];
 		const int sizeClass = CoarseSizeClass(w1);
-		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In112, sizeClass);
-		const Blob conv = ConvBlob(r.path, ConvKind::In224, sizeClass);
+		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In112, sizeClass, Early(r.path));
+		const Blob conv = ConvBlob(r.path, ConvKind::In224, sizeClass, Early(r.path));
 		const bool k32 = K32(r.path);
 		if (!Ready(device.Get(), { B(PortCoarseIn), B(PortCoarseHead), B(PortRepack6468),
 			k32 ? B(PortRepackConvK32) : B(PortRepackConv), B(PortRepackParams), B(PortRepackHead),
@@ -1065,6 +1357,7 @@ namespace
 				return Result::Failed;
 
 		auto list = r.list;
+		const bool useAco = (r.path == Path::AmdIntrinsics) && EnsureAcoReady(device.Get(), r.nativeAco);
 		if (!Repacked(part, r.path) && !RepackCoarse(list, c, k32))
 			return Result::Failed;
 
@@ -1078,35 +1371,45 @@ namespace
 		UavBarrier(list);
 
 		// 6468: features + t -> 128 channels
-		Use(list, K(PortCoarseIn));
 		const uint32_t c0[12] = { w0, h0, t[0].padded, k0[9], k0[10], k0[2], k0[3], k0[6], k0[7], k0[11],
 			c[0].shader->clamp, 0 };
-		setConstants(list, 0, 12, c0, 0);
-		setTable(list, 1, features);
-		setSrv(list, 2, part.weights[0]->GetGPUVirtualAddress());
-		setSrv(list, 3, part.params[0]->GetGPUVirtualAddress());
-		setUav(list, 4, t[0].buffer->GetGPUVirtualAddress());
-		dispatch(list, (w0 * h0 + 63) / 64, 128 / 16, 1);
+		if (!(useAco && AcoEdgePass(list, K(PortCoarseIn).acoDedicated, c0,
+			{ part.weights[0].Get(), part.params[0].Get(), t[0].buffer.Get() }, { { 1, features } },
+			(w0 + 3) / 4, (h0 + 3) / 4, 2)))
+		{
+			Use(list, K(PortCoarseIn));
+			setConstants(list, 0, 12, c0, 0);
+			setTable(list, 1, features);
+			setSrv(list, 2, part.weights[0]->GetGPUVirtualAddress());
+			setSrv(list, 3, part.params[0]->GetGPUVirtualAddress());
+			setUav(list, 4, t[0].buffer->GetGPUVirtualAddress());
+			dispatch(list, (w0 * h0 + 63) / 64, 128 / 16, 1);
+		}
 		UavBarrier(list);
 
 		// 11764 and 12068 x6: 3x3 convs on wave matrices or dot products
 		for (uint32_t i = 1; i < 8; i++)
 			RecordConv(list, r.path, K(i == 1 ? convDown.data : conv.data),
 				Config(r.path, i == 1 ? ConvKind::Stride2In112 : ConvKind::In224, sizeClass), t[i - 1], t[i],
-				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp);
+				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp, useAco);
 
 		// 6972: head on (last + first 224-channel tensor) -> XeFG's flow buffer
 		const auto& kh = *k[8];
-		Use(list, K(PortCoarseHead));
 		const uint32_t ch[12] = { t[7].width, t[7].height, kh[2], kh[7], kh[8], t[7].padded, t[1].padded,
 			c[8].shader->clamp, 0, 0, 0, 0 };
-		setConstants(list, 0, 12, ch, 0);
-		setUav(list, 1, t[7].buffer->GetGPUVirtualAddress());
-		setUav(list, 2, t[1].buffer->GetGPUVirtualAddress());
-		setSrv(list, 3, part.weights[8]->GetGPUVirtualAddress());
-		setSrv(list, 4, part.params[8]->GetGPUVirtualAddress());
-		setTable(list, 5, flow);
-		dispatch(list, kh[2] / 2 * t[7].height, 1, 1);
+		if (!(useAco && AcoEdgePass(list, K(PortCoarseHead).acoDedicated, ch,
+			{ t[7].buffer.Get(), t[1].buffer.Get(), part.weights[8].Get(), part.params[8].Get() }, { { 4, flow } },
+			((kh[2] / 2) * t[7].height + 7) / 8, 1, 1)))
+		{
+			Use(list, K(PortCoarseHead));
+			setConstants(list, 0, 12, ch, 0);
+			setUav(list, 1, t[7].buffer->GetGPUVirtualAddress());
+			setUav(list, 2, t[1].buffer->GetGPUVirtualAddress());
+			setSrv(list, 3, part.weights[8]->GetGPUVirtualAddress());
+			setSrv(list, 4, part.params[8]->GetGPUVirtualAddress());
+			setTable(list, 5, flow);
+			dispatch(list, kh[2] / 2 * t[7].height, 1, 1);
+		}
 		UavBarrier(list);
 		return Result::Done;
 	}
@@ -1165,18 +1468,23 @@ namespace
 		const Blob in = r.path == Path::LinAlg ? LinAlgRefineIn()
 			: r.path == Path::CooperativeMatrix ? B(PortRefineInCoop)
 			: r.path == Path::DotProduct ? B(PortRefineInDot) : RefineInBlob();
-		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass);
-		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass);
+		const Blob convDown = ConvBlob(r.path, ConvKind::Stride2In32, sizeClass, Early(r.path));
+		const Blob conv = ConvBlob(r.path, ConvKind::In64, sizeClass, Early(r.path));
 		if (!Ready(device.Get(), { B(PortRefineHead), B(PortRepack16432), k32 ? B(PortRepackConvK32) : B(PortRepackConv),
 			B(PortRepackParams), in, convDown, conv }))
 			return Result::NotReady;
 
 		auto& part = port.refine;
-		auto& t = part.tensors;
-		if (!EnsureTensor(t[0], w0, h0, 32))
+		const bool useAco = (r.path == Path::AmdIntrinsics) && EnsureAcoReady(device.Get(), r.nativeAco);
+		const bool useAcoRow = useAco && K(in.data).acoRefineRow.Active() &&
+			K(convDown.data).acoRefineRow.Active() && K(conv.data).acoRefineRow.Active() &&
+			K(PortRefineHead).acoRefineRow.Active();
+		const TensorOrder order = useAcoRow ? TensorOrder::ChannelRow : TensorOrder::Planar;
+		Tensor* t = useAcoRow ? port.refineRowTensors : part.tensors;
+		if (!EnsureTensor(t[0], w0, h0, 32, 2, order))
 			return Result::Failed;
 		for (uint32_t i = 1; i < 8; i++)
-			if (!EnsureTensor(t[i], w1, h1, 64))
+			if (!EnsureTensor(t[i], w1, h1, 64, 2, order))
 				return Result::Failed;
 
 		auto list = r.list;
@@ -1194,45 +1502,56 @@ namespace
 
 		// 16432: warped features + 1/4 flow + t -> 32 channels, on wave matrices or (one thread per pixel and 16
 		// channels) dot products
-		Use(list, K(in.data));
 		uint32_t c0[16] = {};
 		std::copy_n(k0.begin(), 12, c0);
 		c0[12] = t[0].padded, c0[13] = (w0 + 15) / 16;
-		setConstants(list, 0, 16, c0, 0);
-		setTable(list, 1, flow);
-		setTable(list, 2, features);
-		setSrv(list, 3, part.weights[0]->GetGPUVirtualAddress());
-		setSrv(list, 4, part.params[0]->GetGPUVirtualAddress());
-		setUav(list, 5, t[0].buffer->GetGPUVirtualAddress());
-		if (r.path == Path::AmdIntrinsics)
-			setUav(list, 6, port.magic->GetGPUVirtualAddress());
-		if (r.path == Path::DotProduct)
-			dispatch(list, (w0 * h0 + 63) / 64, 32 / 16, 1);
-		else
-			dispatch(list, (c0[13] * h0 + 3) / 4, 1, 1);
+		if (!(useAcoRow && AcoEdgePass(list, K(in.data).acoRefineRow, c0,
+			{ part.weights[0].Get(), part.params[0].Get(), t[0].buffer.Get() }, { { 1, flow }, { 2, features } },
+			(w0 + 7) / 8, (h0 + 3) / 4, 1)))
+		{
+			Use(list, K(in.data));
+			setConstants(list, 0, 16, c0, 0);
+			setTable(list, 1, flow);
+			setTable(list, 2, features);
+			setSrv(list, 3, part.weights[0]->GetGPUVirtualAddress());
+			setSrv(list, 4, part.params[0]->GetGPUVirtualAddress());
+			setUav(list, 5, t[0].buffer->GetGPUVirtualAddress());
+			if (r.path == Path::AmdIntrinsics)
+				setUav(list, 6, port.magic->GetGPUVirtualAddress());
+			if (r.path == Path::DotProduct)
+				dispatch(list, (w0 * h0 + 63) / 64, 32 / 16, 1);
+			else
+				dispatch(list, (c0[13] * h0 + 3) / 4, 1, 1);
+		}
 		UavBarrier(list);
 
 		// 20336 and 20832 x6
 		for (uint32_t i = 1; i < 8; i++)
 			RecordConv(list, r.path, K(i == 1 ? convDown.data : conv.data),
 				Config(r.path, i == 1 ? ConvKind::Stride2In32 : ConvKind::In64, sizeClass), t[i - 1], t[i],
-				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp);
+				part.weights[i].Get(), part.params[i].Get(), (*k[i])[9], (*k[i])[10], c[i].shader->clamp, useAcoRow);
 
 		// 5860: head on (last + first 64-channel tensor) -> XeFG's flow buffer
 		const auto& kh = *k[8];
-		Use(list, K(PortRefineHead));
 		uint32_t ch[16] = {};
 		std::copy_n(kh.begin(), (std::min)(kh.size(), size_t(12)), ch);
 		// XeFG's threads: 8 x 8 per group of its dispatch
 		const uint32_t gx = c[8].groups[0] * 8, gy = c[8].groups[1] * 8;
+		const uint32_t headH = (std::min)(kh[5] / 2, gy);
 		ch[12] = t[7].padded, ch[13] = t[1].padded, ch[14] = h1, ch[15] = gx | gy << 16;
-		setConstants(list, 0, 16, ch, 0);
-		setUav(list, 1, t[7].buffer->GetGPUVirtualAddress());
-		setUav(list, 2, t[1].buffer->GetGPUVirtualAddress());
-		setTable(list, 3, headWeights);
-		setTable(list, 4, headBias);
-		setTable(list, 5, out);
-		dispatch(list, (gx * (std::min)(kh[5] / 2, gy) * 4 + 63) / 64, 1, 1);
+		if (!(useAcoRow && AcoEdgePass(list, K(PortRefineHead).acoRefineRow, ch,
+			{ t[7].buffer.Get(), t[1].buffer.Get() }, { { 1, headWeights }, { 2, headBias }, { 4, out } },
+			(gx + 15) / 16, (headH + 3) / 4, 1)))
+		{
+			Use(list, K(PortRefineHead));
+			setConstants(list, 0, 16, ch, 0);
+			setUav(list, 1, t[7].buffer->GetGPUVirtualAddress());
+			setUav(list, 2, t[1].buffer->GetGPUVirtualAddress());
+			setTable(list, 3, headWeights);
+			setTable(list, 4, headBias);
+			setTable(list, 5, out);
+			dispatch(list, (gx * headH * 4 + 63) / 64, 1, 1);
+		}
 		UavBarrier(list);
 		return Result::Done;
 	}
@@ -1299,7 +1618,7 @@ namespace
 		const uint32_t W = (*k[0])[0], H = (*k[0])[1];
 		const int sizeClass = UNetSizeClass(W, H);
 		const bool dot = r.path == Path::DotProduct;
-		const auto& variants = UNetVariants(r.path)[sizeClass];
+		const auto& variants = UNetVariants(r.path, Early(r.path))[sizeClass];
 		const auto& dots = PortUNetDotDxilLayers[port.dotTable][sizeClass];
 		// A layer's kernel, and whether it computes the up layer's input itself
 		const auto blobOf = [&](uint32_t i)
@@ -1325,8 +1644,9 @@ namespace
 
 		// The SPIR-V paths' up pass is PortUNetUp.comp
 		const bool vulkan = r.path == Path::CooperativeMatrix;
-		const Blob upKernel = vulkan ? B(PortUNetUpCoop) : B(PortUNetUp);
-		const Blob upTexKernel = vulkan ? B(PortUNetUpTexCoop) : B(PortUNetUpTex);
+		const bool quads = !vulkan && port.quadUps;
+		const Blob upKernel = vulkan ? B(PortUNetUpCoop) : quads ? B(PortUNetUpQuad) : B(PortUNetUp);
+		const Blob upTexKernel = vulkan ? B(PortUNetUpTexCoop) : quads ? B(PortUNetUpTexQuad) : B(PortUNetUpTex);
 		const bool k32 = K32(r.path);
 		std::vector<Blob> wanted = { k32 ? B(PortRepackUNetK32) : B(PortRepackUNet), B(PortRepackUNetParams), upKernel,
 			upTexKernel };
@@ -1345,6 +1665,7 @@ namespace
 		}
 
 		auto list = r.list;
+		const bool useAco = (r.path == Path::AmdIntrinsics) && EnsureAcoReady(device.Get(), r.nativeAco);
 		if (!Repacked(part, r.path) && !RepackUNet(list, c, k32))
 			return Result::Failed;
 
@@ -1364,6 +1685,55 @@ namespace
 			const Tensor* in = i > 0 ? &t[i - 1] : nullptr;
 			const Tensor* skip = d.kind == UNetKind::Up && d.skip >= 0 ? &t[d.skip] : nullptr;
 
+			if (useAco && i <= 3 && K(v.blob).acoColumnPool.Active())
+			{
+				const auto& dst = t[i];
+				const auto& kernel = K(v.blob);
+				const UINT blocksPerWave = i >= 2 ? 2u : 1u;
+				const UINT channelWaves = (std::min)(4u, dst.channels / (16u * blocksPerWave));
+				const UINT tileHeight = 4u / channelWaves;
+				NativeArgs args{ dst.width, dst.height, dst.padded, dst.rows, in ? in->width : W, in ? in->height : H,
+					in ? in->padded : 0u, in ? in->rows : 0u };
+				args.Buffer(0, part.weights[i].Get());
+				args.Buffer(1, part.params[i].Get());
+				args.Buffer(2, dst.buffer.Get());
+				if (in)
+					args.Buffer(3, in->buffer.Get());
+				args.Bind(list, kernel.acoColumnPool, in ? 4u : 3u);
+				if (!in)
+					setTable(list, 1, input);
+				dispatch(list, (dst.width + 15) / 16, (dst.height + tileHeight - 1) / tileHeight,
+					dst.channels / (channelWaves * blocksPerWave * 16));
+				g_acoActive.store(true, std::memory_order_relaxed);
+				UavBarrier(list);
+				continue;
+			}
+			if (useAco && i >= 4 && i <= 10 &&
+				(K(v.blob).acoColumnLoad.Active() || K(v.blob).acoPaddedDecoder.Active()))
+			{
+				const auto& dst = t[i];
+				const auto& kernel = K(v.blob);
+				const auto& pipe = kernel.acoPaddedDecoder.Active() ? kernel.acoPaddedDecoder : kernel.acoColumnLoad;
+				const UINT channels = (std::min)(4u, dst.channels / 16u);
+				NativeArgs args{ dst.width, dst.height, dst.padded, dst.rows, in->width, in->height, in->padded, in->rows,
+					skip ? skip->padded : 0u, skip ? skip->rows : 0u, 0u, 0u };
+				args.Buffer(0, part.weights[i].Get());
+				args.Buffer(1, part.params[i].Get());
+				args.Buffer(2, dst.buffer.Get());
+				args.Buffer(3, in->buffer.Get());
+				if (skip)
+				{
+					args.Buffer(4, skip->buffer.Get());
+					args.Buffer(5, in->buffer.Get());
+				}
+				args.Bind(list, pipe, skip ? 6u : 4u);
+				dispatch(list, (dst.width + 15) / 16, (dst.height + 16 / channels - 1) / (16 / channels),
+					dst.channels / (16 * channels));
+				g_acoActive.store(true, std::memory_order_relaxed);
+				UavBarrier(list);
+				continue;
+			}
+
 			if (d.kind == UNetKind::Up && !fused(i))
 			{
 				// skip + upsampled previous output -> the conv's input
@@ -1377,7 +1747,8 @@ namespace
 				setUav(list, 3, up.buffer->GetGPUVirtualAddress());
 				if (!skip)
 					setTable(list, 4, input);
-				dispatch(list, (up.width * up.height + 63) / 64, d.cin / 16, 1);
+				const uint32_t threads = quads ? (up.width + 1) / 2 * ((up.height + 1) / 2) : up.width * up.height;
+				dispatch(list, (threads + 63) / 64, d.cin / 16, 1);
 				UavBarrier(list);
 				in = &up;
 			}
@@ -1444,6 +1815,8 @@ namespace
 	// XeFG's own dispatches as captured, when the port can't take them
 	void Replay(Recording& r)
 	{
+		if (r.probe)
+			r.probe->replayed += static_cast<uint32_t>(r.captured.size());
 		for (const auto& c : r.captured)
 		{
 			Apply(r.list, c.rootSignature, c.pso, c.args);
@@ -1675,12 +2048,18 @@ namespace
 			auto it = shaders.find(pso);
 			r->shader = it == shaders.end() ? nullptr : &it->second;
 		}
-		if (padSplat)
+		auto* observed = On(list);
+		if (observed)
+			observed->splatBound = false;
+		if (padSplat || (observed && observed->probe && observed->probe->timer))
 		{
 			std::scoped_lock guard(splatLock);
 			for (const auto& splat : splats)
 				if (splat.xefg.Get() == pso)
-					pso = splat.padded.Get();
+				{
+					if (observed) observed->splatBound = true;
+					if (padSplat) pso = splat.padded.Get();
+				}
 		}
 		return pso;
 	}
@@ -1773,8 +2152,33 @@ namespace
 
 	__declspec(noinline) void DispatchSeen(ID3D12GraphicsCommandList* list, Recording* r, UINT x, UINT y, UINT z)
 	{
+		if (auto* probe = r->probe)
+		{
+			++probe->seen;
+#ifdef NR_XEFG_TEST_BINDINGS
+			XeFgBindings::Dispatch(list, r->pso, *probe,
+				r->shader ? LayerNames[int(r->shader->layer)] : "unknown", x, y, z);
+#endif
+			if (!r->shader)
+				++probe->unknown;
+			else
+			{
+				switch (r->shader->layer)
+				{
+				case Layer::CoarseIn: ++probe->coarse; break;
+				case Layer::RefineIn: ++probe->refine; break;
+				case Layer::FlowUp: ++probe->up; break;
+				case Layer::UNet0: ++probe->fusion; break;
+				default: break;
+				}
+			}
+		}
 		if (Shared(*r, x, y, z))
+		{
+			if (r->probe)
+				++r->probe->skipped;
 			return;
+		}
 		Retime(*r);
 
 		if (r->path == Path::None)
@@ -1785,6 +2189,22 @@ namespace
 			(!r->shader || PartOf(r->shader->layer) != PartOf(r->captured.front().shader->layer)))
 			Fail(*r, PartOf(r->captured.front().shader->layer));
 
+		if (r->probe && (r->splatBound || (r->shader && r->shader->layer == Layer::FlowUp)))
+		{
+			const auto& probe = *r->probe;
+			const auto stage = r->splatBound ? Timing::Stage::Splat : Timing::Stage::Upsample;
+			if (!r->splatBound)
+			{
+				std::scoped_lock guard(lock);
+				Log::Info("XeFG-Up cycle={} first={} ordinal={} dispatch={} srv0={} srv1={} uav0={} barriers={}",
+					probe.cycle, probe.first, probe.up, probe.seen, Descriptor(*r, Srv, 0).ptr,
+					Descriptor(*r, Srv, 1).ptr, Descriptor(*r, Uav, 0).ptr, probe.barriers);
+			}
+			Timing::MarkStage(probe.timer, stage, true);
+			dispatch(list, x, y, z);
+			Timing::MarkStage(probe.timer, stage, false);
+			return;
+		}
 		if (!r->shader || r->shader->layer == Layer::FlowUp || partOff[PartOf(r->shader->layer)] ||
 			!Ports(r->path, PartOf(r->shader->layer)))
 			return dispatch(list, x, y, z);
@@ -1796,6 +2216,10 @@ namespace
 		if (layer != Layer::CoarseHead && layer != Layer::RefineHead && !unet)
 			return;
 
+		const auto stage = unet ? Timing::Stage::Fusion :
+			layer == Layer::CoarseHead ? Timing::Stage::Coarse : Timing::Stage::Refine;
+		const auto timer = r->probe ? r->probe->timer : nullptr;
+		Timing::MarkStage(timer, stage, true);
 		auto result = Result::Failed;
 		{
 			std::scoped_lock guard(lock);
@@ -1806,6 +2230,11 @@ namespace
 		}
 
 		recordedPath[PartOf(layer)].store(result == Result::Done ? r->path : Path::None, std::memory_order_relaxed);
+		if (r->probe && result == Result::Done)
+		{
+			if (layer == Layer::CoarseHead) ++r->probe->coarsePorted;
+			if (layer == Layer::RefineHead) ++r->probe->refinePorted;
+		}
 
 		if (result == Result::NotReady)
 		{
@@ -1815,9 +2244,25 @@ namespace
 		else if (result == Result::Failed)
 		{
 			Fail(*r, PartOf(layer));
+			Timing::MarkStage(timer, stage, false);
 			return;
 		}
 
+		Timing::MarkStage(timer, stage, false);
+		if (r->probe && !unet)
+		{
+			const auto& probe = *r->probe;
+			const bool coarse = layer == Layer::CoarseHead;
+			const auto ordinal = coarse ? probe.coarse : probe.refine;
+			const auto phase = probe.first + ordinal;
+			const auto* words = Constants(r->captured.front());
+			const int raw = words && words->size() == 12 ? int((*words)[11]) : -1;
+			std::scoped_lock guard(lock);
+			Log::Info("XeFG-Phase cycle={} first={} net={} ordinal={} dispatch={} predicted={}/{} b0word11={} "
+				"srv0={} uav0={} barriers={} ported={}", probe.cycle, probe.first, coarse ? "coarse" : "refine",
+				ordinal, probe.seen, phase, probe.total + 1, raw, Descriptor(r->captured.front(), Srv, 0).ptr,
+				Descriptor(r->captured.back(), Uav, 0).ptr, probe.barriers, int(result == Result::Done));
+		}
 		r->captured.clear();
 		// XeFG's state as it left it
 		Apply(list, r->rootSignature, r->pso, r->args);
@@ -1866,41 +2311,67 @@ namespace
 			entry.original[m] = vtable[slots[m]];
 		}
 		// The originals are in place before any hook of this class can run
-		classCount = count + 1;
+		classCount.store(count + 1, std::memory_order_release);
 		PinThisModule();
+		size_t minSlot = SIZE_MAX, maxSlot = 0;
 		for (size_t m = 0; m < Methods; m++)
 		{
 			if (!hooks[m].second)
 				continue;
-			DWORD protection;
-			VirtualProtect(&vtable[slots[m]], sizeof(void*), PAGE_READWRITE, &protection);
-			vtable[slots[m]] = hooks[m].second;
-			VirtualProtect(&vtable[slots[m]], sizeof(void*), protection, &protection);
+			if (slots[m] < minSlot) minSlot = slots[m];
+			if (slots[m] > maxSlot) maxSlot = slots[m];
+		}
+		if (minSlot <= maxSlot)
+		{
+			DWORD protection = 0;
+			const size_t spanBytes = (maxSlot - minSlot + 1) * sizeof(void*);
+			if (VirtualProtect(&vtable[minSlot], spanBytes, PAGE_READWRITE, &protection))
+			{
+				for (size_t m = 0; m < Methods; m++)
+				{
+					if (!hooks[m].second)
+						continue;
+					InterlockedExchangePointer(&vtable[slots[m]], hooks[m].second);
+				}
+				DWORD ignored = 0;
+				VirtualProtect(&vtable[minSlot], spanBytes, protection, &ignored);
+			}
+			else
+			{
+				Log::Warn("Network port: VirtualProtect failed on command list vtable (err={}), disabling port", GetLastError());
+				off = true;
+				return;
+			}
 		}
 		if (count > 0)
 			Log::Info("Network port: XeFG records into another command list class ({} so far)", count + 1);
 	}
 } // namespace
 
-void NetworkPort::OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t size)
+void NetworkPort::OnPipeline(ID3D12PipelineState* pso, ID3D12RootSignature* xefgRootSignature, const void* blob, size_t size)
 {
 	if (!pso || !blob || creatingKernel)
 		return;
 
 	const uint64_t hash = Fnv(blob, size);
+#ifdef NR_XEFG_TEST_BINDINGS
+	XeFgBindings::Pipeline(pso, size, hash, blob);
+#endif
 
-	if (size == SplatSize && hash == SplatHash)
+	// Build 35 Model 18 inverted depth. Preserve the existing default for this newly recognized variant.
+	const bool inverted = size == 4004 && hash == 0x93ba36c35641a467;
+	if (inverted || (size == SplatSize && hash == SplatHash))
 	{
-		// XeFG's shaders carry their root signature
+		char setting[8]{};
+		if (inverted && (GetEnvironmentVariableA("DLSSG_TO_XEFG_PADDED_SPLAT", setting, sizeof(setting)) != 1 || setting[0] != '1'))
+			return;
+		// Use XeFG's actual signature: ReShade add-ons can extend the embedded one.
 		ComPtr<ID3D12Device> device;
-		ComPtr<ID3D12RootSignature> rootSignature;
 		Splat splat{ pso };
-		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-		desc.CS = { XeFGSplatPadded, sizeof(XeFGSplatPadded) };
+		const auto padded = inverted ? B(XeFGSplatPaddedInverted) : B(XeFGSplatPadded);
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{ xefgRootSignature, { padded.data, padded.size } };
 		creatingKernel = true;
-		const bool created = SUCCEEDED(pso->GetDevice(IID_PPV_ARGS(&device))) &&
-			SUCCEEDED(device->CreateRootSignature(0, blob, size, IID_PPV_ARGS(&rootSignature))) &&
-			(desc.pRootSignature = rootSignature.Get(), true) &&
+		const bool created = xefgRootSignature && SUCCEEDED(pso->GetDevice(IID_PPV_ARGS(&device))) &&
 			SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&splat.padded)));
 		creatingKernel = false;
 
@@ -1986,6 +2457,8 @@ void NetworkPort::Release(ID3D12Device* device)
 
 		for (auto& recorded : recordedPath)
 			recorded.store(Path::None, std::memory_order_relaxed);
+		g_acoActive.store(false, std::memory_order_relaxed);
+		g_acoTarget.store("none", std::memory_order_relaxed);
 		port = Port{};
 		generation++;
 		shaders.clear();
@@ -2030,7 +2503,37 @@ void NetworkPort::ReplacementFailed()
 	flowUnscaled = true;
 }
 
-void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat)
+NetworkPort::AcoSupport NetworkPort::TestAcoDevice(ID3D12Device* device)
+{
+	return NativeAco::TestDriver(device);
+}
+
+const char* NetworkPort::AcoBlockReason(AcoSupport support)
+{
+	switch (support)
+	{
+	case AcoSupport::Unsupported: return "Requires native DX12, AMD RX 9000 (755x/759x) or Navi 31 (744C) and readable driver version.";
+	case AcoSupport::MatrixFailed: return "WMMA layout self-test failed, mismatched the GPU or was skipped.";
+	case AcoSupport::ImportFailed: return "AMD PAL ELF support or ACO test pipeline import failed.";
+	case AcoSupport::DispatchFailed: return "ACO GPU self-test failed during dispatch or readback.";
+	case AcoSupport::MatrixReadbackFailed: return "ACO matrix or workgroup coordinate readback failed.";
+	case AcoSupport::CacheFailed: return "Could not save the ACO self-test result on this device.";
+	default: return "";
+	}
+}
+
+bool NetworkPort::AcoActive()
+{
+	return g_acoActive.load(std::memory_order_relaxed);
+}
+
+const char* NetworkPort::AcoTargetName()
+{
+	return g_acoTarget.load(std::memory_order_relaxed);
+}
+
+void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, Pair pair, bool paddedSplat,
+	DispatchProbe* probe, bool nativeAco)
 {
 	static const bool ownSplat = []
 		{
@@ -2096,6 +2599,12 @@ void NetworkPort::Begin(ID3D12GraphicsCommandList* list, Path path, float time, 
 
 	static thread_local Recording r;
 	r = Recording{ list, path, time };
+	r.probe = probe;
+	r.nativeAco = nativeAco && (path == Path::AmdIntrinsics);
+	if (!r.nativeAco)
+		g_acoActive.store(false, std::memory_order_relaxed);
+	if (probe)
+		probe->attached = true;
 	recording = &r;
 
 	std::scoped_lock guard(lock);

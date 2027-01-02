@@ -1,0 +1,64 @@
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -2658,6 +2658,17 @@
+     return o_WaitForPresent2KHR(device, swapchain, pPresentWait2Info);
+ }
+ 
++// Optional Vulkan HUD observer. Preserve the existing submission/guides chain.
++static PFN_vkVoidFunction CoGpuHudProc(const char* name, PFN_vkVoidFunction next)
++{
++    if (!next) return next;
++    using Wrap = PFN_vkVoidFunction (*)(const char*, PFN_vkVoidFunction);
++    auto plugin = KernelBaseProxy::GetModuleHandleW_()(L"2radeonnr_vk.asi");
++    if (!plugin) return next;
++    auto wrap = reinterpret_cast<Wrap>(KernelBaseProxy::GetProcAddress_()(plugin, "TwoRadeonNrVkHudProc"));
++    return wrap ? wrap(name, next) : next;
++}
++
+ VALIDATE_HOOK(hkvkGetInstanceProcAddr, PFN_vkGetInstanceProcAddr)
+ PFN_vkVoidFunction hkvkGetInstanceProcAddr(VkInstance instance, const char* pName)
+ {
+@@ -2724,15 +2735,15 @@
+         return lowLatencyInput;
+ 
+     if (auto command = CoGpuCommandHook(pName))
+-        return command;
++        return CoGpuHudProc(pName, command);
+     if (std::strcmp(pName, "vkQueueSubmit") == 0)
+-        return reinterpret_cast<PFN_vkVoidFunction>(CoGpuQueueSubmit);
++        return CoGpuHudProc(pName, reinterpret_cast<PFN_vkVoidFunction>(CoGpuQueueSubmit));
+ 
+     auto result = VulkanSpoofing::hkvkGetInstanceProcAddr(orgFunc, pName);
+     if (result != VK_NULL_HANDLE)
+-        return result;
+-
+-    return orgFunc;
++        return CoGpuHudProc(pName, result);
++
++    return CoGpuHudProc(pName, orgFunc);
+ }
+ 
+ // FFX's Vulkan dlls get the provider of the driver through it
+@@ -2805,16 +2816,16 @@
+     if (CoGpuRrGuidesAvailable(device))
+     {
+         if (auto command = CoGpuCommandHook(pName))
+-            return command;
++            return CoGpuHudProc(pName, command);
+         if (auto submit = CoGpuSubmitHook(pName))
+-            return submit;
++            return CoGpuHudProc(pName, submit);
+     }
+ 
+     auto result = VulkanSpoofing::hkvkGetDeviceProcAddr(orgFunc, pName);
+     if (result != VK_NULL_HANDLE)
+-        return result;
+-
+-    return orgFunc;
++        return CoGpuHudProc(pName, result);
++
++    return CoGpuHudProc(pName, orgFunc);
+ }
+ 
+ void VulkanHooks::SetLowLatencySwapchain(VkSwapchainKHR swapchain)

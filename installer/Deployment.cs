@@ -782,6 +782,7 @@ namespace RadeonInstaller
                 if (!installOptiPatcher && !File.Exists(Paths.Under(game.Root, OptiIni))) opti.Set("Plugins", "LoadAsiPlugins", "false");
             }
             if (installOptiPatcher) opti.Set("Plugins", "LoadAsiPlugins", "true");
+            if (options.DisableFakeNvapi) opti.Set("fakenvapi", "UseFakenvapi", "false");
             AddText(game, record, plan, targets, OptiIni, opti.ToString());
             if (installNr)
             {
@@ -1141,6 +1142,26 @@ namespace RadeonInstaller
                             throw new IOException(optBinName + " 校验失败（基础权重或差分不匹配）。");
                         resolved[optBinName] = cacheOpt;
                         optBin = cacheOpt;
+                    }
+
+                    string rdna4BinName = modelName + "_RDNA4.bin";
+                    if (plan.GeneratedWeights.Contains(rdna4BinName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        string rdna4Bin = findBin(rdna4BinName);
+                        string expectedRdna4Sha = ReadExpectedSha256(modelName + @"\" + rdna4BinName + ".sha256");
+                        if (rdna4Bin == null || !Paths.Same(Paths.Hash(rdna4Bin), expectedRdna4Sha))
+                        {
+                            string baseBinName = modelName == Settings.Silver ? "CC_SILVER_AARDWOLD.bin" : "CC_SMALL_FP8.bin";
+                            string baseBin = findBin(baseBinName);
+                            if (baseBin == null) throw new IOException("缺少基础权重 " + baseBinName + "。");
+                            Payload rdna4Delta = RequireModelTool(modelName + @"\" + modelName + "_RDNA4.delta");
+                            report("正在生成 " + rdna4BinName + "…");
+                            string cacheRdna4 = Path.Combine(cacheDir, rdna4BinName);
+                            Paths.AtomicWrite(cacheRdna4, tmp => ApplyDeltaPatch(baseBin, Paths.Under(appRoot, rdna4Delta.Source), tmp));
+                            if (!Paths.Same(Paths.Hash(cacheRdna4), expectedRdna4Sha))
+                                throw new IOException(rdna4BinName + " 校验失败（基础权重或 RDNA4 差分不匹配）。");
+                            resolved[rdna4BinName] = cacheRdna4;
+                        }
                     }
 
                     bool needInt4 = plan.GeneratedWeights.Contains(modelName + "_INT4.bin", StringComparer.OrdinalIgnoreCase);

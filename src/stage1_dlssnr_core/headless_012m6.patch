@@ -1,0 +1,1251 @@
+--- a/core/nr_ini_network.hpp
++++ b/core/nr_ini_network.hpp
+@@ -8,6 +8,7 @@
+ #include "nr_path_u8.hpp"
+ #ifdef _WIN32
+ #include "nr_path_win.hpp"
++#include "nr_pe_log.hpp"
+ #endif
+ 
+ namespace nr {
+@@ -46,7 +47,7 @@
+ #ifdef _WIN32
+     static const bool installed = [] {
+         std::error_code ec;
+-        const auto data = nr::u8::path(nr::u8::module_file(nullptr)).parent_path() / "dlssnr-amd";
++        const auto data = nr::u8::path(nr::pe::module_folder()) / "dlssnr-amd";
+         return std::filesystem::is_regular_file(data / silver_pack(true), ec) || std::filesystem::is_regular_file(data / small_pack(true), ec);
+     }();
+     return installed;
+--- a/core/nr_renodx.cpp
++++ b/core/nr_renodx.cpp
+@@ -1961,7 +1961,7 @@
+     // reader of work0 Loads its own texels (no filtering) before the frame is written - so the frame is work0, no
+     // linearize. NR_RDX_W0_FRAME=0: as before.
+     static const bool w0_frame_off = [] { const char* e = std::getenv("NR_RDX_W0_FRAME"); return e && e[0] == '0'; }();
+-    // B10G11R11 too: every 11/10-bit pattern reads the same 32-bit floats directly and through work0's RGBA16F
++    // B10G11R11 and E5B9G9R9 too: their patterns read as 32-bit floats directly and through work0's RGBA16F
+     // (half/r11_copy) - but not when pass 0 has no strength (its copy of the running image, vkCmdCopyImage, needs
+     // work0's format).
+     float t0 = 0.f, c0 = 0.f;
+--- a/pe/nr_clean_ngx_stubs.cpp
++++ b/pe/nr_clean_ngx_stubs.cpp
+@@ -1,5 +1,5 @@
+ // Clean stubs for dlssnr_core.dll (2077FSR Stage 1):
+-// Disables NR Control DXGI Present hook, input/cursor MinHook thread, D3D12 passthrough, and OptiScaler binary patching.
++// Disables NR Control DXGI Present hook, input/cursor MinHook thread, and OptiScaler binary patching.
+ #include "nr_pe_menu.hpp"
+ #include "nr_pe_control.hpp"
+ #include "nr_pe_optifix.hpp"
+@@ -33,6 +33,7 @@
+ }  // namespace nr::pe::menu
+ 
+ namespace nr::pe::control {
++void layer_reuse_failed(int, const char*) {}
+ nr::control::Shared* page() {
+     static nr::control::Shared s = [] {
+         nr::control::Shared v{};
+@@ -55,28 +56,6 @@
+ }  // namespace nr::pe::control
+ 
+ namespace nr::pe::d3d12_passthrough {
+-const char* canary_name(Canary) { return "disabled"; }
+-void start() {}
+-bool enabled() { return false; }
+-void on_device(ID3D12Device*) {}
+-Canary canary() { return Canary::kNotRun; }
+-nr::arch::GpuArch arch() { return nr::arch::GpuArch::unknown; }
+-uint32_t gfx11_mach() { return 0; }
+-void set_gfx11_mach(uint32_t) {}
+-void set_enabled(bool) {}
+-std::wstring aco_folder() { return {}; }
+-Status status() { return {}; }
+-void note_backend(const char*, bool, bool) {}
+-void note_backend_produced(bool) {}
+-bool backend_produced() { return false; }
+-void note_network(const char*) {}
+ void draw_network() {}
+ void draw_panel() {}
+-PassthroughNetStatus backend_net_status() { return {}; }
+-void release_renodx_feature(uint64_t) {}
+-bool evaluate_backend(const nr::dlssnr::D3d12BackendFrame&) { return false; }
+-bool wilsjo2_ready(ID3D12Device*, ID3D12GraphicsCommandList*, uint32_t, uint32_t, std::string*, bool*) {
+-    return false;
+-}
+-void abandon_at_exit() {}
+ }  // namespace nr::pe::d3d12_passthrough
+--- a/pe/nr_d3d12_direct_state.cpp
++++ b/pe/nr_d3d12_direct_state.cpp
+@@ -1038,7 +1038,9 @@
+     if (waiting_reset) *waiting_reset = false;
+     dev = nr::pe::split::unwrap_d3d12_object(dev);
+     ID3D12GraphicsCommandList* const real_cl = nr::pe::split::unwrap_d3d12_object(cl);
+-    if (!install_hooks(dev, real_cl, why)) return false;
++    // The dedicated worker provides explicit recording and queue notifications.
++    // Keep the list vtable, active-cut and state checks below; never hook game methods.
++    if (!dev || !real_cl) return false;
+     if (!cl) {
+         if (why) *why = "null command list";
+         return false;
+@@ -1162,6 +1164,12 @@
+     direct_state_of(list)->reset(nullptr);
+ }
+ 
++void reset_list_state(ID3D12GraphicsCommandList* list) {
++    list = nr::pe::split::unwrap_d3d12_object(list);
++    if (!list) return;
++    direct_state_of(list)->reset(nullptr);
++}
++
+ bool completed(const nr::gpu::Ticket& rec) {
+     if (!rec) return false;
+     if (rec->strict_ready()) return true;
+@@ -1188,6 +1196,11 @@
+     if (!unwrapped.empty()) target_lists = unwrapped.data();
+     std::lock_guard<std::mutex> lock(globals().track_mutex);
+     stamp_bookings_locked(queue, count, target_lists);
++    // Private evaluation batches are executed exactly once before allocator reuse.
++    for (UINT i = 0; i < count; ++i) {
++        auto it = globals().recordings.find(target_lists[i]);
++        if (it != globals().recordings.end() && it->second) it->second->seal();
++    }
+ }
+ 
+ void begin_split_execution() { ++t_in_split_execute; }
+@@ -1237,3 +1250,4 @@
+ extern "C" __declspec(dllexport) int NR_IsInDirectRecord() {
+     return nr::pe::d3d12_direct::in_record() ? 1 : 0;
+ }
++
+--- a/pe/nr_d3d12_direct_state.hpp
++++ b/pe/nr_d3d12_direct_state.hpp
+@@ -59,6 +59,7 @@
+ // A command list of NR's own just made or Reset inside a Scope (where the hooks do not track it): tracked as the hooks
+ // would - its previous recording sealed (book() then gives a new one), its allocator noted, its state known (fresh).
+ void own_list_opened(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* alloc);
++void reset_list_state(ID3D12GraphicsCommandList* list);
+ bool completed(const nr::gpu::Ticket& ticket);
+ void note_execution(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
+ void begin_split_execution();
+--- a/pe/nr_d3d12_passthrough.cpp
++++ b/pe/nr_d3d12_passthrough.cpp
+@@ -31,7 +31,7 @@
+ 
+ using nr::pe::log;
+ 
+-constexpr const char* kSection = "D3D12Passthrough";
++constexpr const char* kSection = "2RadeonNR.WorkerDirect";
+ 
+ std::mutex g_lock;            // the strings below
+ std::string g_ini;            // dlssnr-amd.ini (UTF-8)
+@@ -452,12 +452,6 @@
+             bool stuck = false;
+             result = run_canary(job.device, job.queue, job.arch, &stuck, &line);
+             guard.stuck = stuck;
+-            if (result == Canary::kHit) {
+-                nr::pe::set_diag_stage("canary: install_hooks");
+-                std::string hook_why;
+-                if (!nr::pe::d3d12_direct::install_hooks(job.device, nullptr, &hook_why) && !hook_why.empty())
+-                    log("[d3d12] %s", hook_why.c_str());
+-            }
+         }
+         nr::pe::set_diag_stage("canary: release_queue");
+         job.queue->Release();
+@@ -562,9 +556,11 @@
+ 
+ void start() {
+     g_ini = nr::u8::ini_file(nr::pe::module_folder());
+-    g_enabled = read_enabled(g_ini, kDefaultEnabled);
+-    log("[d3d12] D3D12 passthrough %s (dlssnr-amd.ini [%s] Enabled = %d)", g_enabled ? "on" : "off", kSection,
+-        g_enabled ? 1 : 0);
++    g_enabled = read_enabled(g_ini, true);
++    char opt[4]{};
++    if (GetEnvironmentVariableA("NR_D3D12_PASSTHROUGH", opt, sizeof(opt)) == 1 && (opt[0]=='0' || opt[0]=='1'))
++        g_enabled = opt[0]=='1';
++    log("[d3d12] D3D12 passthrough %s (worker setting, NR_D3D12_PASSTHROUGH override allowed)", g_enabled ? "on" : "off");
+ }
+ 
+ // An adapter AMD's driver could not be asked about yet (no architecture, no driver answer, none set by hand): asked
+--- a/pe/nr_dlssnr_model.cpp
++++ b/pe/nr_dlssnr_model.cpp
+@@ -26,6 +26,12 @@
+ 
+ #include "nr_path_win.hpp"
+ #include "nr_dlssnr_model.hpp"
++#include "nr_core_extensions.h"
++#include <cstdio>
++#include <cwctype>
++#include <tlhelp32.h>
++namespace nr::pe::bridge { void two_radeon_nr_shutdown_all(); }
++namespace nr::pe::split { void two_radeon_nr_shutdown_all(); }
+ #include "nr_pe_config.hpp"
+ #include "nr_pe_interop.hpp"
+ #include "nr_pe_log.hpp"
+@@ -38,6 +44,9 @@
+ #include "nr_pe_stats.hpp"
+ #include "nr_pe_vkdevice.hpp"
+ #include "nr_d3d12_passthrough.hpp"
++#include "nr_d3d12_direct_state.hpp"
++#include "nr_d3d12_net_plan.hpp"
++#include "nr_d3d12_passthrough_net.hpp"
+ #include "nr_d3d12_passthrough_backend.hpp"
+ 
+ #include <algorithm>
+@@ -59,6 +68,14 @@
+ using nr::pe::log;
+ 
+ namespace nr::dlssnr {
++
++static thread_local int two_radeon_nr_pre_history = -1, two_radeon_nr_new_noise = -1;
++static thread_local float two_radeon_nr_post_history = -1.0f;
++void two_radeon_nr_temporal(int pre, float post, int noise) {
++    two_radeon_nr_pre_history = pre;
++    two_radeon_nr_post_history = post;
++    two_radeon_nr_new_noise = noise;
++}
+ 
+ // The per-feature staging buffers of the NR_DEBUG_READBACK=1 instrumentation, defined below with the
+ // rest of it. Null in every build and every run where the variable is not set.
+@@ -152,6 +169,7 @@
+ // in one process would be two networks and twice the weights. A process that loads both DLLs is
+ // handled on top of that, in nr_ngx_core.cpp, which delegates to the forwarder's exports when the
+ // forwarder module is already there.
++[[maybe_unused]] auto& two_radeon_nr_stats_lifetime = nr::pe::stats::store();
+ std::unique_ptr<nr::pe::Session> g_d3d12_session;
+ std::unique_ptr<nr::pe::Session> g_vk_session;
+ // A nonterminal delayed network keeps its intermediate activations until the
+@@ -624,6 +642,12 @@
+     c.noise_every_frame = in.noise_every_frame != 0;
+     c.reversible_mode = in.proxy_curve;
+     c.model_capture_allowed = in.model_capture_allowed;
++    if (two_radeon_nr_pre_history >= 0) c.pre_history = two_radeon_nr_pre_history != 0;
++    if (two_radeon_nr_post_history >= 0.0f) c.history_strength = two_radeon_nr_post_history;
++    if (two_radeon_nr_new_noise >= 0) {
++        c.noise_every_frame = two_radeon_nr_new_noise != 0;
++        c.seed_fixed = !c.noise_every_frame;
++    }
+     return c;
+ }
+ 
+@@ -1400,6 +1424,142 @@
+ // vectors arrive already scaled by the working/active ratio the caller computed
+ // (DlssNr_Dx12.cpp: guideMvScaleX * workWidth/width). The reference forwarder computes no ratio of its
+ // own -- it writes the number it is given straight into DLSSNR.MVecScaleX -- and neither does this.
++
++#include "nr_processing_core.inl"
++
++// Only the DX12 worker that owns the NGX session can opt in. Other callers keep the bridge.
++static ID3D12Device* worker_direct_device = nullptr;
++static ID3D12CommandQueue* worker_direct_queue = nullptr;
++static ID3D12GraphicsCommandList* worker_direct_list = nullptr;
++extern "C" __declspec(dllexport) void TwoRadeonNrSubmitted011(ID3D12CommandQueue* q, ID3D12GraphicsCommandList* list) {
++    if (!q || !list || list != worker_direct_list || q != worker_direct_queue) return;
++    ID3D12CommandList* lists[] = {list};
++    nr::pe::d3d12_direct::note_execution(q, 1, lists);
++}
++extern "C" __declspec(dllexport) void TwoRadeonNrListOpened011(ID3D12GraphicsCommandList* list,
++                                                               ID3D12CommandAllocator* alloc) {
++    if (!list || list != worker_direct_list) return;
++    nr::pe::d3d12_direct::own_list_opened(list, alloc);
++}
++extern "C" __declspec(dllexport) int TwoRadeonNrBindWorker011(ID3D12Device* dev, ID3D12CommandQueue* q,
++                                                             ID3D12GraphicsCommandList* list) {
++    std::lock_guard<std::recursive_mutex> lock(g_lock);
++    if (!dev || !q || !list || q->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
++        list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return 0;
++    if (worker_direct_device)
++        return worker_direct_device == dev && worker_direct_queue == q && worker_direct_list == list;
++    auto owned = [dev](ID3D12DeviceChild* child) {
++        ID3D12Device* owner = nullptr;
++        if (FAILED(child->GetDevice(IID_PPV_ARGS(&owner))) || !owner) return false;
++        const bool ok = owner == dev;
++        owner->Release();
++        return ok;
++    };
++    if (!owned(q) || !owned(list)) return 0;
++    nr::pe::d3d12_passthrough::start();
++    if (!nr::pe::d3d12_passthrough::enabled()) return 0;
++    worker_direct_device = dev;
++    worker_direct_list = list;
++    worker_direct_queue = q;
++    const auto id = dev->GetAdapterLuid();
++    log("[2RadeonNR] direct worker LUID %08x:%08x", unsigned(id.HighPart), unsigned(id.LowPart));
++    nr::pe::d3d12_passthrough::set_net_planner(
++        [](uint32_t w, uint32_t h, int model, nr::D3d12NetPlan* out, std::string* why) {
++            // RDNA3: its lowering, its stand-ins and records
++            return nr::plan_d3d12_network(nr::pe::module_folder(), w, h, out, why, model,
++                                          nr::pe::d3d12_passthrough::arch());
++        },
++        &nr::d3d12_net_controls, &nr::dlssnr::frame_network);
++    set_d3d12_backend(&nr::pe::d3d12_passthrough::evaluate_backend);
++    return 1;
++}
++
++// Protected by g_lock. The Vulkan session may describe a previous mode.
++static bool worker_direct_active = false;
++static thread_local bool two_radeon_nr_produced_d3d12 = false;
++extern "C" __declspec(dllexport) unsigned TwoRadeonNrProducedOutputV1() noexcept {
++    return two_radeon_nr_produced_d3d12 ? 1u : 0u;
++}
++
++extern "C" __declspec(dllexport) int TwoRadeonNrGetStatusV1(TwoRadeonNrStatus* out) {
++    if (!out || out->size != sizeof(*out)) return 0;
++    std::unique_lock<std::recursive_mutex> lock(g_lock, std::try_to_lock);
++    if (!lock.owns_lock()) return 0;
++    *out = {};
++    out->size = sizeof(*out);
++    if (!g_d3d12_session) return 1;
++    auto s = g_d3d12_session->state();
++    if (worker_direct_active) {
++        const auto direct = nr::pe::d3d12_passthrough::backend_net_status();
++        s.running_net = direct.running_net;
++        if (direct.want_net >= 0) s.want_net = direct.want_net;
++        s.building = direct.building;
++        s.aco_rdna3 = nr::pe::d3d12_passthrough::rdna3();
++        s.aco = 1;
++        s.status.clear();
++    }
++    if (s.aco_rdna3) out->flags |= kTwoRadeonNrRdn3;
++    if (s.aco != 0 && !s.aco_rdna3) out->flags |= kTwoRadeonNrRdn4;
++    if (s.building) out->flags |= kTwoRadeonNrBuilding;
++    // The 1.2.0 menu also offers two local experimental packs absent from m6.
++    constexpr unsigned legacyExperimental = (1u << 9) | (1u << 10);
++    out->unavailableModels = legacyExperimental;
++    if (!nr::optimized_has_levels()) {
++        // m6 RDNA4 has one optimized pack per family (quality).
++        out->unavailableModels |= (1u << nr::kSilverAardwoldOptimized) |
++            (1u << nr::kSilverAardwoldOptimizedPerformance) | (1u << nr::kSilverAardwoldOptimizedUltra) |
++            (1u << nr::kSmallFp8OptimizedPerformance) | (1u << nr::kSmallFp8OptimizedUltra);
++    }
++    for (int i = 0; i < nr::kNetworkChoices; ++i)
++        if (!s.unavailable[i].empty()) out->unavailableModels |= 1u << i;
++    if (s.running_net >= 0)
++        std::snprintf(out->running, sizeof(out->running), "%s", nr::network_label(s.running_net));
++    if (s.want_net >= 0)
++        std::snprintf(out->requested, sizeof(out->requested), "%s", nr::network_label(s.want_net));
++    const std::string reason = !s.status.empty() ? s.status
++        : (s.want_net >= 0 && s.want_net < nr::kNetworkChoices ? s.unavailable[s.want_net] : std::string());
++    std::snprintf(out->reason, sizeof(out->reason), "%s", reason.c_str());
++    return 1;
++}
++
++extern "C" __declspec(dllexport) int TwoRadeonNrGetBuildProgressV1(TwoRadeonNrBuildProgress* out) {
++    if (!out || out->size != sizeof(*out)) return 0;
++    std::unique_lock<std::recursive_mutex> lock(g_lock, std::try_to_lock);
++    if (!lock.owns_lock()) return 0;
++    *out = {};
++    out->size = sizeof(*out);
++    if (!g_d3d12_session) return 1;
++    if (worker_direct_active) {
++        const auto as = nr::pe::d3d12_passthrough::backend_net_status();
++        out->building = as.building ? 1u : 0u;
++        if (as.building) {
++            nr::pe::Session::State bst;
++            bst.stage = 4;
++            bst.building_seconds = as.building_seconds;
++            out->stage = 4u;
++            out->seconds = as.building_seconds;
++            out->progress = nr::pe::build_progress(bst, out->phase, sizeof(out->phase));
++            const int net = as.building_net >= 0 ? as.building_net : as.want_net;
++            if (net >= 0 && net < nr::kNetworkChoices)
++                std::snprintf(out->network, sizeof(out->network), "%s", nr::network_label(net));
++        }
++        return 1;
++    }
++    const auto ss = g_d3d12_session->state();
++    out->building = ss.building ? 1u : 0u;
++    if (ss.building) {
++        out->stage = ss.stage;
++        out->pipesDone = ss.pipes_done;
++        out->pipesTotal = ss.pipes_total;
++        out->seconds = ss.building_seconds;
++        out->progress = nr::pe::build_progress(ss, out->phase, sizeof(out->phase));
++        const int net = ss.building_net >= 0 ? ss.building_net : ss.want_net;
++        if (net >= 0 && net < nr::kNetworkChoices)
++            std::snprintf(out->network, sizeof(out->network), "%s", nr::network_label(net));
++    }
++    return 1;
++}
++
+ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3D12Resource* color,
+                    ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* output,
+                    unsigned int width, unsigned int height, const Rect& depth_rect,
+@@ -1407,6 +1567,13 @@
+                    float mv_scale_x, float mv_scale_y) {
+     std::lock_guard<std::recursive_mutex> guard(g_lock);
+     g_last_error.clear();
++    two_radeon_nr_produced_d3d12 = false;
++    worker_direct_active = false;
++    two_radeon_nr_last_running_net = -1;
++    const nr::pe::renodx_route::CallNetwork two_radeon_call_net(
++        two_radeon_nr_layer_extra ? two_radeon_nr_layer_extra->network : -1);
++    const nr::pe::renodx_route::CallLayer two_radeon_call_layer(
++        two_radeon_nr_layer_extra ? two_radeon_nr_layer_extra->layerNumber : 0);
+ 
+     if (!f || !cmd || !color || !output) {
+         g_last_error = "invalid model feature or resources";
+@@ -1457,8 +1624,53 @@
+     // the RenoDX processing's frames and the network calls of the wilsjo2 processing's own D3D12 flow
+     // (set_d3d12_native_call): a wilsjo2 flow on the bridge records its passes around this evaluate there, so its
+     // network stays there too.
++    auto fill_worker_frame = [&](nr::pe::Session::RenoDXFrame& rf) {
++        rf.settings = two_radeon_nr_processing_settings().renodx.values;
++        two_radeon_nr_processing_fast(rf.settings, two_radeon_nr_processing->fast);
++        two_radeon_nr_apply_renodx_extra(rf.settings);
++        rf.settings.style = f->controls.style;
++        rf.settings.intensity = f->controls.intensity;
++        rf.settings.local_structure = f->controls.local_structure;
++        rf.settings.local_tone = f->controls.local_tone;
++        rf.settings.skin_structure = f->controls.skin_structure;
++        rf.settings.auto_mask = f->controls.automatic_mask;
++        rf.settings.noise_every_frame = two_radeon_nr_new_noise != 0;
++        rf.settings.pre_history = two_radeon_nr_pre_history != 0;
++        rf.settings.post_history = two_radeon_nr_post_history < 0.0f ? 1.0f : two_radeon_nr_post_history;
++        rf.preprocess = f->controls.preprocess;
++        rf.after_upscale = (two_radeon_nr_processing->flags & NrProcessing::kFormB) != 0;
++        rf.fast_motion_available = motion != nullptr;
++        if (two_radeon_nr_hdr) {
++            if (rf.after_upscale) {
++                uint32_t enc = two_radeon_nr_present_encoding(
++                    rf.settings, two_radeon_nr_hdr->colorSpace,
++                    (two_radeon_nr_hdr->flags & NrProcessing::kHdrColorSpaceKnown) != 0,
++                    DXGI_FORMAT(two_radeon_nr_hdr->dxgiFormat));
++                if (!enc) enc = two_radeon_nr_hdr->presentEncoding;
++                rf.present = enc ? enc : 1u;
++                rf.present_white_nits = two_radeon_nr_present_white_of(rf.settings, two_radeon_nr_hdr->windowsWhiteNits);
++                rf.hdr_flag = (rf.present == 3u);
++                rf.create_flags_known = false;
++            } else {
++                rf.present = 0u;
++                rf.hdr_flag = (two_radeon_nr_hdr->flags & NrProcessing::kHdrIsHdr) != 0;
++                rf.exposure = static_cast<ID3D12Resource*>(two_radeon_nr_hdr->exposureResource);
++                rf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(two_radeon_nr_hdr->exposureState);
++                rf.pre_exposure = two_radeon_nr_hdr->preExposure > 0.0f ? two_radeon_nr_hdr->preExposure : 1.0f;
++                rf.exposure_scale = two_radeon_nr_hdr->exposureScale;
++                rf.auto_exposure = (two_radeon_nr_hdr->flags & NrProcessing::kHdrAutoExposure) != 0;
++                rf.create_flags_known = (two_radeon_nr_hdr->flags & NrProcessing::kHdrCreateFlagsKnown) != 0;
++            }
++        } else {
++            // 2RadeonNR supplies an SDR editing proxy even when its storage is FP16.
++            rf.present = 1;
++            if (!rf.after_upscale) rf.settings.present_guides = 0;
++        }
++    };
+     D3d12Backend backend = g_d3d12_backend.load();
+-    if (backend && !nr::pe::renodx_route::installed() && !t_native_call) backend = nullptr;
++    if (device != worker_direct_device || cmd != worker_direct_list || !two_radeon_nr_processing ||
++        two_radeon_nr_processing->mode != NrProcessing::RenoDx)
++        backend = nullptr;
+     if (backend) {
+         // An NR-chain layer's own network (and layer) first, as the bridge's branch below sets them: frame_network()
+         // picks the network from them - set only there, the passthrough ran every layer on whatever the last bridge
+@@ -1530,7 +1742,7 @@
+         }
+         const bool prep_outside = w2 && w2->prep_outside;
+         const nr::Preprocess pp = prep_outside ? nr::Preprocess{} : preprocess_now();
+-        frame.renodx_route = nr::pe::renodx_route::installed() ? 1 : 0;
++        frame.renodx_route = 1;
+         frame.preprocess = pp.active() ? 1 : 0;
+         frame.prep_exposure = pp.exposure;
+         frame.prep_bias_ev = pp.bias_ev;
+@@ -1545,8 +1757,8 @@
+         f->controls.preprocess = pp;
+         f->prep_by_layer = prep_outside && preprocess_now().active() && !w2->prep_missing;
+         nr::pe::Session::RenoDXFrame renodx_rf;   // (outlives the backend call: renodx_settings points into it)
+-        if (nr::pe::renodx_route::installed()) {  // the RenoDX stage's own frame, for the D3D12 passthrough's stage
+-            renodx_rf = renodx_frame_of(pp);
++        if (frame.renodx_route) {
++            fill_worker_frame(renodx_rf);
+             frame.renodx_settings = &renodx_rf.settings;
+             frame.renodx_present = int(renodx_rf.present);
+             frame.renodx_white_nits = renodx_rf.present_white_nits;
+@@ -1564,10 +1776,26 @@
+         } else {
+             frame.renodx_settings = nullptr;
+         }
+-        if (backend(frame)) {
++        // All preprocessing is complete on the private evaluation list. Only timestamp
++        // resolution and Close follow. No game/overlay state may be cleared here.
++        cmd->ClearState(nullptr);
++        nr::pe::d3d12_direct::reset_list_state(cmd);
++        const bool handled = backend(frame);
++        cmd->ClearState(nullptr);
++        worker_direct_active = handled || waiting;
++        if (handled) {
++            two_radeon_nr_produced_d3d12 = nr::pe::d3d12_passthrough::backend_produced() &&
++                (!frame.renodx_settings || frame.renodx_settings->nr_enabled);
++            static bool logged_direct = false;
++            if (!logged_direct && two_radeon_nr_produced_d3d12) {
++                logged_direct = true;
++                log("[2RadeonNR] evaluate_backend produced RenoDX %ux%u, encoding=%d white=%.1f", width, height,
++                    frame.renodx_present, double(frame.renodx_white_nits));
++            }
+             count_passthrough(nr::pe::d3d12_passthrough::backend_produced() ? 0 : 1);
+             {
+                 const auto ns = nr::pe::d3d12_passthrough::backend_net_status();
++                two_radeon_nr_last_running_net = ns.running_net;
+                 const double net_ms = ns.gpu_ms;
+                 const double tot_ms = ns.stage_ms > 0.0 ? ns.stage_ms : net_ms;
+                 const bool produced = nr::pe::d3d12_passthrough::backend_produced();
+@@ -1763,6 +1991,7 @@
+                            panel_guides_d3d12(color, motion, depth, motion_rect, resources.reset, mv_scale_x, mv_scale_y), ran);
+         }
+         device->Release();
++        two_radeon_nr_produced_d3d12 = ran;
+         if (!ran && session.failed()) return static_cast<int>(NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
+         return static_cast<int>(NVSDK_NGX_Result_Success);
+     }
+@@ -1794,10 +2023,71 @@
+         report_control(session, f, 1, width, height, &rf.settings, g_live_d3d12.size(), render_w, render_h,
+                        panel_guides_d3d12(color, motion, depth, motion_rect, resources.reset, mv_scale_x, mv_scale_y), ran);
+         device->Release();
++        two_radeon_nr_produced_d3d12 = ran;
+         if (!ran && session.failed()) return static_cast<int>(NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
+         return static_cast<int>(NVSDK_NGX_Result_Success);
+     }
+-    if (!skipped && !seed_always) {
++    if (two_radeon_nr_processing) {
++        if (!skipped) {
++            // Flush vkd3d-proton transfer batches before the upstream stages record raw Vulkan.
++            D3D12_RESOURCE_BARRIER uav{};
++            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++            cmd->ResourceBarrier(1, &uav);
++            if (two_radeon_nr_processing->mode == NrProcessing::Wilsjo2) {
++                seed();
++                auto settings = two_radeon_nr_processing_settings().wilsjo2;
++                two_radeon_nr_processing_fast(settings, two_radeon_nr_processing->fast);
++                two_radeon_nr_apply_wilsjo2_extra(settings);
++                settings.style = f->controls.style;
++                settings.intensity = f->controls.intensity;
++                settings.local_structure = f->controls.local_structure;
++                settings.local_tone = f->controls.local_tone;
++                settings.skin_structure = f->controls.skin_structure;
++                settings.auto_mask = f->controls.automatic_mask;
++                settings.pre_history = two_radeon_nr_pre_history != 0;
++                settings.history_strength = two_radeon_nr_post_history < 0.0f ? 1.0f : two_radeon_nr_post_history;
++                settings.noise_every_frame = two_radeon_nr_new_noise != 0;
++                nr::pe::Session::Wilsjo2Frame wf;
++                wf.settings = &settings;
++                wf.preprocess = f->controls.preprocess;
++                wf.at_present = (two_radeon_nr_processing->flags & NrProcessing::kFormB) != 0;
++                wf.before_upscale = !wf.at_present;
++                wf.fast_motion = resources.motion != nullptr;
++                if (two_radeon_nr_hdr) {
++                    if (wf.at_present) {
++                        uint32_t w2e = two_radeon_nr_w2_present_encoding(
++                            two_radeon_nr_hdr->colorSpace, (two_radeon_nr_hdr->flags & NrProcessing::kHdrColorSpaceKnown) != 0,
++                            DXGI_FORMAT(two_radeon_nr_hdr->dxgiFormat));
++                        if (!w2e) w2e = two_radeon_nr_hdr->presentEncoding;
++                        wf.hdr = (w2e != 1u && w2e != 0u);
++                        wf.pq = (w2e == 2u);
++                        wf.pre_exposure = 1.0f;
++                        if (wf.hdr) {
++                            settings.white_point_scale = 203.0f / 80.0f;
++                            settings.white_point_source = 0;
++                        }
++                    } else {
++                        wf.hdr = (two_radeon_nr_hdr->flags & NrProcessing::kHdrIsHdr) != 0;
++                        wf.pq = (two_radeon_nr_hdr->flags & NrProcessing::kHdrPqConvert) != 0;
++                        wf.pre_exposure = two_radeon_nr_hdr->preExposure > 0.0f ? two_radeon_nr_hdr->preExposure : 1.0f;
++                        wf.exposure = static_cast<ID3D12Resource*>(two_radeon_nr_hdr->exposureResource);
++                        wf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(two_radeon_nr_hdr->exposureState);
++                    }
++                }
++                resources.wilsjo2 = &wf;
++                ran = session.run_after(device, cmd, output, kOutputState, resources, f->controls);
++                resources.wilsjo2 = nullptr;
++            } else {
++                nr::pe::Session::RenoDXFrame rf;
++                fill_worker_frame(rf);
++                ran = session.run_renodx(device, cmd, output, kOutputState, resources,
++                                         f->controls, color, kColorState, rf);
++                if (!ran) seed();
++            }
++        } else {
++            seed();
++        }
++    } else if (!skipped && !seed_always) {
+         // the seed copy's D3D12 transitions were also what made vkd3d-proton
+         // flush transfer work it batches on the CPU (a caller's CopyTextureRegion into the colour)
+         // into the command buffer before our raw Vulkan commands. A global UAV barrier - a real
+@@ -1808,7 +2098,7 @@
+         cmd->ResourceBarrier(1, &uav);
+         ran = session.run_after(device, cmd, output, kOutputState, resources, f->controls, color, kColorState);
+     }
+-    if (!ran) {
++    if (!two_radeon_nr_processing && !ran) {
+         seed();
+         ran = skipped ? false : session.run_after(device, cmd, output, kOutputState, resources, f->controls);
+     }
+@@ -1829,6 +2119,8 @@
+     // unenhanced frame: that is a Success with a passthrough in the log, exactly as the reference
+     // behaves while NGX is still initialising. Only Session::failed() - a hard, latched fault - is
+     // worth telling the host about, because only that one will not fix itself.
++    two_radeon_nr_last_running_net = session.state().running_net;
++    two_radeon_nr_produced_d3d12 = ran;
+     const char* why = ran ? nullptr
+                       : skipped ? "skipped(NR_DEBUG_SKIP_PASS)"
+                       : session.failed() ? "failed"
+@@ -1948,7 +2240,21 @@
+     vk_session().set_queue_lock(lock, unlock);
+ }
+ 
++
++void shutdown_d3d12() {
++    {
++        std::lock_guard<std::recursive_mutex> lock(g_lock);
++        if (g_d3d12_session) g_d3d12_session->log_totals();
++        g_split_d3d12.reset();
++        g_d3d12_session.reset();
++        g_last_error.clear();
++    }
++    nr::pe::split::two_radeon_nr_shutdown_all();
++    nr::pe::bridge::two_radeon_nr_shutdown_all();
++}
++
+ void abandon_at_exit() {
++    if (worker_direct_device) nr::pe::d3d12_passthrough::abandon_at_exit();
+     for (std::unique_ptr<nr::pe::Session>* s : {&g_d3d12_session, &g_vk_session, &g_split_d3d12, &g_split_vk})
+         if (*s) {
+             (*s)->log_totals();
+@@ -2462,3 +2768,4 @@
+ }
+ 
+ }  // namespace nr::dlssnr
++
+--- a/pe/nr_ngx_core.cpp
++++ b/pe/nr_ngx_core.cpp
+@@ -44,6 +44,11 @@
+ 
+ #include "nr_path_win.hpp"
+ #include "nr_dlssnr_model.hpp"
++#include "nr_pe_bridge.hpp"
++#include <cmath>
++#include <vector>
++namespace nr::dlssnr { void shutdown_d3d12(); void two_radeon_nr_temporal(int, float, int); }
++namespace nr::pe::split { void abandon_at_exit(); }
+ #include "nr_ngx_abi.hpp"
+ #include "nr_pe_config.hpp"
+ #include "nr_pe_crash.hpp"
+@@ -594,8 +599,23 @@
+ }
+ 
+ NR_EXPORT NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown(void) {
+-    std::lock_guard<std::mutex> guard(g_lock);
+-    g_d3d12_inited = false;
++    {
++        std::lock_guard<std::mutex> guard(g_feature_lock);
++        std::vector<NgxFeature*> frames;
++        for (auto* f : g_features)
++            if (f->api == NgxFeature::Api::D3D12) frames.push_back(f);
++        for (auto* f : frames) {
++            g_features.erase(f);
++            if (f->foreign) forwarder().release(f->foreign);
++            else if (f->model) nr::dlssnr::release_d3d12(f->model);
++            delete f;
++        }
++    }
++    {
++        std::lock_guard<std::mutex> guard(g_lock);
++        g_d3d12_inited = false;
++    }
++    nr::dlssnr::shutdown_d3d12();
+     return NVSDK_NGX_Result_Success;
+ }
+ 
+@@ -784,6 +804,17 @@
+     void* foreign = f->foreign;
+     guard.unlock();   // the model has its own lock, and evaluate records a whole frame under it
+ 
++
++    unsigned int on = 0;
++    float strength = -1.0f, value = 0.0f;
++    const int pre = r.uint("DLSSNR.2RadeonNR.PreHistory", &on) ? int(on != 0) : -1;
++    const int noise = r.uint("DLSSNR.2RadeonNR.NewNoiseEveryFrame", &on) ? int(on != 0) : -1;
++    if (r.real("DLSSNR.2RadeonNR.PostHistory", &value) && std::isfinite(value))
++        strength = value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
++    struct ResetTemporal {
++        ~ResetTemporal() { nr::dlssnr::two_radeon_nr_temporal(-1, -1.0f, -1); }
++    } clear_temporal;
++    nr::dlssnr::two_radeon_nr_temporal(pre, strength, noise);
+     const int result =
+         foreign ? forwarder().evaluate(cmd, foreign, const_cast<NVSDK_NGX_Parameter*>(params), color,
+                                        depth, motion, output, width, height, depth_rect.width,
+@@ -1172,6 +1203,10 @@
+         // OptiScaler loads this module during its own initialisation, before any Vulkan device
+         // exists: the one moment its device hook can still be corrected. See nr_pe_optifix.hpp.
+         nr::pe::fix_optiscaler();
++    } else if (reason == DLL_PROCESS_DETACH && reserved) {
++        nr::pe::split::abandon_at_exit();
++        nr::dlssnr::abandon_at_exit();
++        nr::pe::bridge::Device::abandon_at_exit();
+     }
+     return TRUE;
+ }
+--- a/pe/nr_pe_bridge.cpp
++++ b/pe/nr_pe_bridge.cpp
+@@ -154,6 +154,12 @@
+ 
+ bool creating_device() { return tl_creating; }
+ bool is_own_device(VkDevice device) { return device && device == g_own_device.load(); }
++
++void two_radeon_nr_shutdown_all() {
++    std::lock_guard<std::mutex> lock(g_device_mutex);
++    g_own_device.store(VK_NULL_HANDLE);
++    g_adapters.clear();
++}
+ 
+ void Device::abandon_at_exit() {
+     std::lock_guard<std::mutex> guard(g_device_mutex);
+@@ -418,10 +424,46 @@
+     return true;
+ }
+ 
++struct Device::HeapPool {
++    struct Block { uint64_t offset; uint64_t size; };
++    ID3D12Device* d3d_device{};
++    ID3D12Heap* d3d_heap{};
++    VkDeviceMemory vk_memory{};
++    uint64_t size_bytes{};
++    uint32_t vk_memory_type{};
++    uint32_t live_allocs{};
++    std::vector<Block> free_blocks;
++
++    bool alloc_block(uint64_t size, uint64_t align, uint64_t* out_off) {
++        for (size_t i = 0; i < free_blocks.size(); ++i) {
++            const Block blk = free_blocks[i];
++            const uint64_t aligned = ((blk.offset + align - 1) / align) * align;
++            if (aligned < blk.offset || aligned + size > blk.offset + blk.size) continue;
++            const uint64_t tail_off = aligned + size;
++            const uint64_t tail_sz = (blk.offset + blk.size) - tail_off;
++            free_blocks.erase(free_blocks.begin() + long(i));
++            if (tail_sz > 0) free_blocks.insert(free_blocks.begin() + long(i), {tail_off, tail_sz});
++            if (aligned > blk.offset) free_blocks.insert(free_blocks.begin() + long(i), {blk.offset, aligned - blk.offset});
++            *out_off = aligned;
++            return true;
++        }
++        return false;
++    }
++};
++
+ Device::~Device() {
+     // Process exit: the driver may already be gone; only what is certainly safe.
+     if (device_) {
+         vkDeviceWaitIdle(device_);
++        for (auto& b : buried_) {
++            if (b.d3d) b.d3d->Release();
++        }
++        buried_.clear();
++        for (auto& p : pools_) {
++            if (p->vk_memory) vkFreeMemory(device_, p->vk_memory, nullptr);
++            if (p->d3d_heap) p->d3d_heap->Release();
++        }
++        pools_.clear();
+         for (auto& j : jobs_) if (j->fence) vkDestroyFence(device_, j->fence, nullptr);
+         if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
+         if (layout_pool_) vkDestroyCommandPool(device_, layout_pool_, nullptr);
+@@ -594,6 +636,13 @@
+         *why = "the driver cannot import a D3D12 texture of VkFormat " + std::to_string(unsigned(vk));
+         return false;
+     }
++    std::string pool_why;
++    if (create_d3d12_pooled(device, width, height, format, vk, storage, out, &pool_why)) return true;
++    static bool noted_pool_fallback = false;
++    if (!noted_pool_fallback && !pool_why.empty()) {
++        noted_pool_fallback = true;
++        log("[nr] bridge: shared heap pool unavailable (%s); using per-resource shared handle", pool_why.c_str());
++    }
+     D3D12_HEAP_PROPERTIES heap{};
+     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+     D3D12_RESOURCE_DESC desc{};
+@@ -614,8 +663,15 @@
+     HANDLE handle = nullptr;
+     hr = device->CreateSharedHandle(resource, nullptr, GENERIC_ALL, nullptr, &handle);
+     if (FAILED(hr) || !handle) {
++        const DWORD gle = GetLastError();
++        const HRESULT rem = device->GetDeviceRemovedReason();
+         resource->Release();
+-        *why = "could not share the D3D12 texture";
++        char text[192];
++        std::snprintf(text, sizeof text,
++                      "could not share the D3D12 texture (hr=0x%08lX handle=%p gle=%lu rem=0x%08lX dev=%p %ux%u fmt=%u flags=0x%x)",
++                      (unsigned long)hr, handle, (unsigned long)gle, (unsigned long)rem, (void*)device,
++                      width, height, unsigned(format), unsigned(desc.Flags));
++        *why = text;
+         return false;
+     }
+     const bool ok = import_image(handle, type, width, height, vk, storage, out, why);
+@@ -864,6 +920,231 @@
+     return r == VK_SUCCESS;
+ }
+ 
++void Device::release_pool_region(HeapPool* pool, uint64_t offset, uint64_t size) {
++    if (!pool || !size) return;
++    std::lock_guard<std::mutex> guard(pool_mutex_);
++    for (size_t idx = 0; idx < pools_.size(); ++idx) {
++        if (pools_[idx].get() != pool) continue;
++        if (pool->live_allocs > 0) --pool->live_allocs;
++        auto& blocks = pool->free_blocks;
++        auto it = blocks.begin();
++        while (it != blocks.end() && it->offset < offset) ++it;
++        it = blocks.insert(it, {offset, size});
++        if (it + 1 != blocks.end() && it->offset + it->size == (it + 1)->offset) {
++            it->size += (it + 1)->size;
++            blocks.erase(it + 1);
++        }
++        if (it != blocks.begin() && (it - 1)->offset + (it - 1)->size == it->offset) {
++            (it - 1)->size += it->size;
++            blocks.erase(it);
++        }
++        if (pool->live_allocs == 0 && pools_.size() > 1) {
++            if (pool->vk_memory && device_) vkFreeMemory(device_, pool->vk_memory, nullptr);
++            if (pool->d3d_heap) pool->d3d_heap->Release();
++            pools_.erase(pools_.begin() + long(idx));
++        }
++        return;
++    }
++}
++
++void Device::sweep_buried() {
++    std::lock_guard<std::mutex> guard(sync_mutex_);
++    sweep_buried_locked();
++}
++
++bool Device::create_d3d12_pooled(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
++                                 VkFormat vk, bool storage, Image* out, std::string* why) {
++    static const bool enabled = [] {
++        char value[2]{};
++        const DWORD n = GetEnvironmentVariableA("NR_D3D12_HEAP_POOL", value, sizeof value);
++        return !(n == 1 && value[0] == '0');
++    }();
++    if (!enabled) { *why = "disabled by NR_D3D12_HEAP_POOL=0"; return false; }
++
++    sweep_buried();
++
++    VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT;
++    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ci.pNext = &ext;
++    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = vk; ci.extent = {width, height, 1};
++    ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
++    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
++    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++               (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
++    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    VkImage vk_img = VK_NULL_HANDLE;
++    if (vkCreateImage(device_, &ci, nullptr, &vk_img) != VK_SUCCESS) {
++        *why = "vkCreateImage(D3D12_HEAP_BIT) failed";
++        return false;
++    }
++    VkMemoryRequirements req{};
++    vkGetImageMemoryRequirements(device_, vk_img, &req);
++
++    D3D12_RESOURCE_DESC desc{};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = width; desc.Height = height; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
++    desc.Format = format; desc.SampleDesc.Count = 1;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    desc.Flags = storage ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
++    const D3D12_RESOURCE_ALLOCATION_INFO rai = device->GetResourceAllocationInfo(0, 1, &desc);
++    if (rai.SizeInBytes == 0 || rai.SizeInBytes == UINT64_MAX) {
++        vkDestroyImage(device_, vk_img, nullptr);
++        *why = "GetResourceAllocationInfo failed";
++        return false;
++    }
++    const uint64_t alloc_size = std::max<uint64_t>(rai.SizeInBytes, req.size);
++    const uint64_t alloc_align = std::max<uint64_t>({
++        rai.Alignment ? rai.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
++        req.alignment ? req.alignment : 1ULL,
++        uint64_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
++    });
++
++    HeapPool* chosen_pool = nullptr;
++    uint64_t alloc_offset = 0;
++    {
++        std::lock_guard<std::mutex> guard(pool_mutex_);
++        for (auto& p : pools_) {
++            if (p->d3d_device != device) continue;
++            if (((1u << p->vk_memory_type) & req.memoryTypeBits) == 0) continue;
++            if (p->alloc_block(alloc_size, alloc_align, &alloc_offset)) {
++                ++p->live_allocs;
++                chosen_pool = p.get();
++                break;
++            }
++        }
++        if (!chosen_pool) {
++            const uint64_t min_mb = ((alloc_size + (1ULL << 20) - 1) / (1ULL << 20)) * (1ULL << 20);
++            const uint64_t cands[] = {
++                std::max<uint64_t>(256ULL << 20, min_mb),
++                std::max<uint64_t>(128ULL << 20, min_mb),
++                std::max<uint64_t>(64ULL << 20, min_mb),
++            };
++            for (size_t ci_sz = 0; ci_sz < 3 && !chosen_pool; ++ci_sz) {
++                if (ci_sz > 0 && cands[ci_sz] == cands[ci_sz - 1]) continue;
++                D3D12_HEAP_DESC hd{};
++                hd.SizeInBytes = cands[ci_sz];
++                hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++                hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++                hd.Flags = D3D12_HEAP_FLAG_SHARED;
++                ID3D12Heap* d3d_heap = nullptr;
++                HRESULT hhr = device->CreateHeap(&hd, IID_PPV_ARGS(&d3d_heap));
++                if (FAILED(hhr) || !d3d_heap) {
++                    char msg[96];
++                    std::snprintf(msg, sizeof msg, "CreateHeap(%lluMB)=0x%08lX",
++                                  (unsigned long long)(hd.SizeInBytes >> 20), (unsigned long)hhr);
++                    *why = msg;
++                    continue;
++                }
++                HANDLE sh = nullptr;
++                HRESULT shr = device->CreateSharedHandle(d3d_heap, nullptr, GENERIC_ALL, nullptr, &sh);
++                if (FAILED(shr) || !sh) {
++                    d3d_heap->Release();
++                    char msg[96];
++                    std::snprintf(msg, sizeof msg, "CreateSharedHandle(heap)=0x%08lX", (unsigned long)shr);
++                    *why = msg;
++                    break;
++                }
++                VkMemoryWin32HandlePropertiesKHR hp{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
++                const VkResult pr = get_handle_properties_(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT, sh, &hp);
++                if (pr != VK_SUCCESS || !hp.memoryTypeBits) {
++                    CloseHandle(sh);
++                    d3d_heap->Release();
++                    *why = "vkGetMemoryWin32HandlePropertiesKHR(D3D12_HEAP_BIT) failed (" + std::to_string(int(pr)) + ")";
++                    break;
++                }
++                const uint32_t bits = req.memoryTypeBits & hp.memoryTypeBits;
++                uint32_t type_index = memory_.memoryTypeCount;
++                for (uint32_t i = 0; i < memory_.memoryTypeCount && type_index == memory_.memoryTypeCount; ++i)
++                    if ((bits & (1u << i)) && (memory_.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++                        type_index = i;
++                for (uint32_t i = 0; i < memory_.memoryTypeCount && type_index == memory_.memoryTypeCount; ++i)
++                    if (bits & (1u << i)) type_index = i;
++                if (type_index == memory_.memoryTypeCount) {
++                    CloseHandle(sh);
++                    d3d_heap->Release();
++                    *why = "no compatible Vulkan memory type for D3D12_HEAP_BIT";
++                    break;
++                }
++                VkImportMemoryWin32HandleInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
++                imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT;
++                imp.handle = sh;
++                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++                mai.pNext = &imp;
++                mai.allocationSize = hd.SizeInBytes;
++                mai.memoryTypeIndex = type_index;
++                VkDeviceMemory vk_mem = VK_NULL_HANDLE;
++                const VkResult ar = vkAllocateMemory(device_, &mai, nullptr, &vk_mem);
++                CloseHandle(sh);
++                if (ar != VK_SUCCESS || !vk_mem) {
++                    d3d_heap->Release();
++                    *why = "vkAllocateMemory(D3D12_HEAP_BIT) failed (" + std::to_string(int(ar)) + ")";
++                    break;
++                }
++                auto np = std::make_unique<HeapPool>();
++                np->d3d_device = device;
++                np->d3d_heap = d3d_heap;
++                np->vk_memory = vk_mem;
++                np->size_bytes = hd.SizeInBytes;
++                np->vk_memory_type = type_index;
++                np->free_blocks.push_back({0, hd.SizeInBytes});
++                np->alloc_block(alloc_size, alloc_align, &alloc_offset);
++                np->live_allocs = 1;
++                chosen_pool = np.get();
++                pools_.push_back(std::move(np));
++                log("[nr] bridge: shared D3D12 heap pool %llu MB ready (dev=%p memType=%u pools=%zu)",
++                    (unsigned long long)(hd.SizeInBytes >> 20), (void*)device, type_index, pools_.size());
++            }
++        }
++    }
++
++    if (!chosen_pool) {
++        vkDestroyImage(device_, vk_img, nullptr);
++        if (why->empty()) *why = "shared heap pool exhausted";
++        return false;
++    }
++
++    ID3D12Resource* resource = nullptr;
++    const HRESULT phr = device->CreatePlacedResource(chosen_pool->d3d_heap, alloc_offset, &desc,
++                                                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
++    if (FAILED(phr) || !resource) {
++        release_pool_region(chosen_pool, alloc_offset, alloc_size);
++        vkDestroyImage(device_, vk_img, nullptr);
++        char msg[96];
++        std::snprintf(msg, sizeof msg, "CreatePlacedResource=0x%08lX", (unsigned long)phr);
++        *why = msg;
++        return false;
++    }
++    const VkResult br = vkBindImageMemory(device_, vk_img, chosen_pool->vk_memory, alloc_offset);
++    if (br != VK_SUCCESS) {
++        resource->Release();
++        release_pool_region(chosen_pool, alloc_offset, alloc_size);
++        vkDestroyImage(device_, vk_img, nullptr);
++        *why = "vkBindImageMemory(pool) failed (" + std::to_string(int(br)) + ")";
++        return false;
++    }
++    if (!initial_layout(vk_img, why)) {
++        resource->Release();
++        release_pool_region(chosen_pool, alloc_offset, alloc_size);
++        vkDestroyImage(device_, vk_img, nullptr);
++        return false;
++    }
++    out->d3d = resource;
++    out->dxgi = format;
++    out->image = vk_img;
++    out->memory = VK_NULL_HANDLE;
++    out->format = vk;
++    out->usage = ci.usage;
++    out->width = width;
++    out->height = height;
++    out->storage = storage;
++    out->device = device;
++    out->heap_pool = chosen_pool;
++    out->heap_offset = alloc_offset;
++    out->heap_size = alloc_size;
++    return true;
++}
++
+ void Device::bury(Image& image) {
+     if (image.image) vkDestroyImage(device_, image.image, nullptr);
+     if (image.memory) vkFreeMemory(device_, image.memory, nullptr);
+@@ -877,7 +1158,10 @@
+         std::lock_guard<std::mutex> guard(sync_mutex_);
+         uint64_t mark = 0;
+         for (auto& t : timelines_) if (t.owner == hand_over_queue_ && t.semaphore) mark = t.value;
+-        buried_.push_back({image.d3d, mark, hand_over_queue_});
++        buried_.push_back({image.d3d, mark, hand_over_queue_,
++                           static_cast<HeapPool*>(image.heap_pool), image.heap_offset, image.heap_size});
++    } else if (image.heap_pool) {
++        release_pool_region(static_cast<HeapPool*>(image.heap_pool), image.heap_offset, image.heap_size);
+     }
+     image = Image{};
+ }
+@@ -889,6 +1173,9 @@
+         const uint64_t completed = completed_locked(buried_[i].queue ? buried_[i].queue : hand_over_queue_, &known);
+         if (known && (completed == UINT64_MAX || completed > buried_[i].mark)) {
+             buried_[i].d3d->Release();
++            if (buried_[i].heap_pool) {
++                release_pool_region(buried_[i].heap_pool, buried_[i].heap_offset, buried_[i].heap_size);
++            }
+             buried_.erase(buried_.begin() + long(i));
+         }
+     }
+@@ -922,6 +1209,7 @@
+     if (image.image) vkDestroyImage(device_, image.image, nullptr);
+     if (image.memory) vkFreeMemory(device_, image.memory, nullptr);
+     if (image.d3d) image.d3d->Release();
++    if (image.heap_pool) release_pool_region(static_cast<HeapPool*>(image.heap_pool), image.heap_offset, image.heap_size);
+     image = Image{};
+ }
+ 
+--- a/pe/nr_pe_bridge.hpp
++++ b/pe/nr_pe_bridge.hpp
+@@ -45,6 +45,9 @@
+     bool storage{};   // created with unordered access / STORAGE (the format allows it)
+     bool keyed{};   // created with SHARED_KEYEDMUTEX (requires DXGI 1.1+)
+     const void* device{};   // the D3D device that created the D3D side (its resources are not another's)
++    void* heap_pool{};      // non-null when placed inside a Device shared heap pool
++    uint64_t heap_offset{};
++    uint64_t heap_size{};
+     explicit operator bool() const { return image != VK_NULL_HANDLE; }
+     bool matches(uint32_t w, uint32_t h, DXGI_FORMAT f, const void* d) const {
+         return image && width == w && height == h && dxgi == f && device == d;
+@@ -183,7 +186,15 @@
+     LUID luid_{};
+     nr::arch::GpuArch arch_{nr::arch::GpuArch::unknown};
+     bool unidentified_ = false;   // refused only because AMD's driver could not be asked yet (Device::get asks again)
+-    struct Buried { IUnknown* d3d; uint64_t mark; IUnknown* queue; };   // `mark` on `queue`'s shared fence
++    struct HeapPool;
++    struct Buried {
++        IUnknown* d3d;
++        uint64_t mark;
++        IUnknown* queue;
++        HeapPool* heap_pool{};
++        uint64_t heap_offset{};
++        uint64_t heap_size{};
++    };   // `mark` on `queue`'s shared fence
+     std::vector<Buried> buried_;   // under sync_mutex_
+     void sweep_buried_locked();
+     IUnknown* hand_over_queue_{};   // the one D3D12 queue (or D3D11 context) the hand-overs run on now
+@@ -206,6 +217,12 @@
+     bool release_lost_locked();
+     bool watching_{};            // under sync_mutex_
+     HMODULE watch_module_{};     // this module, held while the watch runs
++    std::mutex pool_mutex_;
++    std::vector<std::unique_ptr<HeapPool>> pools_;
++    bool create_d3d12_pooled(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
++                             VkFormat vk, bool storage, Image* out, std::string* why);
++    void release_pool_region(HeapPool* pool, uint64_t offset, uint64_t size);
++    void sweep_buried();
+     bool import_image(HANDLE handle, VkExternalMemoryHandleTypeFlagBits type, uint32_t width, uint32_t height,
+                       VkFormat format, bool storage, Image* out, std::string* why);
+     bool external_ok(VkFormat format, VkImageUsageFlags usage, VkExternalMemoryHandleTypeFlagBits type,
+--- a/pe/nr_pe_crash.cpp
++++ b/pe/nr_pe_crash.cpp
+@@ -206,6 +206,13 @@
+ 
+ LONG CALLBACK on_exception(EXCEPTION_POINTERS* ep) {
+     LastErrorGuard guard;
++    static thread_local bool inside = false;
++    if (inside) return EXCEPTION_CONTINUE_SEARCH;
++    struct ReentryGuard {
++        bool& active;
++        explicit ReentryGuard(bool& value) : active(value) { active = true; }
++        ~ReentryGuard() { active = false; }
++    } reentry(inside);
+     const EXCEPTION_RECORD* rec = ep ? ep->ExceptionRecord : nullptr;
+     if (!rec) return EXCEPTION_CONTINUE_SEARCH;
+     const bool is_fatal = fatal(rec->ExceptionCode);
+@@ -252,6 +259,8 @@
+ 
+ void install_crash_watch(void* host_addr) {
+     if (handler) return;
++    char skip[8]{};
++    if (GetEnvironmentVariableA("NR_NO_CRASH_WATCH", skip, sizeof skip) && skip[0] == '1') return;
+     HMODULE self_mod = nullptr;
+     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&install_crash_watch), &self_mod))
+--- a/pe/nr_pe_d3d12split.cpp
++++ b/pe/nr_pe_d3d12split.cpp
+@@ -478,6 +478,7 @@
+ // copy in and the continuation's copy out give the frame back as it came).
+ std::unordered_map<void*, std::vector<Cont*>> g_held;
+ std::atomic<int> g_held_count{0};
++std::atomic<bool> g_exiting{false};
+ // Continuations of a list that was reset or released: finished once their last execution is.
+ void unhold(void* self) {
+     auto it = g_held.find(self);
+@@ -544,6 +545,7 @@
+ }
+ 
+ void forget_list(void* self) {
++    if (g_exiting.load(std::memory_order_acquire)) return;
+     if (g_pending.load(std::memory_order_acquire) || g_held_count.load(std::memory_order_acquire)) {
+         std::lock_guard<std::recursive_mutex> guard(g_mutex);
+         auto it = g_cuts.find(self);
+@@ -575,6 +577,7 @@
+ 
+ ULONG STDMETHODCALLTYPE hk_Release(List* self) {
+     const ULONG left = orig_fn<ULONG(STDMETHODCALLTYPE*)(List*)>(self, kRelease)(self);
++    if (g_exiting.load(std::memory_order_acquire)) return left;
+     // Gone: a new list may be created at this address, and must neither inherit this one's state nor
+     // be redirected into this one's continuation.
+     if (left == 0) {
+@@ -591,6 +594,8 @@
+ 
+ 
+ HRESULT STDMETHODCALLTYPE hk_Reset(List* self, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pso) {
++    if (g_exiting.load(std::memory_order_acquire))
++        return orig_fn<HRESULT(STDMETHODCALLTYPE*)(List*, ID3D12CommandAllocator*, ID3D12PipelineState*)>(self, kReset)(self, allocator, pso);
+     if (g_pending.load(std::memory_order_acquire) || g_held_count.load(std::memory_order_acquire)) {
+         std::lock_guard<std::recursive_mutex> guard(g_mutex);
+         unhold(self);
+@@ -1094,6 +1099,7 @@
+     // Patching is under g_mutex; the class table only grows, so a lookup outside it is safe once the
+     // hook it led here through exists.
+     const PFN_Execute execute = execute_of(q);
++    if (g_exiting.load(std::memory_order_acquire)) { execute(q, n, lists); return; }
+     // After the first evaluates, every execution step by step (trace_arm)
+     const int tr = trace_execute();
+     if (tr) log("[nr] trace x%d: ExecuteCommandLists in (queue %p, %u lists, thread %lu)", tr, static_cast<void*>(q), n,
+@@ -1410,6 +1416,7 @@
+         if (g_device_classes[i].vtable == vt) create = reinterpret_cast<PFN_CreateCommandList>(g_device_classes[i].create);
+     if (!create && n) create = reinterpret_cast<PFN_CreateCommandList>(g_device_classes[n - 1].create);
+     const HRESULT hr = create(d, mask, type, alloc, pso, riid, out);
++    if (g_exiting.load(std::memory_order_acquire)) return hr;
+     if (SUCCEEDED(hr) && out && *out) {
+         ID3D12GraphicsCommandList* list = nullptr;
+         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list))) && list) {
+@@ -1698,6 +1705,39 @@
+ void invalidate(const std::shared_ptr<nr::gpu::Recording>&) {}
+ #else
+ 
++void abandon_at_exit() {
++    g_exiting.store(true, std::memory_order_release);
++    g_pending.store(0, std::memory_order_release);
++    g_held_count.store(0, std::memory_order_release);
++    g_booked.store(false, std::memory_order_release);
++    g_rt.active = 0;
++}
++
++void two_radeon_nr_shutdown_all() {
++    std::lock_guard<std::recursive_mutex> lock(g_mutex);
++    for (auto& p : g_rt.pairs) { p.from = nullptr; p.to = nullptr; }
++    g_rt.active = 0;
++    g_cuts.clear();
++    g_pending.store(0, std::memory_order_release);
++    g_held.clear();
++    g_held_count.store(0, std::memory_order_release);
++    g_recordings.clear();
++    g_booked.store(false, std::memory_order_release);
++    for (auto& c : g_conts) {
++        if (c->list) c->list->Release();
++        if (c->allocator) c->allocator->Release();
++        if (c->device) c->device->Release();
++    }
++    g_conts.clear();
++    for (auto& qf : g_queue_fences) {
++        if (qf.fence) qf.fence->Release();
++        if (qf.queue) qf.queue->Release();
++    }
++    g_queue_fences.clear();
++    t_last_direct = nullptr;
++    t_last_seen = nullptr;
++}
++
+ ID3D12CommandQueue* last_direct_queue() { return t_last_direct; }
+ 
+ std::shared_ptr<nr::gpu::Recording> book(ID3D12CommandList* list) {
+--- a/pe/nr_pe_log.cpp
++++ b/pe/nr_pe_log.cpp
+@@ -26,6 +26,23 @@
+     return slash == std::string::npos ? std::string{} : s.substr(0, slash);
+ }
+ 
++std::string unmirror_reframework_storage(std::string folder) {
++    while (folder.size() > 1 && (folder.back() == '\\' || folder.back() == '/')) folder.pop_back();
++    const auto slash = folder.find_last_of("\\/");
++    if (slash == std::string::npos) return folder;
++    if (_stricmp(folder.c_str() + slash + 1, "_storage_") != 0) return folder;
++    const std::string parent = folder.substr(0, slash);
++    if (parent.empty()) return folder;
++    auto exists_u8 = [](const std::string& u8) {
++        wchar_t w[MAX_PATH * 4]{};
++        if (!MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), -1, w, MAX_PATH * 4)) return false;
++        return GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
++    };
++    if (exists_u8(parent + "\\dlssnr-amd") || exists_u8(parent + "\\dlssnr_core.dll"))
++        return parent;
++    return folder;
++}
++
+ std::string resolve_folder() {
+     HMODULE self = self_module;
+     if (!self)
+@@ -34,11 +51,11 @@
+                            reinterpret_cast<LPCSTR>(&resolve_folder), &self);
+     if (self) {
+         std::string folder = folder_of(self);
+-        if (!folder.empty()) return folder;
++        if (!folder.empty()) return unmirror_reframework_storage(std::move(folder));
+     }
+     // Last resort: the executable's own directory, which is where a drop-in
+     // module was copied to in the first place.
+-    return folder_of(nullptr);
++    return unmirror_reframework_storage(folder_of(nullptr));
+ }
+ 
+ std::string resolve_path() {
+--- a/pe/nr_pe_config.cpp
++++ b/pe/nr_pe_config.cpp
+@@ -2214,8 +2214,9 @@
+                 file_.hotkey.empty() ? "" : (", Hotkey " + file_.hotkey + " cycles through the networks").c_str());
+         } else if (changed && file_.model != want_) {
+             // Model changed in the file while the game runs (NR Control, or edited): switch as the hotkey does
+-            want_ = file_.model;
+-            if (available(want_)) {
++            // Keep the active model if a live INI edit requests missing weights.
++            if (available(file_.model)) {
++                want_ = file_.model;
+                 log("[nr] network %s (dlssnr-amd.ini)", nr::network_label(want_));
+                 if (file_.sound) play_network_cue(want_);
+             } else {

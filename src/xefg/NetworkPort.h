@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 #pragma once
 
 #include "WaveMatrix.h"
@@ -7,6 +14,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+
+namespace Timing { struct StageSample; }
 
 // Runs whole parts of XeFG's default network with the dll's own kernels on int8 wave matrices (native D3D12, and
 // Vulkan's cooperative matrices through D3D12OnVk, once a self-test on the GPU found the layout the kernels need): while
@@ -20,7 +29,7 @@
 namespace NetworkPort
 {
 	// libxess_fg created pipeline state pso from shader blob (its own bytecode, before any replacement)
-	void OnPipeline(ID3D12PipelineState* pso, const void* blob, size_t size);
+	void OnPipeline(ID3D12PipelineState* pso, ID3D12RootSignature* rootSignature, const void* blob, size_t size);
 
 	// The dll's shader for one of XeFG's (blob) that is replaced whatever the path, empty for every other: the flow
 	// upsample, which then scales its flows (XeFGFlowUp.hlsl)
@@ -47,7 +56,37 @@ namespace NetworkPort
 	//
 	// paddedSplat: XeFG's motion vector splat is recorded as the dll's own (shaders/XeFGSplatPadded.hlsl), for depth
 	// and motion vectors smaller than the output. DLSSG_TO_XEFG_PADDED_SPLAT=0 keeps XeFG's
-	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {}, bool paddedSplat = false);
+	// Per Execute, before any port replacement. These are command-list events, not GPU completion counts.
+	struct DispatchProbe
+	{
+		bool attached = false;
+		uint32_t seen = 0, unknown = 0, skipped = 0;
+		uint32_t coarse = 0, refine = 0, up = 0, fusion = 0;
+		uint32_t coarsePorted = 0, refinePorted = 0, replayed = 0;
+		uint64_t cycle = 0;
+		uint32_t first = 0, total = 0, barriers = 0;
+		Timing::StageSample* timer = nullptr;
+	};
+	enum class AcoSupport : uint8_t
+	{
+		Unsupported,
+		NeedsTest,
+		Known,
+		Passed,
+		MatrixFailed,
+		ImportFailed,
+		DispatchFailed,
+		MatrixReadbackFailed,
+		CacheFailed,
+	};
+
+	AcoSupport TestAcoDevice(ID3D12Device* device);
+	const char* AcoBlockReason(AcoSupport support);
+	bool AcoActive();
+	const char* AcoTargetName();
+
+	void Begin(ID3D12GraphicsCommandList* list, WaveMatrix::Path path, float time, Pair pair = {},
+		bool paddedSplat = false, DispatchProbe* probe = nullptr, bool nativeAco = false);
 	void End();
 
 	// Drops everything the port holds of device (kernels, buffers, XeFG's pipelines) and waits for the worker to be

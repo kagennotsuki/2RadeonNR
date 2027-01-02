@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 #pragma once
 
 #include <Windows.h>
@@ -47,6 +54,13 @@ namespace DeferredDestroy
 		// Destroyed here, outside the lock
 	}
 } // namespace DeferredDestroy
+
+// Separate keys for each loaded copy of the plugin, as in dlssg-to-xefg.
+inline GUID PrivateDataId(uint16_t which)
+{
+	return { uint32_t(reinterpret_cast<uintptr_t>(&DeferredDestroy::mutex) >> 4), 0x7d1f, which,
+		{ 0x9e, 0x52, 0x1d, 0x6b, 0x88, 0x2f, 0x34, 0xc7 } };
+}
 
 inline std::filesystem::path ModulePath(HMODULE module)
 {

@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Source = (Resolve-Path -LiteralPath $Source).Path
-$revision = 'a1e0e19335c1da2366d12ee2fdb9276daec7d080'
+$revision = '17fca3b9746a606f75f21b4c421c22468a50cd01'
 $patchDir = Join-Path $PSScriptRoot '..\src\optiscaler_host'
 $head = & git -C $Source rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $head -ne $revision) {
@@ -32,11 +32,11 @@ function Test-PatchApplied([string]$Repo, [string]$PatchPath) {
     }
 }
 
-$present = Join-Path $patchDir 'cross_gpu_present.patch'
-$limit = Join-Path $patchDir 'vulkan_nr_frame_limit.patch'
-$decouple = Join-Path $patchDir 'vulkan_upscaler_decouple.patch'
-$dlssgHudless = Join-Path $patchDir 'cross_gpu_dlssg_hudless.patch'
-$reDx12Compat = Join-Path $patchDir 're_dx12_compat.patch'
+$present = Join-Path $patchDir 'cross_gpu_present_17fca3b9.patch'
+$limit = Join-Path $patchDir 'vulkan_nr_frame_limit_17fca3b9.patch'
+$decouple = Join-Path $patchDir 'vulkan_upscaler_decouple_17fca3b9.patch'
+$dlssgHudless = Join-Path $patchDir 'cross_gpu_dlssg_hudless_17fca3b9.patch'
+$reDx12Compat = Join-Path $patchDir 're_dx12_compat_17fca3b9.patch'
 if (-not (Test-PatchApplied $Source $decouple)) {
     if (-not (Test-PatchApplied $Source $limit)) {
         if (-not (Test-PatchApplied $Source $present)) {
@@ -58,7 +58,7 @@ if ((Test-Path -LiteralPath $reDx12Compat) -and -not (Test-PatchApplied $Source 
     if ($LASTEXITCODE -ne 0) { throw 'Applying the RE/DX12 compat patch failed.' }
 }
 
-$hudAuto = Join-Path $patchDir 'vulkan_hud_auto.patch'
+$hudAuto = Join-Path $patchDir 'vulkan_hud_auto_17fca3b9.patch'
 if (-not (Test-PatchApplied $Source $hudAuto)) {
     & git -C $Source apply $hudAuto
     if ($LASTEXITCODE -ne 0) { throw 'Applying Vulkan HUD observer patch failed.' }

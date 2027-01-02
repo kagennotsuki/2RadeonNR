@@ -7,6 +7,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "presets.h"
@@ -129,6 +131,12 @@ struct Settings {
     // 3 = SDR. AutoHDR is a local luminance-adaptive expansion (first version:
     // local analysis, not a histogram).
     int hdrMode = 0;
+    // Game HDR work mode (v5.0.0): 0 = Auto (Game HDR when a matching profile
+    // is active and conflict-free, else Universal), 1 = Universal HDR,
+    // 2 = Game HDR (profile shader replacement + profile settings, falling
+    // back to settings-only when shaders are not verified/converted),
+    // 3 = Native HDR (preserve the game's own HDR output, user filters only).
+    int hdrWorkMode = 0;
     // Swap-chain container override when SetColorSpace1 was not observed:
     // 0 = auto (DXGI default = SDR), 1 = force HDR10 PQ, 2 = force SDR.
     int hdrContainer = 0;
@@ -266,6 +274,17 @@ struct Settings {
     bool effectiveLowHudMask = false; // GPU budget: skip HudThin taps (edge band only)
     int effectiveBudgetStep = 0;
     bool effectiveBakedGrade = false; // renderer sets once the baked LUT is bound
+    bool effectiveGameHdr = false;
+    bool ueToneMapped = false;
+    int ueColorSpace = 0;
+    bool ueAutoPeak = false;
+    float ueUiWhite = 203.0f;
+    bool ueDisplay = false;
+    float ueHighlightSat = 1.0f;
+    float ueHudGain = 1.0f, ueTextGain = 1.0f, ueSubtitleOffset = 0.0f;
+    bool effectiveGameHdrShader = false;
+    bool effectiveGameHdrRequiresPq = false;
+    bool effectiveNativeHdr = false;
 
     // LUT
     char lutPath[520] = { 0 };
@@ -279,6 +298,7 @@ struct Settings {
 
     // Localization. 0 = Auto, 1 = English, 2 = Simplified Chinese,
     // 3 = Japanese, 4 = Traditional Chinese.
+    int compareKey = 10;
     int language = 0;
     // Font written to OptiScaler.ini [Menu] TTFFontPath (empty = not set).
     char cjkFontPath[520] = { 0 };
@@ -370,6 +390,9 @@ void ResetGpuBudgetState();
 // display.
 unsigned LuminanceSampleIntervalMs(bool autoExposure);
 bool LuminanceSampleDue(unsigned long long nowMs, unsigned long long& lastMs, unsigned intervalMs);
+
+// Game HDR profile values snapshot (thread-safe copy for renderers).
+void GetProfileValuesSnapshot(std::map<std::string, double>& out);
 
 // LUT management (parsed on the UI thread, textures created lazily by the renderer).
 bool LoadLutFromFile(const char* utf8Path, char* errOut, size_t errSize);

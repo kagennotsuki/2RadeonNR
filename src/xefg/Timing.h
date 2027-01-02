@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 // GPU time of the dll's evaluations per real frame, for the OptiScaler tab
 #pragma once
 
@@ -28,6 +35,18 @@ namespace Timing
 	};
 
 	Times Get();
+
+	// Optional diagnostics. Only a sampled Execute on the submitting thread may
+	// append queries. Present seals the batch and polls older batches without waiting.
+	enum class Stage : uint8_t { Coarse, Refine, Upsample, Fusion, Splat, Count };
+	struct StageSample;
+	void ConfigureStages(ID3D12Device* device, ID3D12CommandQueue* queue);
+	void PrepareStages(uint64_t submit);
+	StageSample* BeginStages(ID3D12GraphicsCommandList* list, uint64_t submit, uint64_t cycle, uint32_t first);
+	void MarkStage(StageSample* sample, Stage stage, bool start);
+	void EndStages(StageSample* sample, bool success);
+	void PollStages();
+	void CloseStages();
 } // namespace Timing
 
 // Times what is recorded into the game's command list between Begin and End with timestamp queries, and hands the

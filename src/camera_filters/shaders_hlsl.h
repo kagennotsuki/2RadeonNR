@@ -85,7 +85,7 @@ constexpr int kShaderVariantMaskHdr =
 // Returns the source for a specialized final-pass variant (kPsFinal*).
 const char* FinalShaderSource(ShaderVariant variant);
 
-// Matches the HLSL cbuffer CBFilters layout exactly (352 bytes).
+// Matches the HLSL cbuffer CBFilters layout exactly (496 bytes).
 struct CB {
     int flags;
     float frame;
@@ -152,9 +152,10 @@ struct CB {
     float depthFog, depthFogStart, depthFogEnd, depthSkyTint;
     float depthReversed, depthAvailable, depthNear, depthFar;
     float depthFocus, depthRange, depthBlur, depthDof;
+    float ueChromaLut[16]; // D3D-only extension; Vulkan reads the same prefix
 };
 // The D3D12 ring buffer still aligns every slice to 256 bytes.
-static_assert(sizeof(CB) == 432, "CB layout must match the HLSL cbuffer");
+static_assert(sizeof(CB) == 496, "CB layout must match the HLSL cbuffer");
 static_assert(sizeof(CB) <= 512, "D3D12 CB slice must hold the whole struct");
 
 // Perceptual smoothing applied on the CPU before values reach the shader.

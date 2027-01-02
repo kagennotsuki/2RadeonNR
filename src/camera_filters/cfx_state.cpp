@@ -318,6 +318,7 @@ void LoadSettingsFromIni()
     g_settings.hdrLocal = GetFloat("HdrLocal", 0.0f);
     g_settings.hdrLocalRadius = GetFloat("HdrLocalRadius", 4.0f);
     g_settings.hdrMode = GetInt("HdrMode", GetBool("AutoHdr", false) ? 2 : 0);
+    g_settings.hdrWorkMode = GetInt("HdrWorkMode", 0);
     if (g_settings.hdrMode < 0 || g_settings.hdrMode > 3)
         g_settings.hdrMode = 0;
     g_settings.hdrContainer = GetInt("HdrContainer", 0);
@@ -584,6 +585,7 @@ void SaveSettingsToIni()
     SetFloat("HdrLocal", g_settings.hdrLocal);
     SetFloat("HdrLocalRadius", g_settings.hdrLocalRadius);
     SetInt("HdrMode", g_settings.hdrMode);
+    SetInt("HdrWorkMode", g_settings.hdrWorkMode);
     SetInt("HdrContainer", g_settings.hdrContainer);
     SetBool("AutoHdr", g_settings.hdrMode == 2);
     SetFloat("AutoHdrStrength", g_settings.autoHdrStrength);

@@ -7,6 +7,7 @@
 
 #include "filter.h"
 #include "shaders_hlsl.h"
+#include "game_hdr.h"
 
 namespace cfx {
 namespace shaders {
@@ -20,8 +21,7 @@ void VSMain(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv :
 )HLSL";
 
 // Shared cbuffer + helpers --------------------------------------------------
-static const std::string s_psHeader =
-std::string(R"HLSL(
+static const std::string s_psHeader = (std::string(R"HLSL(
 Texture2D tColor : register(t10);
 Texture2D tDepth : register(t13);
 Texture3D tLut   : register(t11);
@@ -45,6 +45,7 @@ cbuffer CBFilters : register(b10)
     float sharpenRadius;
     float vignetteStrength;
     float vignetteRadius;
+    float ueHudDelta; float ueTextDelta; float ueGuard;
     float4 vignetteColor; // .a = precomputed exp2(TuneExposure(exposure))
     float grainAmount;
     float lutSize;
@@ -83,6 +84,7 @@ cbuffer CBFilters : register(b10)
     float depthFog; float depthFogStart; float depthFogEnd; float depthSkyTint;
     float depthReversed; float depthAvailable; float depthNear; float depthFar;
     float depthFocus; float depthRange; float depthBlur; float depthDof;
+    float4 ueChromaLut[4];
 };
 
 #define FLAG_SHARPEN   1
@@ -250,7 +252,7 @@ float LinearDepthMeters(float d)
     const float n = max(depthNear, 0.001);
     const float f = depthFar;
     if (depthReversed > 0.5) {
-        if (d <= 1e-7)
+ )HLSL") + std::string(R"HLSL(       if (d <= 1e-7)
             return 0.0; // sky
         if (f > n)
             return (n * f) / max(n + d * (f - n), 1e-6);
@@ -345,8 +347,7 @@ float3 ApplyDepthWork(float2 uv, float3 c, float hudSpatial)
     const float z = LinearDepthMeters(d);
     const float protect = 1.0 - saturate(hudSpatial);
 
-)HLSL") +
-std::string(R"HLSL(    c = lerp(c, float3(0.32, 0.50, 0.90), SkyMask(d) * saturate(depthSkyTint) * protect);
+    c = lerp(c, float3(0.32, 0.50, 0.90), SkyMask(d) * saturate(depthSkyTint) * protect);
 
     if (z > 0.0) {
         float a = max(depthFogStart, 0.0);
@@ -432,6 +433,18 @@ float3 ToDisplayLinear(float3 pq)
     return PQToLinear(pq) * (10000.0 / max(hdrPaperWhite, 1.0));
 }
 
+// Preserve RGB ratios for out-of-range UE highlights. In-range colors
+// and generic/native HDR paths are untouched.
+float3 LimitUePeak(float3 rgb)
+{
+    if (ueGuard > 0.5) {
+        float limit = max(hdrPeakNits, hdrPaperWhite) / max(1.0, hdrPaperWhite);
+        float top = max(rgb.r,max(rgb.g,rgb.b));
+        rgb *= limit / max(limit,top);
+    }
+    return rgb;
+}
+
 float3 FromDisplayLinear(float3 lin)
 {
     return LinearToPQ(max(lin, 0.0) * (max(hdrPaperWhite, 1.0) / 10000.0));
@@ -468,7 +481,7 @@ float3 ApplyVibrance(float3 c, float amount)
     return lerp(float3(l, l, l), c, k);
 }
 
-float3 ApplyLGG(float3 c)
+float3 ApplyL)HLSL") + std::string(R"HLSL(GG(float3 c)
 {
     float3 lift = float3(lggLiftR, lggLiftG, lggLiftB);
     float3 gammaRgb = max(float3(lggGammaR, lggGammaG, lggGammaB), 1e-3);
@@ -678,15 +691,14 @@ float RenoDrtContrast(float x, float contrast, float midGray)
 
 // Daniele/Neutwo are ported as selectable RenoDRT tone-map branches. Daniele
 // is normalised so its output peak is 1; Neutwo uses the same paper-white-
-)HLSL") +
-std::string(R"HLSL(// relative units and keeps HDR headroom above 1.0.
+// relative units and keeps HDR headroom above 1.0.
 float RenoDrtDaniele(float x, float peakRel, float midGray, float flare)
 {
     const float n_r = 100.0;
     const float n = max(peakRel, 1.0) * 100.0;
     const float g = 1.0;
     const float c = clamp(midGray, 0.02, 0.5);
-    const float c_d = 10.0;
+    const floa)HLSL") + std::string(R"HLSL(t c_d = 10.0;
     const float w_g = 10.013;
     const float t_1 = max(flare, 0.0);
     const float m_0 = n / n_r;
@@ -875,7 +887,7 @@ float3 LutSpaceToContainer(float3 c)
             return FromDisplayLinearSCRGB(c);
         return LinearToSRGB(max(c, 0.0));
     }
-    if (lutSpace > 0.5) {
+    if (lutSpace >)HLSL") + std::string(R"HLSL( 0.5) {
         if (flags & FLAG_PQ)
             return FromDisplayLinear(SRGBToLinear(c));
         if (flags & FLAG_SCRGB)
@@ -952,8 +964,7 @@ float3 SampleLut(float3 c)
 float3 ApplyLut(float3 c, float hudGrade)
 {
     float3 before = c;
-)HLSL") +
-std::string(R"HLSL(    // In scRGB container space the signal is linear nits/80, so values above
+    // In scRGB container space the signal is linear nits/80, so values above
     // 1.0 would clip against the [0, 1] LUT. Shape through PQ for sampling,
     // then decode back, so highlight detail survives.
     const bool scrgbContainer = (flags & FLAG_SCRGB) != 0 && lutSpace < 0.5;
@@ -1057,7 +1068,7 @@ float3 LiftHdrBlack(float3 L)
 {
     // Lift dark values toward paper white while leaving highlights alone.
     // The old subtract/divide implementation crushed the blacks despite the
-    // control being labelled as a lift.
+    // control being labelled as)HLSL") + std::string(R"HLSL( a lift.
     float black = saturate(hdrBlack);
     return L + black * (1.0 - saturate(L));
 }
@@ -1210,11 +1221,8 @@ float SampleLuma(float2 uv)
 //  * an optional soft screen-edge band (health bars, minimap, corner HUD).
 // The outer ring rejects long edges (horizon, in-world lines), and the widened
 // inner taps give the mask a soft 4-6 px feather instead of a hard cut.
-float HudThin(float2 uv)
+float HudDetail(float2 uv)
 {
-    if ((flags & FLAG_HUD_PROTECT) == 0)
-        return 0.0;
-
     // Half-rate mode evaluates the same pattern on a 2x texel grid, which
     // smooths single-pixel UI noise and makes the mask behave like a half-res
     // buffer without a separate target.
@@ -1229,8 +1237,7 @@ float HudThin(float2 uv)
         v = SampleLuma(uv + float2( 0.0,  2.0) * t); mn = min(mn, v); mx = max(mx, v);
         v = SampleLuma(uv + float2( 0.0, -2.0) * t); mn = min(mn, v); mx = max(mx, v);
     } else {
-)HLSL") +
-std::string(R"HLSL(        // Full-rate: inner detail along the axes at 2 px and 5 px.
+        // Full-rate: inner detail along the axes at 2 px and 5 px.
         v = SampleLuma(uv + float2( 2.0,  0.0) * t); mn = min(mn, v); mx = max(mx, v);
         v = SampleLuma(uv + float2(-2.0,  0.0) * t); mn = min(mn, v); mx = max(mx, v);
         v = SampleLuma(uv + float2( 0.0,  2.0) * t); mn = min(mn, v); mx = max(mx, v);
@@ -1243,7 +1250,7 @@ std::string(R"HLSL(        // Full-rate: inner detail along the axes at 2 px and
 
     float range = mx - mn;
     // The range factor is exactly zero at or below 0.05, so flat pixels can
-    // skip the outer ring entirely. This is exact (not an approximation): most
+    // skip the outer ring entirely. This is exact (not an approximati)HLSL") + std::string(R"HLSL(on): most
     // of a frame is smooth scene detail, not text.
     if (range <= 0.05)
         return 0.0;
@@ -1287,11 +1294,10 @@ float HudSpatialLevel(float thin, float2 uv)
 {
     return saturate(max(thin, HudEdgeBand(uv)) * saturate(hudProtect));
 }
-)HLSL");
-const char* kPsHeader = s_psHeader.c_str();
+)HLSL")); const char* kPsHeader = s_psHeader.c_str();
 
 // Final grade pass (full res) -----------------------------------------------
-static const std::string s_finalBody = R"HLSL(
+static const std::string s_finalBody = (std::string(R"HLSL(
 // Grade one raw (output-encoded) colour. The centre pixel and the DoF blur
 // use the same function, so both take exactly the same colour path.
 float3 GradeWork(float3 raw, float hud)
@@ -1484,7 +1490,7 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     // bloom and must not apply any screen-space effect that the composite will
     // repeat.
     const bool merged = (flags & FLAG_MERGED) != 0;
-    if (merged)
+    if (merge)HLSL") + std::string(R"HLSL(d)
         uv = LensDistortUV(uv);
     float3 raw = tColor.SampleLevel(sLinear, uv, 0.0).rgb;
     if (merged)
@@ -1495,7 +1501,8 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     // FillCB also sets FLAG_HUD_EDGE_ONLY when the GPU budget step asks for
     // the cheap edge band, or AutoHDR is the sole mask consumer.
     const bool edgeOnlyHud = (flags & FLAG_HUD_EDGE_ONLY) != 0 && (flags & FLAG_HUD_DEBUG) == 0;
-    float thin = edgeOnlyHud ? 0.0 : HudThin(uv);
+    bool hasDetail = !edgeOnlyHud && (flags & FLAG_HUD_PROTECT) != 0;
+    float thin = hasDetail ? HudDetail(uv) : 0.0;
     float hudSpatial = HudSpatialLevel(thin, uv);
     float hudGrade = (flags & FLAG_HUD_GRADE_EDGES) ? hudSpatial : HudGradeLevel(thin);
 
@@ -1545,6 +1552,48 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     }
 
     float3 work = (flags & FLAG_DOF) ? ApplyDoF(uv, raw, hudGrade, hudSpatial) : GradeWork(raw, hudGrade);
+    if (ueGuard > 0.5) {
+        bool coverage = ueGuard >= 9.0;
+        float spaceId = coverage ? ueGuard-8 : ueGuard;
+        work = all(isfinite(work)) ? clamp(work, -0.5, 125.0) : 0.0;
+        // RenoDX color/rgb.hlsl, linear BT.709 input (see THIRD_PARTY/RenoDX).
+        if (spaceId == 2.0 && !(flags & FLAG_PQ)) work = mul(float3x3(
+    0.956910431f, -0.0613676644f, -0.00503798108f,
+    0.00317927985f, 1.00466823f, 0.000124804413f,
+    0.00494503090f, 0.0247498396f, 1.17469859f), work);
+        if (spaceId == 3.0 && !(flags & FLAG_PQ)) work = mul(float3x3(
+    0.939542055f, 0.0501813553f, 0.0102765792f,
+    0.0177722238f, 0.965792834f, 0.0164349135f,
+    -0.00162159989f, -0.00436974968f, 1.00599133f), work);
+        if (spaceId == 4.0 && !(flags & FLAG_PQ)) work = mul(float3x3(
+    0.886132895f, -0.144765302f, -0.000316959019f,
+    0.0408876389f, 0.971982538f, 0.00582195585f,
+    0.00312487990f, 0.0414751693f, 1.56167137f), work);
+        if (ueChromaLut[3].w != 1.0) {
+            float y = max(dot(work, (flags & FLAG_PQ) ? float3(.2627,.6780,.0593) : float3(.2126,.7152,.0722)),0);
+            float x = 15 * saturate(y / max(1.0, hdrPeakNits / max(hdrPaperWhite,1.0)));
+            uint lo = min((uint)x,14u), hi = lo + 1;
+            float gain = lerp(ueChromaLut[lo >> 2][lo & 3], ueChromaLut[hi >> 2][hi & 3], x-lo);
+            work = max(0.0, lerp(y.xxx, work, gain));
+        }
+        if (ueHudDelta != 0 || ueTextDelta != 0) {
+            float subtitleY = uv.y - glowPad0;
+            float sub = smoothstep(0.57,0.69,subtitleY) * (1-smoothstep(0.36,0.46,abs(uv.x-0.5)));
+            if(coverage){
+                float2 mask=1-saturate(tBloom.SampleLevel(sLinear,uv,0).rg);
+                float opacity=mask.r+mask.g-mask.r*mask.g;
+                float subtitle=mask.g*sub;
+                work *= 1 + (opacity-subtitle)*ueHudDelta + subtitle*ueTextDelta;
+            } else {
+                // Brightness controls must also work with HUD protection off.
+                float detail = hasDetail ? thin : HudDetail(uv);
+                float peak = max(work.r,max(work.g,work.b));
+                float chroma = (peak-min(work.r,min(work.g,work.b)))/max(peak,0.001);
+                sub *= (1-smoothstep(0.10,0.30,chroma)) * (1-smoothstep(0.90,0.98,subtitleY));
+                work *= 1 + saturate(detail) * lerp(ueHudDelta,ueTextDelta,sub);
+            }
+        }
+    }
     if (merged)
         work = ApplyDepthWork(uv, work, hudSpatial);
 
@@ -1594,11 +1643,11 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     c *= pow(max(hdrPaperWhite, 1.0) / 203.0, 0.5);
                 c = ToneMapDisplayLinear(c, knee);
             }
-            c = (flags & FLAG_PQ) ? FromDisplayLinear(c) : FromDisplayLinearSCRGB(c);
+            c = (flags & FLAG_PQ) ? FromDisplayLinear(LimitUePeak(c)) : FromDisplayLinearSCRGB(c);
         }
         else if (flags & FLAG_SRGB)
         {
-            c = LinearToSRGB(max(c, 0.0));
+            c = LinearToSRG)HLSL") + std::string(R"HLSL(B(max(c, 0.0));
         }
     }
     else
@@ -1648,7 +1697,7 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     }
     return float4(output, alpha);
 }
-)HLSL";
+)HLSL"));
 static const std::string s_psFinal = std::string(kPsHeader) + s_finalBody;
 const char* kPsFinal = s_psFinal.c_str();
 
@@ -1928,7 +1977,7 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         }
         if ((flags & FLAG_RENODRT) && (flags & FLAG_BLOOM))
             c += SampleBloomWorkLinear(uv) * bloomIntensity * (1.0 - hudSpatial);
-        c = pq ? FromDisplayLinear(c) : FromDisplayLinearSCRGB(c);
+        c = pq ? FromDisplayLinear(LimitUePeak(c)) : FromDisplayLinearSCRGB(c);
     }
     else if (srgb)
     {
@@ -2100,6 +2149,10 @@ Settings EffectiveSettings(const Settings& raw)
     effective.effectiveLowHudMask = false;
     effective.effectiveBudgetStep = 0;
     effective.effectiveBakedGrade = false;
+    effective.effectiveGameHdr = false;
+    effective.effectiveGameHdrShader = false;
+    effective.effectiveGameHdrRequiresPq = false;
+    effective.effectiveNativeHdr = false;
     ApplyImageQuality(effective, filter::AdaptiveQualityTier(raw.imageQuality, raw.adaptiveQuality));
     const int step = filter::GpuBudgetStep(raw.gpuBudgetMode, filter::GpuTimingSupported());
     ApplyGpuBudget(effective, step);
@@ -2169,6 +2222,9 @@ void FillCB(CB& cb, const Settings& raw, uint32_t frame, uint32_t width, uint32_
             int lutSize, float peakNits, const CBFormatFlags& fmtFlags, bool alreadyEffective)
 {
     Settings tuned = alreadyEffective ? raw : EffectiveSettings(raw);
+    // Game HDR work mode (Universal / Game / Native) policy is applied to the
+    // per-frame effective copy before the container flags are built.
+    gamehdr::ApplyHdrMode(tuned, fmtFlags);
     // An HDR desktop alone says nothing about the input transfer function.
     // Preserve already display-referred HDR when the stock DRT is untouched.
     const bool nativeHdr = fmtFlags.isScRgb || (fmtFlags.isPq && fmtFlags.outputPq);
@@ -2207,9 +2263,13 @@ void FillCB(CB& cb, const Settings& raw, uint32_t frame, uint32_t width, uint32_
     if (s.bloomEnabled && s.bloomIntensity > 0.001f)
         cb.flags |= FLAG_BLOOM;
     const int hdrMode = (s.hdrMode >= 0 && s.hdrMode <= 3) ? s.hdrMode : 0;
-    const bool inputPq = fmtFlags.isPq;
-    const bool inputScRgb = fmtFlags.isScRgb;
     const bool outputPq = fmtFlags.outputPq;
+    // A verified Game HDR profile whose replacement tonemappers write
+    // PQ-encoded frames into a PQ-promoted swapchain: the frame is already
+    // display-referred HDR10 even though the game itself declared SDR.
+    const bool gameHdrPqFrame = tuned.effectiveGameHdrShader && tuned.effectiveGameHdrRequiresPq && outputPq;
+    const bool inputPq = fmtFlags.isPq || gameHdrPqFrame;
+    const bool inputScRgb = fmtFlags.isScRgb;
     const bool hdrOutput = outputPq || inputScRgb;
     if (outputPq) {
         if (inputPq) {
@@ -2252,7 +2312,7 @@ void FillCB(CB& cb, const Settings& raw, uint32_t frame, uint32_t width, uint32_
         cb.flags |= FLAG_LUT_TETRA;
     if (s.grainFilm && s.grainAmount > 0.001f)
         cb.flags |= FLAG_GRAIN_FILM;
-    if (s.toneCurve == 8)
+    if (s.toneCurve == 8 || (s.ueDisplay && s.ueToneMapped))
         cb.flags |= FLAG_RENODRT;
     const float whiteBalance =
         s.colorTempK > 0 ? std::max(-1.0f, std::min(1.0f, (6500.0f - static_cast<float>(s.colorTempK)) / 6500.0f))
@@ -2334,9 +2394,15 @@ void FillCB(CB& cb, const Settings& raw, uint32_t frame, uint32_t width, uint32_
     // fall back to 1000 nits.
     const float effectivePeak = s.hdrPeakNits > 0.0f ? s.hdrPeakNits : peakNits;
     cb.hdrPeakNits = effectivePeak >= 100.0f ? effectivePeak : 1000.0f;
+    // Profile white is authored as game luminance. Windows desktop SDR white
+    // is unrelated. Respect the panel ceiling, retaining lower manual targets.
+    if (s.ueDisplay && fmtFlags.displayHdr && outputPq && peakNits >= 100.0f && peakNits <= 10000.0f) {
+        cb.hdrPeakNits = uehdr::ResolvePeak(cb.hdrPeakNits,s.ueAutoPeak,peakNits);
+        cb.hdrPaperWhite = std::min(cb.hdrPaperWhite, cb.hdrPeakNits);
+    }
     // SDR promoted to PQ bypasses Windows' SDR brightness scaling. At the
     // factory setting match brighter desktops without overriding custom whites.
-    if (fmtFlags.displayHdr && outputPq && !inputPq && s.hdrPaperWhite == 203.0f &&
+    if (!s.ueDisplay && fmtFlags.displayHdr && outputPq && !inputPq && s.hdrPaperWhite == 203.0f &&
         fmtFlags.desktopWhiteNits > 203.0f && fmtFlags.desktopWhiteNits <= 500.0f)
         cb.hdrPaperWhite = std::max(203.0f, std::min(fmtFlags.desktopWhiteNits, cb.hdrPeakNits));
     cb.hdrBlack = TuneHdrBlack(s.hdrBlack);
@@ -2366,6 +2432,20 @@ void FillCB(CB& cb, const Settings& raw, uint32_t frame, uint32_t width, uint32_
     cb.debandThreshold = s.debandThreshold;
     cb.debandRadius = s.debandRadius;
     cb.multiScaleBloom = s.multiScaleBloom ? 1.0f : 0.0f;
+    // A change to game white must never activate UI detection on its own.
+    const float uiScale = s.ueDisplay ? s.ueUiWhite/203.0f : 1.f;
+    cb.padRow3a = std::clamp(s.ueHudGain*uiScale,0.1f,4.f) - 1.0f;
+    cb.padRow3b = s.ueTextGain - 1.0f;
+    cb.padRow3c = s.ueDisplay && s.effectiveGameHdr ? 1.0f + s.ueColorSpace : 0.0f;
+    if (cb.padRow3c) {
+        // Rebuild with the frame constants, independently of cached UE volume draws.
+        for (int i=0; i<16; ++i) {
+            const float x = std::clamp((i / 15.0f - 0.15f) / 0.75f, 0.0f, 1.0f);
+            cb.ueChromaLut[i] = 1.0f + (s.ueHighlightSat - 1.0f) * x*x*(3.0f - 2.0f*x);
+        }
+    }
+    if (cb.padRow3c && (cb.padRow3a || cb.padRow3b))
+        cb.flags = (cb.flags | FLAG_HUD_PROTECT) & ~FLAG_HUD_EDGE_ONLY;
     cb.hudProtect = s.hudProtectEnabled ? s.hudProtect : 0.0f;
     cb.hudMargin = s.hudMargin;
     cb.highlights = s.highlights;
@@ -2395,7 +2475,7 @@ void FillCB(CB& cb, const Settings& raw, uint32_t frame, uint32_t width, uint32_
     cb.gamutExpand = s.gamutExpand;
     cb.anamorphic = s.anamorphic;
     cb.halation = s.halation;
-    cb.glowPad0 = 0.0f;
+    cb.glowPad0 = s.ueDisplay ? std::clamp(s.ueSubtitleOffset,-0.4f,0.15f) : 0.0f;
     cb.glowPad1 = 0.0f;
     cb.ditherAmount = s.ditherAmount;
     cb.ditherPad0 = 0.0f;

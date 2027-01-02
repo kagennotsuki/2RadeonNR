@@ -1,4 +1,5 @@
 #pragma once
+#include "pbz_fg_diag.h"
 // 2RadeonNR B-Form Official XeSS-FG SwapChain Engine & Continuity-Only Auto FPS Cap.
 // Architecture:
 //   1. Complete official Intel xefgSwapChain (CreateSwapChainForHwnd, FLIP_DISCARD) + libxell.dll
@@ -47,6 +48,7 @@
 namespace TwoRadeonXeFgBridge {
     using LogCallback = void (*)(const char* msg);
     void SetLogCallback(LogCallback cb);
+    void WriteProbe(const char* line);
 }
 
 #include "xefg/inc/xess_fg/xefg_swapchain.h"
@@ -148,27 +150,53 @@ inline bool g_hookInstalled = false;
 
 inline std::atomic<bool> g_hookActive{false};
 inline std::atomic<int> g_hookPortPath{(int)WaveMatrix::Path::None};
+inline std::atomic<bool> g_hookNativeAco{false};
 inline std::atomic<bool> g_hookPaddedSplat{false};
 inline std::atomic<ID3D12Device*> g_hookDev{nullptr};
 inline std::mutex g_timerMtx;
 inline GpuTimer g_hookTimer;
+
+// The SDK may record asynchronously. Latest submission is a time marker, never a pair key.
+inline std::atomic<uint64_t> g_probeSubmit{0};
+inline bool FlowProbeEnabled() {
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"NR_XEFG_FLOW_PROBE", value, 2) == 1 && value[0] == L'1';
+    }();
+    return enabled;
+}
+
+inline bool SampleSubmission(uint64_t seq) {
+    return seq && (seq <= 256 || seq % 300 < 8);
+}
 
 inline xefgd_result_t HookedInternalExec(xefgd_handle_t ctx, ID3D12GraphicsCommandList* cl, const xefgd_exec_params_t* p) {
     if (!g_hookActive.load(std::memory_order_acquire) || !cl || !p) {
         return g_origExec(ctx, cl, p);
     }
     const auto path = static_cast<WaveMatrix::Path>(g_hookPortPath.load(std::memory_order_relaxed));
+    const bool nativeAco = g_hookNativeAco.load(std::memory_order_relaxed);
     const bool padded = g_hookPaddedSplat.load(std::memory_order_relaxed);
     ID3D12Device* dev = g_hookDev.load(std::memory_order_acquire);
 
     if (p->firstFrameIndex == 0) Timing::RealFrame();
+    const uint64_t latest = FlowProbeEnabled() ? g_probeSubmit.load(std::memory_order_acquire) : 0;
+    const bool sample = SampleSubmission(latest);
+    const uint64_t cycle = sample ? Timing::CurrentFrame() : 0;
+    NetworkPort::DispatchProbe probe;
+    if (sample) {
+        probe.cycle = cycle;
+        probe.first = p->firstFrameIndex;
+        probe.total = p->numInterpolatedFrames;
+        probe.timer = Timing::BeginStages(cl, latest, cycle, probe.first);
+    }
     const bool doTimer = (dev != nullptr && Timing::Wanted());
     if (doTimer) {
         std::lock_guard<std::mutex> lk(g_timerMtx);
         g_hookTimer.Begin(dev, cl);
     }
     if (path != WaveMatrix::Path::None) {
-        NetworkPort::Begin(cl, path, 0.0f, {}, padded);
+        NetworkPort::Begin(cl, path, 0.0f, {}, padded, sample ? &probe : nullptr, nativeAco);
     }
     const xefgd_result_t r = g_origExec(ctx, cl, p);
     if (path != WaveMatrix::Path::None) {
@@ -177,6 +205,20 @@ inline xefgd_result_t HookedInternalExec(xefgd_handle_t ctx, ID3D12GraphicsComma
     if (doTimer) {
         std::lock_guard<std::mutex> lk(g_timerMtx);
         g_hookTimer.End(cl);
+    }
+    if (sample) {
+        Timing::EndStages(probe.timer, r >= 0);
+        char line[640];
+        snprintf(line, sizeof(line),
+            "XeFG-Flow exec cycle=%llu latest=%llu tid=%lu ctx=%p list=%p prev=%p next=%p depth=%p mv=%p "
+            "outputs=%p reset=%u first=%u countRaw=%u num=%u rc=%d path=%d attached=%d seen=%u unknown=%u "
+            "coarse=%u refine=%u up=%u fusion=%u portCoarse=%u portRefine=%u replayDispatch=%u sharedSkip=%u",
+            cycle, latest, GetCurrentThreadId(), ctx, cl, p->prev.backBuffer.pResource, p->next.backBuffer.pResource,
+            p->next.depth.pResource, p->next.motionVectors.pResource, p->ppOutputs, p->next.resetHistory,
+            p->firstFrameIndex, p->frameCount, unsigned(p->numInterpolatedFrames), int(r), int(path),
+            int(probe.attached), probe.seen, probe.unknown, probe.coarse, probe.refine, probe.up, probe.fusion,
+            probe.coarsePorted, probe.refinePorted, probe.replayed, probe.skipped);
+        TwoRadeonXeFgBridge::WriteProbe(line);
     }
     return r;
 }
@@ -268,17 +310,20 @@ public:
             return false;
         }
 
+        PBZ_MARK("FG.load.begin");
         if (!XeFG::Load()) {
             EmitLog("XeFG: 未找到兼容的 libxess_fg.dll (需要 1.3.x)");
             status_.store(StatusCode::MissingDll, std::memory_order_relaxed);
             return false;
         }
+        PBZ_MARK("FG.load.end bind.begin");
         HMODULE fgMod = XeFG::Module();
         if (!fgMod || !BindFgExports(fgMod)) {
             EmitLog("XeFG: libxess_fg.dll 缺少官方 xefgSwapChain 导出函数");
             status_.store(StatusCode::MissingDll, std::memory_order_relaxed);
             return false;
         }
+        PBZ_MARK("FG.bind.end XeLL.load.begin");
         if (!LoadAndBindXeLL()) {
             EmitLog("XeFG: 未找到兼容的 libxell.dll（官方 XeFG 交换链必需）");
             status_.store(StatusCode::MissingDll, std::memory_order_relaxed);
@@ -287,7 +332,9 @@ public:
 
         // Create XeLL context; minimumIntervalUs MUST be 0 on secondary GPU!
         // (Non-zero minimumIntervalUs makes XeLL+XeFG divide source FPS by multiplier.)
+        PBZ_MARK("XeLL.load.end context.begin");
         xell_result_t lr = xell_.createContext(dev, &xellCtx_);
+        PBZ_MARK("XeLL.context.end rc=%d",int(lr));
         if (lr != XELL_RESULT_SUCCESS || !xellCtx_) {
             EmitLog("XeFG: xellD3D12CreateContext 失败 (%d)", (int)lr);
             status_.store(StatusCode::InitFailed, std::memory_order_relaxed);
@@ -297,18 +344,22 @@ public:
         sleepParams.bLowLatencyMode = 1;
         sleepParams.minimumIntervalUs = 0;
         sleepParams.bLowLatencyBoost = 0;
+        PBZ_MARK("XeLL.sleep.begin");
         xell_.setSleepMode(xellCtx_, &sleepParams);
 
         // Step 1 of non-invasive 2x..6x unlock: declare app version to AIL if exported
+        PBZ_MARK("XeLL.sleep.end version.begin");
         xefg_swapchain_version_t ver{};
         if (fg_.getVersion && fg_.getVersion(&ver) == XEFG_SWAPCHAIN_RESULT_SUCCESS && fg_.ailSetAppVersion) {
             fg_.ailSetAppVersion(ver);
         }
 
         // Wake Intel's own internal software scheduler (0x21EE30 / 0x224B30) on 1.3.1.78
+        PBZ_MARK("version.end pacing.install");
         XeFGPacing::Install(reinterpret_cast<uint8_t*>(fgMod));
 
         nvidiaWorker_ = isNvidia;
+        PBZ_MARK("pacing.end wave.begin");
         const auto sup = WaveMatrix::Prepare(dev);
         Plugin::amdIntrinsics.store(!isNvidia && sup.amdIntrinsics ? Plugin::Xmx::Supported : Plugin::Xmx::Unsupported,
                                     std::memory_order_relaxed);
@@ -316,7 +367,11 @@ public:
                              std::memory_order_relaxed);
         dotSupport_ = sup.dots;
         activeWmPath_ = PickWaveMatrixPath();
-        WaveMatrix::Use(activeWmPath_, width, height);
+        // Limit pipeline interception to our SDK calls, including retries on the alternate swap-chain path.
+        auto initializeXeFg = [&](auto fn, auto... args) {
+            const WaveMatrix::Scope waveMatrix(dev, activeWmPath_, width, height);
+            return fn(args...);
+        };
         EmitLog("XeFG: %s 副卡加速检测 amdWm=%d linAlg=%d shape=%d dot=%d activePath=%d netPort=%d",
                 isNvidia ? "NVIDIA" : "AMD", int(sup.amdIntrinsics), int(sup.linAlg), int(WaveMatrix::LinAlg()),
                 int(sup.dots.dots), int(activeWmPath_), int(Plugin::options.networkPort.load(std::memory_order_relaxed)));
@@ -349,12 +404,15 @@ public:
                 if (fg_.destroy) fg_.destroy(fgCtx_);
                 fgCtx_ = nullptr;
             }
+            PBZ_MARK("FG.context.begin");
             xefg_swapchain_result_t frLoc = XEFG_SWAPCHAIN_RESULT_ERROR_UNKNOWN;
             if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
                 RealVendor::Scope rv(dev);
-                frLoc = fg_.createContext(dev, &fgCtx_);
+                frLoc = initializeXeFg(fg_.createContext, dev, &fgCtx_);
+                PBZ_MARK("createContext.end rc=%d",int(frLoc));
             } else {
-                frLoc = fg_.createContext(dev, &fgCtx_);
+                frLoc = initializeXeFg(fg_.createContext, dev, &fgCtx_);
+                PBZ_MARK("createContext.end rc=%d",int(frLoc));
             }
             if (frLoc != XEFG_SWAPCHAIN_RESULT_SUCCESS || !fgCtx_) {
                 EmitLog("XeFG: xefgSwapChainD3D12CreateContext 失败 (%d)", (int)frLoc);
@@ -372,7 +430,9 @@ public:
                 XeFG::OverrideModel(18);
             }
             // Attach XeLL latency reduction (mandatory for official xefgSwapChain)
+            PBZ_MARK("latency.begin");
             frLoc = fg_.setLatencyReduction(fgCtx_, xellCtx_);
+            PBZ_MARK("setLatencyReduction.end rc=%d",int(frLoc));
             if (frLoc != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                 EmitLog("XeFG: xefgSwapChainSetLatencyReduction 失败 (%d)", (int)frLoc);
                 return false;
@@ -422,6 +482,7 @@ public:
             sd.Flags = tryFlags[attempt];
 
             // Path 1: 64x64 InitFromSwapChainDesc -> ResizeBuffers(width, height)
+            PBZ_MARK("init.small.begin");
             if (fg_.initFromSwapChainDesc) {
                 DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
                 sdSmall.Width = 64;
@@ -433,14 +494,24 @@ public:
 
                 if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
                     RealVendor::Scope rv(dev);
-                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sdSmall, nullptr, queue, fac, &ip);
+                    fr = initializeXeFg(fg_.initFromSwapChainDesc, fgCtx_, hwnd, &sdSmall, nullptr, queue, fac, &ip);
+                    PBZ_MARK("initFromSwapChainDesc.end rc=%d",int(fr));
                 } else {
-                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sdSmall, nullptr, queue, fac, &ip);
+                    fr = initializeXeFg(fg_.initFromSwapChainDesc, fgCtx_, hwnd, &sdSmall, nullptr, queue, fac, &ip);
+                    PBZ_MARK("initFromSwapChainDesc.end rc=%d",int(fr));
                 }
                 if (fr == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                     ComPtr<IDXGISwapChain3> scTmp;
                     if (fg_.getSwapChainPtr(fgCtx_, IID_PPV_ARGS(&scTmp)) == XEFG_SWAPCHAIN_RESULT_SUCCESS && scTmp) {
-                        const HRESULT hrRes = scTmp->ResizeBuffers(bufCount, width, height, fmt, sd.Flags);
+                        HRESULT hrRes = E_FAIL;
+                        if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
+                            RealVendor::Scope rv(dev);
+                            const WaveMatrix::Scope waveMatrix(dev, activeWmPath_, width, height);
+                            hrRes = scTmp->ResizeBuffers(bufCount, width, height, fmt, sd.Flags);
+                        } else {
+                            const WaveMatrix::Scope waveMatrix(dev, activeWmPath_, width, height);
+                            hrRes = scTmp->ResizeBuffers(bufCount, width, height, fmt, sd.Flags);
+                        }
                         if (SUCCEEDED(hrRes)) {
                             sc3 = scTmp;
                             chosenFlags = sd.Flags;
@@ -462,6 +533,7 @@ public:
             }
 
             // Path 2: 64x64 raw swapchain -> ResizeBuffers(width, height) -> InitFromSwapChain (keep appSc_ alive!)
+            PBZ_MARK("init.existing.check");
             if (!initOk && fg_.initFromSwapChain) {
                 DXGI_SWAP_CHAIN_DESC1 sdSmall = sd;
                 sdSmall.Width = 64;
@@ -486,9 +558,11 @@ public:
 
                         if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
                             RealVendor::Scope rv(dev);
-                            fr = fg_.initFromSwapChain(fgCtx_, queue, &ip);
+                            fr = initializeXeFg(fg_.initFromSwapChain, fgCtx_, queue, &ip);
+                            PBZ_MARK("initFromSwapChain.end rc=%d",int(fr));
                         } else {
-                            fr = fg_.initFromSwapChain(fgCtx_, queue, &ip);
+                            fr = initializeXeFg(fg_.initFromSwapChain, fgCtx_, queue, &ip);
+                            PBZ_MARK("initFromSwapChain.end rc=%d",int(fr));
                         }
                         if (fr == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                             appSc_ = rawSc3; // keep alive until after xefgSwapChainDestroy!
@@ -508,6 +582,7 @@ public:
             }
 
             // Path 3: Direct InitFromSwapChainDesc
+            PBZ_MARK("init.full.check");
             if (!initOk && fg_.initFromSwapChainDesc) {
                 xefg_swapchain_d3d12_init_params_t ip{};
                 ip.maxInterpolatedFrames = maxSupportedInterp_;
@@ -516,9 +591,11 @@ public:
 
                 if (!isNvidia && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
                     RealVendor::Scope rv(dev);
-                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sd, nullptr, queue, fac, &ip);
+                    fr = initializeXeFg(fg_.initFromSwapChainDesc, fgCtx_, hwnd, &sd, nullptr, queue, fac, &ip);
+                    PBZ_MARK("initFromSwapChainDesc.end rc=%d",int(fr));
                 } else {
-                    fr = fg_.initFromSwapChainDesc(fgCtx_, hwnd, &sd, nullptr, queue, fac, &ip);
+                    fr = initializeXeFg(fg_.initFromSwapChainDesc, fgCtx_, hwnd, &sd, nullptr, queue, fac, &ip);
+                    PBZ_MARK("initFromSwapChainDesc.end rc=%d",int(fr));
                 }
                 if (fr == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                     chosenFlags = sd.Flags;
@@ -537,7 +614,9 @@ public:
 
         // Retrieve proxy IDXGISwapChain3* (if not already obtained in Path 1)
         if (!sc3) {
+            PBZ_MARK("swapchain.get.begin");
             fr = fg_.getSwapChainPtr(fgCtx_, IID_PPV_ARGS(&sc3));
+            PBZ_MARK("getSwapChainPtr.end rc=%d",int(fr));
             if (fr != XEFG_SWAPCHAIN_RESULT_SUCCESS || !sc3) {
                 EmitLog("XeFG: GetSwapChainPtr 失败 (%d)", (int)fr);
                 Shutdown();
@@ -587,10 +666,14 @@ public:
             const bool hooked = Detail::EnsureInternalExecHook(execAddr);
             const bool wantPort = activeWmPath_ != WaveMatrix::Path::None &&
                                   Plugin::options.networkPort.load(std::memory_order_relaxed);
+            const bool wantAco = wantPort && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics &&
+                                 WantNativeAco();
             Detail::g_hookPortPath.store((int)(wantPort ? activeWmPath_ : WaveMatrix::Path::None),
                                          std::memory_order_relaxed);
+            Detail::g_hookNativeAco.store(wantAco, std::memory_order_relaxed);
             Detail::g_hookPaddedSplat.store(false, std::memory_order_relaxed);
             Detail::g_hookDev.store(dev, std::memory_order_release);
+            if (hooked && Detail::FlowProbeEnabled()) Timing::ConfigureStages(dev, queue);
             Detail::g_hookActive.store(hooked, std::memory_order_release);
             EmitLog("XeFG: 内部执行挂钩 %s (NetworkPort=%s)",
                         hooked ? "已就绪" : "跳过", wantPort ? "开启" : "关闭");
@@ -620,11 +703,14 @@ public:
             lastDebugLines_ = debugLines;
         }
 
-        // Live NetworkPort toggle on AMD (no rebuild required!)
+        // Live NetworkPort & V13 ACO toggle on AMD (no rebuild required!)
         if (activeWmPath_ != WaveMatrix::Path::None) {
             const bool wantPort = Plugin::options.networkPort.load(std::memory_order_relaxed);
+            const bool wantAco = wantPort && activeWmPath_ == WaveMatrix::Path::AmdIntrinsics &&
+                                 WantNativeAco();
             Detail::g_hookPortPath.store((int)(wantPort ? activeWmPath_ : WaveMatrix::Path::None),
                                          std::memory_order_relaxed);
+            Detail::g_hookNativeAco.store(wantAco, std::memory_order_relaxed);
         }
 
         if (mult < 2) {
@@ -676,7 +762,7 @@ public:
                       ID3D12Resource* hudlessColor, D3D12_RESOURCE_STATES colorState,
                       ID3D12Resource* uiTex, D3D12_RESOURCE_STATES uiState,
                       float mvScaleX, float mvScaleY,
-                      float& outMedianMs) {
+                      float& outMedianMs, uint64_t sourceId = UINT64_MAX) {
         outMedianMs = periodFilter_.Observe(srcArrivalQpc, discontinuity);
         if (!IsReady()) return;
 
@@ -705,6 +791,14 @@ public:
         fc.motionVectorScaleY = (std::isfinite(mvScaleY) && fabsf(mvScaleY) > 1e-6f) ? mvScaleY : 1.0f;
         fc.resetHistory = (discontinuity || hudlessToggled) ? 1u : 0u;
         fc.frameRenderTime = outMedianMs;
+        if (Detail::FlowProbeEnabled()) {
+            probeSubmit_ = Detail::g_probeSubmit.fetch_add(1, std::memory_order_acq_rel) + 1;
+            Timing::PrepareStages(probeSubmit_);
+            if (Detail::SampleSubmission(probeSubmit_))
+                EmitLog("XeFG-Flow submit seq=%llu id=%u sourceId=%llu srcQpc=%lld tid=%lu mult=%d reset=%u depth=%p mv=%p hud=%p",
+                        probeSubmit_, presentId_, sourceId, srcArrivalQpc, GetCurrentThreadId(), ActiveMult(),
+                        unsigned(fc.resetHistory), depth, mv, hudlessColor);
+        }
         if (fg_.tagFrameConstants) fg_.tagFrameConstants(fgCtx_, presentId_, &fc);
 
         const bool padded = (depthW < width_ || depthH < height_ || mvW < width_ || mvH < height_);
@@ -789,6 +883,7 @@ public:
 
     // Call immediately after proxy sc3->Present() succeeds.
     void OnPostPresent(uint32_t& outFramesPresented, int32_t& outFgResult) {
+        if (Detail::FlowProbeEnabled()) Timing::PollStages();
         outFramesPresented = 1;
         outFgResult = XEFG_SWAPCHAIN_RESULT_SUCCESS;
         if (!IsReady()) return;
@@ -801,6 +896,9 @@ public:
             if (fg_.getLastPresentStatus(fgCtx_, &st) == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                 lastFramesPresented_ = (st.framesPresented >= 1) ? st.framesPresented : 1u;
                 lastFgResult_ = st.frameGenResult;
+                if (Detail::SampleSubmission(probeSubmit_))
+                    EmitLog("XeFG-Flow status seq=%llu id=%u presentedRaw=%u result=%d",
+                            probeSubmit_, presentId_, unsigned(st.framesPresented), int(st.frameGenResult));
                 outFramesPresented = lastFramesPresented_;
                 outFgResult = (int32_t)lastFgResult_;
             }
@@ -814,6 +912,7 @@ public:
         Detail::g_hookActive.store(false, std::memory_order_release);
         Detail::g_hookDev.store(nullptr, std::memory_order_release);
         Detail::g_hookPortPath.store((int)WaveMatrix::Path::None, std::memory_order_relaxed);
+        Detail::g_hookNativeAco.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(Detail::g_timerMtx);
             Detail::g_hookTimer = GpuTimer{};
@@ -831,6 +930,7 @@ public:
             fgCtx_ = nullptr;
         }
         appSc_.Reset();
+        if (Detail::FlowProbeEnabled()) Timing::CloseStages();
         if (destroyed && drainedDevice) NetworkPort::Release(drainedDevice);
         if (xellCtx_) {
             if (xell_.destroyContext) xell_.destroyContext(xellCtx_);
@@ -888,13 +988,27 @@ public:
         const bool portActive = activeWmPath_ != WaveMatrix::Path::None &&
             Plugin::options.networkPort.load(std::memory_order_relaxed) &&
             Detail::g_hookActive.load(std::memory_order_acquire) && NetworkPort::Active(activeWmPath_);
+        const bool wantAco = activeWmPath_ == WaveMatrix::Path::AmdIntrinsics &&
+            Plugin::options.networkPort.load(std::memory_order_relaxed) && WantNativeAco();
+        const bool acoActive = wantAco && NetworkPort::AcoActive();
+        char amdTag[96];
+        if (activeWmPath_ == WaveMatrix::Path::AmdIntrinsics) {
+            if (acoActive) {
+                snprintf(amdTag, sizeof(amdTag), "AMD波矩阵+V13 ACO(%s)", NetworkPort::AcoTargetName());
+            } else if (wantAco) {
+                snprintf(amdTag, sizeof(amdTag), "AMD波矩阵+核移植(ACO回退)");
+            } else {
+                snprintf(amdTag, sizeof(amdTag), "%s",
+                         Plugin::options.networkPort.load(std::memory_order_relaxed) ? "AMD波矩阵+核移植" : "AMD波矩阵");
+            }
+        }
         const char* accelTag = nvidiaWorker_
             ? (!portActive ? "N卡原版着色器" : activeWmPath_ == WaveMatrix::Path::LinAlg
                 ? "N卡LinAlg矩阵+核移植" : "N卡INT8点积+核移植")
             : activeWmPath_ == WaveMatrix::Path::DotProduct
                 ? (portActive ? "INT8点积+核移植" : "原版着色器（点积未生效）")
             : (activeWmPath_ == WaveMatrix::Path::AmdIntrinsics
-                   ? (Plugin::options.networkPort.load(std::memory_order_relaxed) ? "AMD波矩阵+核移植" : "AMD波矩阵")
+                   ? amdTag
                    : (activeWmPath_ == WaveMatrix::Path::LinAlg ? "LinAlg矩阵" : "原版着色器"));
         if (tm.perReal > 0.05) {
             snprintf(out, cap, "状态: 运行中 %dx (上限%ux) | %s | %s | 副卡FG %.2fms/实帧",
@@ -1055,8 +1169,9 @@ private:
                     if (GetFileAttributesW(shadowPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
                         CopyFileW(wantFull, shadowPath.c_str(), FALSE);
                     }
+                    PBZ_MARK("XeLL.shadow.load");
                     if (HMODULE sm = LoadLibraryExW(shadowPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
-                        EmitLog("XeFG: 已通过影子副本加载独立干净的 libxell.dll (%s)", p.string().c_str());
+                        EmitLog("XeFG: 已通过影子副本加载独立干净的 libxell.dll (%s)", XeFG::PathText(p).c_str());
                         m = sm;
                         // libxess_fg.dll calls GetModuleHandleW(L"libxell.dll") inside SetLatencyReduction;
                         // ensure a module with basename libxell.dll is present when host hasn't loaded one.
@@ -1067,13 +1182,14 @@ private:
                 }
             }
             if (!m) {
+                PBZ_MARK("XeLL.original.load");
                 m = LoadLibraryExW(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
             }
             if (!m) continue;
 
             if (BindXeLLExports(m)) {
                 xellMod_ = m;
-                EmitLog("XeFG: 已加载 libxell.dll (%s)", p.string().c_str());
+                EmitLog("XeFG: 已加载 libxell.dll (%s)", XeFG::PathText(p).c_str());
                 return true;
             }
         }
@@ -1084,6 +1200,19 @@ private:
             }
         }
         return false;
+    }
+
+    static bool WantNativeAco() {
+        static const int envOverride = [] {
+            wchar_t v[4]{};
+            if (GetEnvironmentVariableW(L"NR_XEFG_ACO", v, 4) == 1) {
+                if (v[0] == L'1') return 1;
+                if (v[0] == L'0') return 0;
+            }
+            return -1;
+        }();
+        if (envOverride >= 0) return envOverride != 0;
+        return Plugin::options.nativeAco.load(std::memory_order_relaxed);
     }
 
     WaveMatrix::Path PickWaveMatrixPath() const {
@@ -1139,6 +1268,7 @@ private:
     uint32_t height_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     uint32_t presentId_ = 0;
+    uint64_t probeSubmit_ = 0;
     bool prevHadHudless_ = false;
     bool prevHudlessValid_ = false;
     std::atomic<xefg_swapchain_ui_mode_t> preferredUiMode_{XEFG_SWAPCHAIN_UI_MODE_AUTO};
@@ -1183,6 +1313,7 @@ public:
         dropWindowCount_ = 0;
         dropCount_ = 0;
         probeUpCount_ = 0;
+        probeSkippedGpuBusyCount_ = 0;
         publishedFps_.store(0.0, std::memory_order_relaxed);
     }
 
@@ -1193,8 +1324,10 @@ public:
     // `isOverloadDrop`: true when secondary GPU / present queue is overloaded (queue eviction or worker saturation).
     //   When `isRealDrop && !isOverloadDrop`, the drop came from upstream game stutter/burst rather than secondary
     //   GPU overload: pause clean/anchor streaks without stepping targetFps_ down.
+    // `blockProbeUp`: true when either primary or secondary GPU utilization has already reached >= 95%,
+    //   skipping upward-probe attempts while keeping the current cap and restarting the clean streak timer.
     void ObserveFeed(bool isRealDrop, bool isFakeDisc, double srcFps, double nowSec = 0.0,
-                     bool isOverloadDrop = true) {
+                     bool isOverloadDrop = true, bool blockProbeUp = false) {
         if (nowSec <= 0.0) nowSec = NowSec();
         std::lock_guard<std::mutex> lk(mtx_);
         if (!observing_) {
@@ -1245,7 +1378,10 @@ public:
                     const double seed = (srcFps >= 24.0 && srcFps <= 240.0) ? srcFps : 60.0;
                     targetFps_ = std::clamp(std::floor(seed) - kStepDownFps, kMinFps, kMaxFps);
                 } else {
-                    targetFps_ = std::clamp(targetFps_ - kStepDownFps, kMinFps, kMaxFps);
+                    const double base = (srcFps >= kMinFps && srcFps <= kMaxFps)
+                        ? (std::min)(targetFps_, std::floor(srcFps))
+                        : targetFps_;
+                    targetFps_ = std::clamp(base - kStepDownFps, kMinFps, kMaxFps);
                 }
                 if (stableAnchorFps_ > 0.0 && fabs(previousTarget - stableAnchorFps_) < 0.5)
                     stableAnchorFps_ = (std::min)(stableAnchorFps_, targetFps_);
@@ -1292,6 +1428,13 @@ public:
             : (inProbeUp_ ? kProbeStepIntervalSec : probeWaitSec_);
         if ((nowSec - cleanStreakStartSec_) < needCleanSec) return;
 
+        if (blockProbeUp) {
+            inProbeUp_ = false;
+            cleanStreakStartSec_ = nowSec;
+            ++probeSkippedGpuBusyCount_;
+            return;
+        }
+
         if (targetFps_ >= kMaxFps - 0.5) {
             targetFps_ = 0.0;
             inProbeUp_ = false;
@@ -1317,13 +1460,15 @@ public:
     }
 
     void GetDiag(uint32_t& outDrops, uint32_t& outProbes, bool& outInProbeUp,
-                 double* outStableAnchorFps = nullptr, double* outProbeWaitSec = nullptr) const {
+                 double* outStableAnchorFps = nullptr, double* outProbeWaitSec = nullptr,
+                 uint32_t* outSkippedBusy = nullptr) const {
         std::lock_guard<std::mutex> lk(mtx_);
         outDrops = dropCount_;
         outProbes = probeUpCount_;
         outInProbeUp = inProbeUp_;
         if (outStableAnchorFps) *outStableAnchorFps = stableAnchorFps_;
         if (outProbeWaitSec) *outProbeWaitSec = probeWaitSec_;
+        if (outSkippedBusy) *outSkippedBusy = probeSkippedGpuBusyCount_;
     }
 
 private:
@@ -1361,6 +1506,7 @@ private:
     uint32_t dropWindowCount_ = 0;
     uint32_t dropCount_ = 0;
     uint32_t probeUpCount_ = 0;
+    uint32_t probeSkippedGpuBusyCount_ = 0;
     std::atomic<double> publishedFps_{0.0};
 };
 

@@ -22,6 +22,8 @@ model/
 # Editor / OS clutter
 .vs/
 .vscode/
+__pycache__/
+*.pyc
 Thumbs.db
 Desktop.ini
 

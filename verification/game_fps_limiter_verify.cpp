@@ -237,6 +237,71 @@ static bool TestNonOverloadUpstreamStutter() {
     return ok;
 }
 
+static bool TestGpuBusySkipsProbeUp() {
+    GameFpsLimiter lim;
+    lim.Reset(600.0);
+    // Drop twice after warmup (606.0) to establish 57 FPS cap.
+    lim.ObserveFeed(true, false, 60.0, 606.1, true, false);
+    lim.ObserveFeed(true, false, 60.0, 606.2, true, false);
+    bool ok = ExpectCap(lim, 57.0, "gpu-busy test seeds 57 FPS");
+
+    // Clean streak reaches 15s (cooldown ended at 608.2 -> probe due at 623.2),
+    // but either GPU >= 95% (blockProbeUp=true) must skip the upward probe.
+    lim.ObserveFeed(false, false, 57.0, 608.2, true, true);
+    lim.ObserveFeed(false, false, 57.0, 623.25, true, true);
+    ok = ExpectCap(lim, 57.0, "gpu >= 95% skips initial probe up") && ok;
+
+    uint32_t drops = 0, probes = 0, skippedBusy = 0;
+    bool inProbe = false;
+    lim.GetDiag(drops, probes, inProbe, nullptr, nullptr, &skippedBusy);
+    if (probes != 0 || inProbe || skippedBusy != 1) {
+        std::printf("[FAIL] gpu >= 95%% diag expected probes=0 inProbe=0 skipped=1, got %u/%d/%u\n",
+                    probes, int(inProbe), skippedBusy);
+        ok = false;
+    }
+
+    // Another 15s while still >= 95%: still skipped, cap stays 57 FPS.
+    lim.ObserveFeed(false, false, 57.0, 638.30, true, true);
+    ok = ExpectCap(lim, 57.0, "sustained gpu >= 95% keeps skipping probe up") && ok;
+    lim.GetDiag(drops, probes, inProbe, nullptr, nullptr, &skippedBusy);
+    if (probes != 0 || skippedBusy != 2) {
+        std::printf("[FAIL] sustained gpu >= 95%% diag expected probes=0 skipped=2, got %u/%u\n",
+                    probes, skippedBusy);
+        ok = false;
+    }
+
+    // Once both GPUs drop below 95% (blockProbeUp=false), after 15s clean streak it probes up to 59 FPS.
+    lim.ObserveFeed(false, false, 57.0, 653.35, true, false);
+    ok = ExpectCap(lim, 59.0, "below 95% resumes probe up to 59") && ok;
+
+    // While inProbeUp_ (4s step interval), if GPU hits >= 95% again, skip the next probe step and clear inProbeUp_.
+    lim.ObserveFeed(false, false, 59.0, 657.40, true, true);
+    ok = ExpectCap(lim, 59.0, "gpu >= 95% skips subsequent probe step") && ok;
+    lim.GetDiag(drops, probes, inProbe, nullptr, nullptr, &skippedBusy);
+    if (inProbe || skippedBusy != 3) {
+        std::printf("[FAIL] subsequent gpu >= 95%% expected inProbe=0 skipped=3, got %d/%u\n",
+                    int(inProbe), skippedBusy);
+        ok = false;
+    }
+    return ok;
+}
+
+static bool TestStepDownUsesLowerActualSrcFps() {
+    GameFpsLimiter lim;
+    lim.Reset(700.0);
+    // Initial burst seeds cap at 56 FPS (from 59 FPS burst).
+    lim.ObserveFeed(true, false, 59.0, 706.1, true, false);
+    lim.ObserveFeed(true, false, 59.0, 706.2, true, false);
+    bool ok = ExpectCap(lim, 56.0, "inflated initial cap seeds at 56 FPS");
+
+    // Actual sustained game FPS is 52 FPS, yet secondary GPU still drops frames:
+    // stepping down must base on min(56, floor(52)) - 3 = 49 FPS immediately.
+    lim.ObserveFeed(true, false, 52.4, 708.5, true, false);
+    lim.ObserveFeed(true, false, 52.2, 708.6, true, false);
+    ok = ExpectCap(lim, 49.0, "step down clamps base to actual 52 FPS -> 49 FPS") && ok;
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok = TestWarmupAndDropWindow() && ok;
@@ -246,6 +311,8 @@ int main() {
     ok = TestAnchorRestartsAfterUnverifiedProbe() && ok;
     ok = TestFastRecoveryHonorsProbeBackoff() && ok;
     ok = TestNonOverloadUpstreamStutter() && ok;
+    ok = TestGpuBusySkipsProbeUp() && ok;
+    ok = TestStepDownUsesLowerActualSrcFps() && ok;
     std::printf("%s\n", ok ? "ALL GAME FPS LIMITER CHECKS PASSED" : "GAME FPS LIMITER CHECKS FAILED");
     return ok ? 0 : 1;
 }

@@ -2,9 +2,10 @@
 
 > **本软件完全免费，如付费购买请立即退款！**
 > 作者 / 维护者：[`kagennotsuki`](https://github.com/kagennotsuki) · 协作者：[`NO1950`](https://github.com/NO1950)（[`NO1950/Neural-coprocessor`](https://github.com/NO1950/Neural-coprocessor)） · 仓库：<https://github.com/kagennotsuki/2RadeonNR>
-> 许可：**PolyForm 非商业许可 1.0.0 + [No Claude 附加条款](LICENSE#2radeonnr-no-claude-addendum)**（仅限个人非商业使用；禁止任何形式的商业倒卖、付费分发、付费群/付费网盘打包或收费代装；上游协作特别 MIT 授权与第三方声明见下方及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+> 许可：**GNU GPL-3.0**（`GPL-3.0-only`，见 [`LICENSE`](LICENSE)；第三方与独立聚合组件遵循各自原许可，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+> 来源与防倒卖标注：部分代码与构建成果使用了 TheAutomatic（<https://github.com/TheAutomatic>）的贡献（特殊许可说明见 [`Licenses/TheAutomatic-Permission.md`](Licenses/TheAutomatic-Permission.md)）。官方版本完全免费，作者反对收费倒卖；如付费购买请立即退款。本标注仅说明来源与作者立场，不限制接收者依据 GPL-3.0 享有的权利。
 
-**主卡渲染游戏，副卡运行 NR（神经渲染）和可选的 XeFG（帧生成）。** 1.2.0 预发布版新增 64 位 DX11 支持。部分 DX12 和 DX11 游戏即使没有超分选项，或在设置中关闭了超分，也能从最终画面启动跨卡 NR。
+**主卡渲染游戏，副卡运行 NR（神经渲染）和可选的 XeFG（帧生成）。** `1.2.3` 正式版全面升级至 `DLSSNR-AMD 0.1.2m6`、`XeFG V13 WaveMatrix + 原生 ACO`、`OptiScaler 17fca3b9`（内置 OpenSR Vulkan→D3D12 桥接）、`OtterRR 2.1.3`、`CameraFilters 5.1.1`，补齐 RDNA4 双优化权重生成与防误选保护，优化 A/N 双卡占用率自动锁帧，并新增 N 卡 F5 引擎游戏内热切换与安装器单包文件级增量热更新协议。
 
 **可选显卡组合**
 - **双 A 卡**（AMD 主卡 + AMD 副卡）
@@ -12,7 +13,7 @@
 - **主 A 副 N**（AMD 主卡 + NVIDIA 副卡，实验性 N 卡副卡后端，需自备对应 `nvngx_dlssnr.dll`）
 - **主 N 副 A**（NVIDIA 主卡 + AMD 副卡）
 
-[下载 1.2.0 预发布版](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.2.0) · [查看升级步骤和兼容性限制](CHANGELOG-1.2.0.md)
+[下载 1.2.3 正式版（Latest）](https://github.com/kagennotsuki/2RadeonNR/releases/tag/1.2.3) · [查看 1.2.3 完整更新日志与升级说明](CHANGELOG-1.2.3.md)
 
 [前往下载最新 Release](https://github.com/kagennotsuki/2RadeonNR/releases) · [下弦月kagennotsuki B 站个人主页（视频教程与使用方法）](https://space.bilibili.com/22532341)
 
@@ -22,29 +23,29 @@
 
 1. **副卡运行 NR，按游戏提供的数据选择输入**
    - 游戏提供超分接口时，优先采集颜色、运动矢量、深度、抖动和曝光等数据，通过跨卡队列传给副卡。缺少引导数据时，兼容的 DX12 和 DX11 游戏可以仅采集颜色图。
-   - 使用 `DLSSNR-AMD 0.1.1-alpha-hotfix`（`94190508`）+ `TheAutomatic v0.1.1m4` 处理管线，**AMD 副卡 D3D12 直通模式默认开启**（支持 RDNA4 硬件分块纹理 `Tiled SRD` 直读直写），并支持 **1–4 层真多层 NR 叠层**与模型暖机进度 HUD。P1–P6 防闪烁校正涵盖子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复。支持 RDNA4 及 RDNA3 全优化档位。
+   - 使用 **`DLSSNR-AMD 0.1.2m6`** 单核心无头管线，**AMD 副卡 D3D12 直通模式默认开启**（支持 RDNA4 硬件分块纹理 `Tiled SRD` 直读直写），并支持 **1–4 层真多层 NR 叠层**与模型暖机进度 HUD。P1–P6 防闪烁校正涵盖子矩形 MV/Depth 裁剪与独立 X/Y 缩放、`DepthInverted`、高亮 `+Inf` 保护、历史重设与黑位恢复。支持 **RDNA4 双优化权重（菜单自动锁定质量档防误选）** 及 **RDNA3 全优化档位**。
 2. **核心二：副卡后置官方 XeFG 多倍帧生成（`2x–6x`）+ 副卡纯帧生成模式（`nr_bypass`）**
    - 紧接副卡 NR 推理之后（或勾选 **「NR 环节直通」** 跳过 NR 计算、零 NR 算力开销只跑帧生成），复用同一份已对齐的彩色帧 + **MV + Depth** 引导数据在副卡上直接运行完整官方 **`xefgSwapChain`** 模块实现 **2x–6x** 多倍补帧，唤醒 Intel 官方独立发牌器（独立均匀发牌调度，参考 [`Coldwood1026/OptiScalerDp4aUnlock`](https://github.com/Coldwood1026/OptiScalerDp4aUnlock)，GPL-3.0），支持 **`Hardware: Independent Flip`** 与 **VRR（FreeSync）1:1 咬合**。
-   - 同步 [`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)（`b17 / b18 / b20 / b22`，GPL-3.0）的 AMD INT8 `WaveMatrix`（WMMA）与 `NetworkPort` 光流/融合加速（无波矩阵设备回退 INT8 点积；NVIDIA 副卡自动跳过），并通过独立临时目录隔离加载 `libxess_fg.dll` 与 `libxell.dll`，避免与宿主挂钩冲突。
-   - **内置相机滤镜（`D-PhoebeFOX / CameraFilters v4.1.2`）**：直连副卡已有真实深度纹理，支持深度雾效、真实景深、3D LUT 烘焙、多级泛光、中位数自动曝光、HDR 直方图与 6 组一键风格预设，可与 NR 或纯帧生成自由叠加（默认关闭零开销）。
-   - **极简薄层管线与宿主原帧锁帧**：采用单层薄呈交线程 + 仅检测喂帧连续性的自动锁帧，全部原帧锁帧（手动 / 自动贴合副卡）直接委托给各路线 OptiScaler 宿主执行（无内置休眠锁帧，延迟更低）。
+   - 接入上游 XeFG V13 **`WaveMatrix`（WMMA 硬件矩阵指令加速，适用 AMD RX 7000 全系与 RX 9000 全系）** 与 **原生 ACO（PAL ELF 预编译管线极限加速，适用 AMD RX 7900 系列与 RX 9000 全系）**，其他显卡或未通过驱动自检时自动安全回退标准路径；通过独立临时目录隔离加载 `libxess_fg.dll` 与 `libxell.dll`，避免与宿主挂钩冲突。
+   - **内置相机滤镜（`D-PhoebeFOX / CameraFilters v5.1.1`）**：直连副卡已有真实深度纹理，支持深度雾效、真实景深、3D LUT 烘焙、多级泛光、中位数自动曝光、HDR 直方图与风格预设，可与 NR 或纯帧生成自由叠加（默认关闭零开销）。
+   - **双卡占用率感知自动锁帧**：通过 `NVML` / `ADL2` / `PDH` 后台低开销采样 A 卡与 N 卡双卡占用率，副卡 `>= 92%` 掉帧自动判定过载并按实测帧率下压，双卡任意一卡 `>= 99%` 自动跳过上抬试探；宿主限帧无效时自动切入插件高精度兜底限帧（`PluginFallback`）。
 
 ---
 
-## 1.2.0 预发布版支持哪些游戏？
+## 1.2.3 正式版支持哪些游戏？
 
 | 游戏路线 | 可用范围与实测示例 | 下载分包 |
 | --- | --- | --- |
-| 普通 DX12 | 支持有超分及部分无超分游戏。《赛博朋克 2077》《控制》已验证界面保护 | 0、1、2 |
-| RE 引擎（DX12） | 《生化危机 2》已验证关闭超分时的 NR，《生化危机 9》已验证界面保护 | 0、1、3 |
-| Vulkan | 《明日方舟：终末地》已验证游戏内帧生成开启和关闭时的界面保护。仍建议开启超分 | 0、1、2 |
+| 普通 DX12 | 支持有超分及部分无超分游戏。《赛博朋克 2077》《控制》《影之刃零》已验证 | 0、1、2 |
+| RE 引擎（DX12） | 《生化危机 2》《生化危机 9》（独立版 `OtterRR 2.1.3` + `RX 7900 XT` XeFG 3×）已验证 | 0、1、3 |
+| Vulkan | 《明日方舟：终末地》已验证 OpenSR K/L/M 桥接、界面保护与 XeFG 3× | 0、1、2 |
 | DX11（仅 64 位） | 《博德之门 3》选择 `bg3_dx11.exe`，已验证有超分和无超分两种情况 | 0、1、2 |
 
-**只运行 NR 和开启多倍帧生成对输入的要求不同。** 缺少运动矢量和深度时，DX12 无引导模式保持 1×，依赖深度的滤镜也可能不可用。NVIDIA 副卡后端仍为实验功能，DX12、DX11 无超分场景尚未完成 N 卡副卡实机验证。
+**只运行 NR 和开启多倍帧生成对输入的要求不同。** 缺少运动矢量和深度时，DX12 无引导模式保持 1×，依赖深度的滤镜也可能不可用。NVIDIA 副卡后端仍为实验功能，现已新增 **F5 推理引擎（`nr_engine.dll`）与游戏内菜单热切换**（默认保持原有 NGX 转发；内核权重包需按需自行从上游 `wilsjo2` 获取）。
 
 **界面保护**覆盖四条路线。若小地图附近有一圈画面没有得到增强，可按 `Del` 展开「游戏 HUD 保护」，开启掩码视图，从默认值 `0.008` 开始逐步调高颜色差异阈值（上限 `0.300`）。留意准星和浅色文字是否变模糊。独立透明度掩码不受此项影响。
 
-[本版完整说明](CHANGELOG-1.2.0.md) · [上一版 1.1.1](CHANGELOG-1.1.1.md)
+[本版完整说明 1.2.3](CHANGELOG-1.2.3.md) · [1.2.0 历史说明](CHANGELOG-1.2.0.md) · [1.1.1 历史说明](CHANGELOG-1.1.1.md)
 
 ---
 
@@ -62,8 +63,9 @@
   - 本项目 `src/xefg/XeFGPacing.h` 参考其实现，用于在完整官方 `xefgSwapChain` 模块中唤醒 Intel 官方均匀发牌调度器，消除补帧成团抖动。
 - **NVIDIA 副卡后端转发器参考**：[**janblade / OptiScaler-F5-DLSSNR-Multipass**](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass)（GNU General Public License v3.0，基于提交 [`bc31f277`](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/tree/bc31f277de4921cf35a2c31759742e249d65b384/OptiScaler/dlssnr/forwarder) 的 `OptiScaler/dlssnr/forwarder`；详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）
   - 本项目实验性 NVIDIA 副卡后端所使用的开源转发器 `nvngx.dll_dlssnr.dll` 参考/构建自其 `dlssnr_forwarder` 实现，配合 `src/ngx_nvidia_backend.cpp` 在 NVIDIA 副卡上完成 NGX / DLSS 5（`nvngx_dlssnr.dll`）隔离初始化与逐帧参数转发；RTX 20 / 30 / 40 系跨代兼容版 `nvngx_dlssnr.dll` 的本地重建方法则源自 [**clshortfuse / openNR**](https://github.com/clshortfuse/openNR)（安装器与离线包本身不包含任何 NVIDIA 专有 DLL）。
-- **RedOtter（原 TheAutomatic）**：[**TheAutomatic / OpenRR-ASI**](https://github.com/TheAutomatic/OpenRR-ASI) · [**TheAutomatic / DLSSNR-AMD**](https://github.com/TheAutomatic/DLSSNR-AMD) · [**TheAutomatic / dlss-5-amd-project**](https://github.com/TheAutomatic/dlss-5-amd-project)（PolyForm Noncommercial 1.0.0；安装器集成 RedOtter 2.3.3 `OptiScaler 10.0.0-dev`、DX12 `OtterRR 2.0.1` 含 RDNA3 全 7 档适配、Vulkan FFX 库与 `modeltools`）。
-- **OpenNR（历史版本）与 REFramework**：[**zmodelerlover / OpenNR-Installer**](https://github.com/zmodelerlover/OpenNR-Installer) · [**MatheusFerreiraS / OpenNR-OptiScaler**](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler)（`0.7.2-opennr`，GPL-3.0）· [**OpenNeuralRendering / OpenRR**](https://github.com/OpenNeuralRendering/OpenRR)（`0.2.0`，MIT）· [**praydog / REFramework**](https://github.com/praydog/REFramework)（MIT）。
+- **RedOtter / TheAutomatic**：[**TheAutomatic / OtterRR**](https://github.com/TheAutomatic/OtterRR)（原 `OpenRR-ASI`）· [**TheAutomatic / DLSSNR-AMD**](https://github.com/TheAutomatic/DLSSNR-AMD) · [**TheAutomatic / dlss-5-amd-project**](https://github.com/TheAutomatic/dlss-5-amd-project)（其 fork 自身修改、独立 `OtterRR.asi`、参数包与打包/模型工具声明为 PolyForm Noncommercial 1.0.0；本项目已获聊天特别许可的指定代码部分按特别许可纳入 GPL-3.0 组合，未修改独立 PolyForm 组件保持原许可并附完整声明。安装器集成 RedOtter 2.3.3 `OptiScaler 10.0.0-dev`、DX12 `OtterRR 2.0.1` 含 RDNA3 全 7 档适配、Vulkan FFX 库与 `modeltools`）。
+- **OpenNR（历史版本）与 REFramework**：[**zmodelerlover / OpenNR-Installer**](https://github.com/zmodelerlover/OpenNR-Installer) · [**MatheusFerreiraS / OpenNR-OptiScaler**](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler)（`0.7.2-opennr`，GPL-3.0）· [**OpenNeuralRendering / OpenRR**](https://github.com/OpenNeuralRendering/OpenRR)（0.1.0–0.1.7 为 MIT；上游 0.1.7 之后公开发布版本为 `GPL-3.0-or-later`，见上游 `README.md`）· [**praydog / REFramework**](https://github.com/praydog/REFramework)（MIT）。
+- **其他随附 GPL-3.0 运行库**：`dlssg_to_fsr3_amd_is_better.dll` 源自 [Nukem9/dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3)（GPL-3.0），作为独立运行库按 GPL-3.0 原样提供。
 
 ---
 
@@ -100,7 +102,7 @@
 ├── assets/                      # RDNA3 ultra-new 同步说明（二进制资产通过 Release 安装包分发）
 ├── prebuilt/                    # 已编译成品（DX12 ASI / REFramework DLL / Vulkan / dlssnr_core.dll）
 ├── verification/                # SHA256 指纹清单 (fingerprints.tsv) 与双卡互操作探针
-├── LICENSE                      # PolyForm Noncommercial 1.0.0 + 上游项目 MIT 协作回馈授权
+├── LICENSE                      # GNU General Public License v3.0 (GPL-3.0) 全文
 └── THIRD_PARTY_NOTICES.md       # 第三方组件与上游致谢声明
 ```
 
@@ -130,11 +132,11 @@
 
 ### 方式 A：图形安装器 + 完整单包 / 四分包一键整合（推荐）
 
-**从 1.1.1 或更早版本升级需要本次新版底包。** 推荐下载 [1.2.0 完整包（398.52 MiB）](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.2.0/2RadeonNR-1.2.0-Full.zip)，只解压外层 ZIP。也可以按上表选择 [编号分包及脚本](CHANGELOG-1.2.0.md#下载与安装)。
+**从 1.2.1 或更早版本升级建议下载完整包。** 推荐下载 [1.2.3 完整包（377.86 MiB）](https://github.com/kagennotsuki/2RadeonNR/releases/download/1.2.3/2RadeonNR-1.2.3-Full.zip)，只解压外层 ZIP。也可以按上表选择编号分包及 `2RadeonNR-OneClick-Extract.cmd`（详见 [CHANGELOG-1.2.3.md](CHANGELOG-1.2.3.md)）。
 
 关闭游戏和旧安装器，将所需编号 ZIP 和 `2RadeonNR-OneClick-Extract.cmd` 放到同一空文件夹，双击脚本。确认版本和路线后按回车打开安装器。
 
-后续可点击「热更新」选择完整 ZIP 或按住 Ctrl 多选匹配的分包。脚本和安装器都先写临时文件，校验后再改名。**热更新只替换安装器目录中的组件，重启后还需对每个游戏执行「预览并安装」。**
+后续升级可点击「热更新」选择**单个文件级增量热更新包（自 `1.2.3 → 1.2.4+` 原生支持）**、完整 ZIP，或按住 Ctrl 多选匹配的分包。脚本和安装器都先写临时文件，校验后再改名。**热更新只替换安装器目录中的组件，重启后还需对每个游戏执行「预览并安装」。**
 
 #### 安装步骤
 
@@ -243,19 +245,25 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_vulkan_worker.ps1 -Vulk
 
 | 文件 | 大小 (Bytes) | SHA256 |
 |---|---:|---|
-| `prebuilt/dlssnr_core.dll` | `9,136,638` | `EFFFFD46B772675987566628B3A40964DE2EE40EB617B8AFEAC919E27CCFFF4B` |
+| `prebuilt/dlssnr_core.dll` | `9,130,848` | `08829CE23C5BEC653092096680BEDF91C16BD7ADCCA4B761575EEEB4A6FD7C22` |
 | `prebuilt/dx11/2radeonnr_dx11.asi` | `419,328` | `1CDC1BED4E08987D9BFF687D9C0BB88AA912AA51679CDBEC3DB59897F81D9F46` |
-| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `9,669,120` | `8964661D4F49A1B23C8F6EF545D4A672F39D605DA86F2CE0F764E2FD6C7E5E9E` |
-| `prebuilt/re-otterrr/nvngx_dlssd.dll` | `2,746,075` | `1AAF12A259CB76264B2D632EBC9ED870F675C47AEBF3843EBDA3061DCA76DD9F` |
-| `prebuilt/reframework/plugins/2radeonnr.dll` | `9,669,120` | `8964661D4F49A1B23C8F6EF545D4A672F39D605DA86F2CE0F764E2FD6C7E5E9E` |
-| `prebuilt/vulkan/2radeonnr_vk.asi` | `584,192` | `A428BD83BE91EDDEB7012952C6921B359DDA00E170856C74311D81BAF6A08031` |
-| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `9,424,896` | `04520C26ED79D1D981C2F61E25AC08B6252C134E28555E48B6663F7C21DCC66A` |
+| `prebuilt/OptiScaler/plugins/2radeonnr.asi` | `11,436,032` | `9FEB2BF6405E49AE87B2E468FE1EB4118F9B42A3F487635CA62C8BEC9F0DB5F9` |
+| `prebuilt/re-otterrr/nvngx_dlssd.dll` | `3,084,869` | `43CC83241776190FFC7905A60DE8DB85B633EB2D42A39069F7B98072363C6EE2` |
+| `prebuilt/reframework/plugins/2radeonnr.dll` | `11,436,032` | `9FEB2BF6405E49AE87B2E468FE1EB4118F9B42A3F487635CA62C8BEC9F0DB5F9` |
+| `prebuilt/vulkan/2radeonnr_vk.asi` | `584,192` | `7B9B0C893E7FD2C81144E4B23112565239E04E131CB093229F2E5F177D354E11` |
+| `prebuilt/vulkan/2radeonnr_vulkan_worker.dll` | `11,189,760` | `8C4333D8BD25F2868F1376B648F63F876458172A26243EC6CCD543582AB62899` |
+| `prebuilt/nvidia/nr_engine.dll` | `812,032` | `B3DEB24D169DA4639485F2A2A97DFA869B399A27A00D2DEE86FFEC6EDCB622A4` |
+| `prebuilt/nvidia/nr_kernels_kit.exe` | `788,992` | `0A00DD43428A67C637494666877CB8DBA17FA020CD93031A21310AB71F782B0D` |
 
 ---
 
-## 项目许可与协作授权 / License & Upstream Collaboration Grant
+## 项目许可与对应源码 / License & Corresponding Source
 
-- 本仓库原创源码、适配层与配置默认采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 发布：**允许个人学习、研究、修改与非商业使用；禁止任何形式的商业倒卖、付费整合包或收费代装。**
-- **[No Claude 附加条款](LICENSE#2radeonnr-no-claude-addendum)**仅适用于项目有权按此条款授权的原创部分。按默认许可使用这些内容的开发者，不得将其交给 Claude、Claude Code 或其他 Anthropic 服务处理，包括工具自动发送的代码片段或上下文。
-- **上游双向协作特别授权**：为便于技术交流与上游回馈，作者 `kagennotsuki` 在 [`LICENSE`](LICENSE) 中明确向 **[mochizuki0323 / DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)** 与 **[TheAutomatic / dlss-5-amd-project](https://github.com/TheAutomatic/dlss-5-amd-project)** 的维护者与官方仓库额外授予 **MIT License** 权限，可直接复用、适配或向上游合入本仓库中的原创代码与补丁。
-- 仓库内包含的第三方代码（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`、`dlssg-to-xefg` GPL-3.0 移植模块、`D-PhoebeFOX / CameraFilters v4.1.2`）及外部运行依赖（`OptiScaler`、`RedOtter / OtterRR`、`OpenNR`、`REFramework`、`DLSSNR-AMD`、`Neural-coprocessor`、`janblade / OptiScaler-F5-DLSSNR-Multipass` 转发器）均遵循其原有协议，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **主作品许可（GPL-3.0）**：由于本项目主插件、副卡工作进程及修改版宿主包含或基于 GPL-3.0 组件（包括 `FakeMichau/dlssg-to-xefg`、`Coldwood1026/OptiScalerDp4aUnlock`、`OptiScaler` 宿主补丁、`janblade` 转发器等），本项目的 GPL 组合作品——包括主插件（`2radeonnr.asi`、`2radeonnr.dll`）、Vulkan 副卡工作进程（`2radeonnr_vulkan_worker.dll`）、`src/optiscaler_host/` 宿主补丁及由其编译的修改版 `OptiScaler.dll`、安装器源码与打包脚本——统一按 **[GNU GPL-3.0](LICENSE)**（`GPL-3.0-only`）授权。按 GPL 第 4、10 条，任何接收者均享有 GPL 赋予的使用、修改与再分发权利；本项目不再对 GPL 组合作品附加非商业限制或特定 AI 服务排除条款。
+- **官方免费与防倒卖标注**：本软件官方发布版本完全免费，收费买到请立即退款。部分代码与构建成果使用了 TheAutomatic 的贡献；上述免费与反倒卖内容属于来源和作者立场标注，不构成对 GPL-3.0 权利的限制。
+- **TheAutomatic 特别许可与第三方许可边界**：
+  - `TheAutomatic/DLSSNR-AMD` 分支的 m9/m4 指定修改及 RE 版 OtterRR 修改版 `nvngx_dlssd.dll` 中属于 TheAutomatic 的部分，依据特别许可纳入 GPL-3.0 组合使用；对话原话摘录、执行解释与离线凭证指纹见 [`Licenses/TheAutomatic-Permission.md`](Licenses/TheAutomatic-Permission.md)。（在研 `012m6` 核心及第三方作者 `sbliuyongxin` 提交 `b214bfc3` 的发布前边界见该文件说明。）
+  - 未修改、作为独立组件原样分发的第三方 PolyForm 内容（如未修改的独立 `OtterRR.asi`、参数预设包、上游列为 PolyForm 的预编译记录等）仍按 **PolyForm Noncommercial 1.0.0** 提供，完整附原许可与全部 `Required Notice:`；按 GPL 第 5 条属于独立聚合作品时，本包整体许可不会限制其中 GPL-3.0 组件的接收者权利。
+  - MIT、BSD、Apache-2.0 组件（`Dear ImGui`、`MinHook`、`OptiScaler Plugin SDK`、mochizuki 原版 `DLSSNR-AMD`、CameraFilters 等）保留各自版权声明与许可文本；Intel XeSS 头文件与运行库、AMD 二进制库等遵循其各自许可证。逐项说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **对应源码（Corresponding Source，GPL 第 1、6 条）**：在通过网络提供 GPL-3.0 二进制下载的同一发布页面（或紧随其后的明确指引位置），同步提供等价获取方式的机器可读对应源码包（含编译脚本、宿主补丁与固定版本的子模块信息；仅链接上游仓库首页不足以替代修改版宿主或本组合作品的对应源码）。详细源码对应关系与第三方声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **历史版本与既往授权**：原 `LICENSE` 中的 PolyForm Noncommercial 与 No Claude 附加条款不再适用于后续按 GPLv3 发布的版本；历史版本已合法授予接收者的许可及此前向特定上游作出的 MIT 合作回馈授权，按各自原有约定继续有效，不因本次换证而追溯撤销。

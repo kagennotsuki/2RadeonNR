@@ -1,4 +1,5 @@
 #include "ngx_nvidia_backend.h"
+#include "f5_engine/f5_engine_adapter.h"
 #include "nr_r3_trace.h"
 #include <cstdio>
 #include "nr_ngx_param.h"
@@ -157,6 +158,17 @@ void Session::bind(ID3D12Device* device,fs::path runtime,fs::path cache){
     }
     floatSlot=discoverFloatSlot(fw,caps);
     RealNvapi::TrackModule(loadPrivateModel(model,trace));
+    try{
+        void* driverQuery=nullptr;
+        if(auto nvapi=RealNvapi::RealNvapiHandle())
+            driverQuery=reinterpret_cast<void*>(GetProcAddress(nvapi,"nvapi_QueryInterface"));
+        const DlssNr::EngineRouter::Forwarder forwarder{create,eval,release,error};
+        f5=F5Engine::Route::Open(root,root.parent_path()/L"2radeonnr.backend.ini",dev,forwarder,
+                                 hasDualModels(model),driverQuery,trace,&RealNvapi::TrackModule);
+    }catch(const std::exception& e){
+        f5=nullptr;
+        if(trace) trace((std::string("F5 optional path disabled: ")+e.what()).c_str());
+    }
     if(trace){
         const auto luid=dev->GetAdapterLuid();
         char msg[100];
@@ -225,12 +237,65 @@ Feature Session::make(Cmd cmd,U w,U h,Controls c,ModelPreset preset){
     printf("intensity requested=%f get=%08X actual=%f\n",c.intensity,unsigned(rc),value);
     return {handle,w,h,c,preset};
 }
+Feature Session::makeCandidate(Cmd cmd,U workW,U workH,U capacityW,U capacityH,Controls c,ModelPreset preset){
+    if(!f5) return make(cmd,capacityW,capacityH,c,preset);
+    if(!caps) throw std::runtime_error("NGX not bound");
+    RealNvapi::Scope realNvapiScope;
+    U createdW=0,createdH=0;
+    NrR3::log("nv.f5.create.begin work=%ux%u capacity=%ux%u",workW,workH,capacityW,capacityH);
+    auto handle=f5->Create(model.c_str(),data.c_str(),dev,cmd,caps,workW,workH,int(preset),
+                           c.intensity,c.style,c.structure,c.tone,c.skin,c.mask,0,
+                           capacityW,capacityH,createdW,createdH);
+    if(!handle){
+        const auto msg=f5->LastError();
+        throw std::runtime_error(msg.empty()?"F5 and forwarder create failed":msg);
+    }
+    const bool engine=f5->Owns(handle);
+    const bool createOk=engine || *lastCreate==1;
+    NrR3::log("nv.f5.create.end handle=%p engine=%d created=%ux%u rc=%x",handle,int(engine),createdW,createdH,unsigned(*lastCreate));
+    return {handle,createdW,createdH,c,preset,0,0,createOk,f5->ConfigGen()};
+}
+bool Session::standalone(const Feature& f){
+    return f5 && f.handle && f5->Owns(f.handle);
+}
+bool Session::routeStandalone(int preset){
+    return f5 && f5->PassRunsOnEngine(unsigned(preset));
+}
+bool Session::hasPendingF5Switch() const {
+    return f5 && f5->HasPendingSwitch();
+}
+bool Session::hasLiveF5Features() const {
+    return f5 && f5->HasLiveEngineFeatures();
+}
+bool Session::applyPendingF5Switch() {
+    return f5 && f5->ApplyPendingOnWorker();
+}
+std::uint64_t Session::f5ConfigGen() const {
+    return f5 ? f5->ConfigGen() : 0;
+}
+bool Session::canRecord(const Feature& f,U w,U h) const {
+    if(!f.handle || !f.createOk || !w || !h) return false;
+    if(f5 && f5->Owns(f.handle)) return w==f.w && h==f.h;
+    return w<=f.w && h<=f.h;
+}
 void Session::record(Cmd cmd,const Feature& f,Res color,Res motion,Res depth,Res output,bool reset,bool inverted,float sx,float sy){
     RealNvapi::Scope realNvapiScope;
     const bool fixed=!f.workW && !f.workH;
     const U w=fixed?f.w:f.workW, h=fixed?f.h:f.workH;
-    if(!w || !h || w>f.w || h>f.h) throw std::runtime_error("NR evaluation outside feature capacity");
+    if(!f.createOk) throw std::runtime_error("Feature 18 create failed");
+    if(f5 && f5->Owns(f.handle)){
+        if(w!=f.w || h!=f.h) throw std::runtime_error("F5 evaluation size differs from feature size");
+    }else if(!w || !h || w>f.w || h>f.h) throw std::runtime_error("NR evaluation outside feature capacity");
     const auto& c=f.controls;
+    if(f5){
+        const int rc=f5->Evaluate(cmd,f.handle,caps,color,depth,motion,output,w,h,w,h,w,h,0,0,0,0,
+                                  inverted,reset,c.intensity,c.style,c.structure,c.tone,c.skin,c.mask,sx,sy);
+        if(rc!=1){
+            const auto msg=f5->LastError();
+            throw std::runtime_error(msg.empty()?"F5 or forwarder evaluate failed":msg);
+        }
+        return;
+    }
     int rc=eval(cmd,f.handle,caps,color,depth,motion,output,w,h,w,h,w,h,0,0,0,0,inverted,reset,
                 c.intensity,c.style,c.structure,c.tone,c.skin,c.mask,sx,sy);
     if(rc!=1 && error()) printf("Forwarder: %s\n",error());
@@ -240,9 +305,13 @@ void Session::retire(Feature& f){
     RealNvapi::Scope realNvapiScope;
     if(f.handle) {
         NrR3::log("nv.release.begin handle=%p net=%ux%u",f.handle,f.w,f.h);
-        release(f.handle);
+        if(f5) f5->Release(f.handle);
+        else release(f.handle);
         NrR3::log("nv.release.end");
     }
     f={};
+}
+void Session::collect(){
+    if(f5) f5->Collect();
 }
 }

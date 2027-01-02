@@ -39,9 +39,13 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("--version", required=True)
     p.add_argument("--code", required=True, type=int)
+    p.add_argument("--min-code", default=0, type=int)
+    p.add_argument("--min-version", default="")
     p.add_argument("--bases", nargs=3, required=True)
     a = p.parse_args()
-    if not re.fullmatch(r"[\w.-]+", a.version) or a.code <= 0 or not all(
+    if not re.fullmatch(r"[\w.-]+", a.version) or a.code <= 0 or a.min_code < 0 or a.min_code > a.code or (
+        a.min_version and not re.fullmatch(r"[\w.-]+", a.min_version)
+    ) or not all(
         re.fullmatch(r"\d+(\.\d+){0,3}", v) for v in a.bases
     ):
         p.error("Invalid release identifiers")
@@ -73,6 +77,10 @@ def main():
         inventory[str(i)][name] = h
     manifest = dict(SchemaVersion=2, Part=0, AppVersion=a.version, AppVersionCode=a.code,
                     MinBaseVersion=versions, Parts=inventory)
+    if a.min_code > 0:
+        manifest["MinAppVersionCode"] = a.min_code
+    if a.min_version:
+        manifest["MinAppVersion"] = a.min_version
     (app / MARKERS[0]).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf8")
     files[MARKERS[0]] = 0
     names = [out / f"2RadeonNR-{i}-{label}-{a.version if not i else 'base'+versions[str(i)]}.zip"

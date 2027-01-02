@@ -1,8 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 #pragma once
 
 #include <d3d12.h>
 
 #include <cstdint>
+#include <mutex>
 
 // Runs the two hottest layers of XeFG's default network on int8 wave matrices on native D3D12: XeFG's shaders for
 // them are replaced by the dll's own when libxess_fg creates them, same output bits. Two ways to reach the matrix units:
@@ -115,8 +123,26 @@ namespace WaveMatrix
 
 	// Whether AMD's driver extension answers for device, which spoofing the DXGI adapter doesn't change
 	bool HasAmdExtension(ID3D12Device* device);
+	bool IsRdna4(ID3D12Device* device);
+	bool TestedAcoLayout(ID3D12Device* device, AmdLayout expected);
 
-	// Which shaders the pipelines XeFG creates from now on get, for frames of width x height: some LinAlg layers are
-	// only faster than XeFG's up to a size
+	// XeFG creates pipelines on its own worker threads and joins them during initialization.
+	// Only initialization callers serialize. The device hooks never take this lock.
+	class Scope
+	{
+	public:
+		Scope(ID3D12Device* device, Path path, uint32_t width, uint32_t height);
+		~Scope();
+		Scope(const Scope&) = delete;
+		Scope& operator=(const Scope&) = delete;
+
+	private:
+		std::unique_lock<std::recursive_mutex> guard;
+		ID3D12Device* previousDevice;
+		Path previousPath;
+		uint64_t previousPixels;
+	};
+
+	// Legacy configuration entry point. Does not authorize interception outside Scope.
 	void Use(Path path, uint32_t width, uint32_t height);
 } // namespace WaveMatrix

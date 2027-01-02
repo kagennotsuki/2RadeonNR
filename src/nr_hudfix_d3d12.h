@@ -1,6 +1,12 @@
 #pragma once
-// Self-contained D3D12 compute pipeline porting upstream TheAutomatic/DLSSNR-AMD
-// windows/shaders/hudfix/hudfix.comp line-by-line to HLSL CS 5.0.
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 mochizuki0323 (MIT base shader logic, hudfix.comp)
+// Copyright (c) 2026 TheAutomatic (hudfix.comp preload/mode-5/ShowMask logic used under special permission)
+// Modifications Copyright (C) 2026-2027 kagennotsuki
+// Distributed as part of 2RadeonNR under GPL-3.0-only; full license text in repository root LICENSE.
+// Special permission record: Licenses/TheAutomatic-Permission.md
+// Self-contained D3D12 compute pipeline porting mochizuki0323/DLSSNR-AMD MIT hudfix.comp (94190508)
+// plus the cited TheAutomatic hudfix.comp delta to HLSL CS 5.0.
 //
 // Formula (NVIDIA DLSSNR.UICorrection / RenoDX prefg_compose.cs_5_1.hlsl):
 //     Final = Back + (1 - alpha) * (Enhanced - Hudless)

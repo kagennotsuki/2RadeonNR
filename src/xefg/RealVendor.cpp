@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 FakeMichau and dlssg-to-xefg contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 dlssg-to-xefg code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR cross-GPU NR and secondary-GPU XeFG integration (2026-2027).
+
 #include "RealVendor.h"
 #include "D3D12OnVk.h"
 #include "Log.h"
@@ -36,6 +43,7 @@ namespace
 	std::atomic<size_t> originalCount = 0;
 	std::mutex installMutex;
 	thread_local int scopeDepth = 0;
+	thread_local LUID scopeLuid{};
 	const bool disabled = [] {
 		char setting[8]{};
 		return GetEnvironmentVariableA("DLSSG_TO_XEFG_REAL_VENDOR", setting, sizeof(setting)) && setting[0] == '0';
@@ -69,7 +77,7 @@ namespace
 	{
 		HRESULT hr = original(self, desc);
 
-		if (SUCCEEDED(hr))
+		if (SUCCEEDED(hr) && desc->AdapterLuid.LowPart == scopeLuid.LowPart && desc->AdapterLuid.HighPart == scopeLuid.HighPart)
 			desc->VendorId = AmdVendorId;
 
 		return hr;
@@ -162,6 +170,8 @@ RealVendor::Scope::Scope(ID3D12Device* device)
 	std::call_once(logged, [] { Log::Info("XeFG is shown the AMD adapter (VendorId 0x1002), whatever the game sees"); });
 
 	Install(device);
+	previousLuid = scopeLuid;
+	scopeLuid = device->GetAdapterLuid();
 	scopeDepth++;
 	active = true;
 }
@@ -169,5 +179,8 @@ RealVendor::Scope::Scope(ID3D12Device* device)
 RealVendor::Scope::~Scope()
 {
 	if (active)
+	{
+		scopeLuid = previousLuid;
 		scopeDepth--;
+	}
 }

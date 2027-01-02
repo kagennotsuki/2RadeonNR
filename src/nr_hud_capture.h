@@ -1,5 +1,9 @@
 #pragma once
-// Ported verbatim from upstream TheAutomatic/DLSSNR-AMD (011-dev) windows/src/pe/nr_hud_capture.hpp.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 mochizuki0323 (DLSSNR-AMD MIT License; full text in Licenses/DLSSNR-AMD-MIT-LICENSE.txt)
+// 2RadeonNR adaptations copyright (C) 2026-2027 kagennotsuki.
+// Ported from mochizuki0323/DLSSNR-AMD (MIT) commit 94190508 windows/src/pe/nr_hud_capture.hpp
+// (byte-identical upstream header also present in TheAutomatic/DLSSNR-AMD 011-dev).
 // HUD FIX's capture ([HudFix] Captured; Auto's first choice): where the game starts drawing its HUD over the finished
 // scene, the rules both routes follow.
 // The game's writes on its back buffers are followed. A scene write: a copy, resolve or upload over the whole buffer, a

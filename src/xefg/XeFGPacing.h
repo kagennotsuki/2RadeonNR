@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions copyright (C) 2026 Coldwood1026 / OptiScalerDp4aUnlock contributors
+// 2RadeonNR modifications copyright (C) 2026-2027 kagennotsuki
+// Based on GPL-3.0 XeFGPacing code; distributed under GNU GPL version 3 (GPL-3.0-only)
+// with NO warranty. Full license text: repository root LICENSE (Licenses/GPL-3.0.txt).
+// Modified for 2RadeonNR secondary-GPU XeFG pacing (2026-2027).
+
 #pragma once
 // Adapted from Coldwood1026/OptiScalerDp4aUnlock (GPL-3.0), OptiScaler/proxies/XeFGPacing.h.
 // Wakes up and repairs Intel libxess_fg.dll (1.3.1.78, TimeDateStamp 0x69CB0F4D) own internal

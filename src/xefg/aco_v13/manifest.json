@@ -1,0 +1,362 @@
+{
+  "upstream": "https://github.com/Overclockers/XeFG-Native-ACO",
+  "tag": "v13-preview",
+  "revision": "e78670836a2c741289e3fa1cc2220d8567c341e5",
+  "license": "GPL-3.0",
+  "resources": [
+    {
+      "id": 501,
+      "file": "common/network-root.dxil",
+      "source": "experiments/native-aco/network-root.dxil",
+      "sha256": "0de35fb51a322500a37d0ab47408f1fc897d954a33df34db99a58da2032b0277"
+    },
+    {
+      "id": 505,
+      "file": "gfx1201/coarse-down.elf",
+      "source": "experiments/native-aco/elf/coarse-down.elf",
+      "sha256": "81bfcc0b8f7d7d463fbac94bf08fd1fa8222df1cad4d55979489d29d1ae0b567"
+    },
+    {
+      "id": 530,
+      "file": "gfx1201/weights-10.elf",
+      "source": "experiments/native-aco/elf/weights-10.elf",
+      "sha256": "0f7b577795c72955fdf737abc109bd86521578b5a175c4084b36819cf5b387a9"
+    },
+    {
+      "id": 531,
+      "file": "gfx1201/weights-11.elf",
+      "source": "experiments/native-aco/elf/weights-11.elf",
+      "sha256": "4a49beed0752ff129c45811bd285766b9852a6b320257d966eb47f0b5cf369fe"
+    },
+    {
+      "id": 532,
+      "file": "gfx1201/weights-12.elf",
+      "source": "experiments/native-aco/elf/weights-12.elf",
+      "sha256": "6c08a0e51fd90798f4727d278b878a7dc493d63ea1a90782cf6650d51e3dbfd5"
+    },
+    {
+      "id": 533,
+      "file": "gfx1201/weights-13.elf",
+      "source": "experiments/native-aco/elf/weights-13.elf",
+      "sha256": "d32e58e58912d11420a4ef1a17a254568d276fdda0921c3a2341eb09e153139b"
+    },
+    {
+      "id": 534,
+      "file": "gfx1201/weights-14.elf",
+      "source": "experiments/native-aco/elf/weights-14.elf",
+      "sha256": "656b3cd36b77312299d008177c14fa87edf36ef489c00bca47d76437ee1be69b"
+    },
+    {
+      "id": 535,
+      "file": "gfx1201/weights-15.elf",
+      "source": "experiments/native-aco/elf/weights-15.elf",
+      "sha256": "5e69f26098090555dc418d4dd4e6bf4b5eb524663072a763d307b81da53aead9"
+    },
+    {
+      "id": 536,
+      "file": "gfx1201/weights-16.elf",
+      "source": "experiments/native-aco/elf/weights-16.elf",
+      "sha256": "6e70df2ef30e11a2fafcbb766acef7efab28941e10e13662643233911bf07f1a"
+    },
+    {
+      "id": 537,
+      "file": "gfx1201/weights-17.elf",
+      "source": "experiments/native-aco/elf/weights-17.elf",
+      "sha256": "347b5cc3c4c6ffda865dba0a1fb9330c956fd44e27d9e397433473a796bc7376"
+    },
+    {
+      "id": 541,
+      "file": "gfx1201/coarse-window.elf",
+      "source": "experiments/native-aco/elf/coarse-window.elf",
+      "sha256": "713bc102867c55b2703b811d6dbaef94de4b5b53eeba90e41d7674d2e2c95c69"
+    },
+    {
+      "id": 542,
+      "file": "gfx1201/coarse-reduce.elf",
+      "source": "experiments/native-aco/elf/coarse-reduce.elf",
+      "sha256": "7b8a0d83f86cda28b2200194b756563b39209d9a0b4c6553a4647bfffb8aabc0"
+    },
+    {
+      "id": 610,
+      "file": "gfx1201/row-refine-window.elf",
+      "source": "experiments/native-aco/elf/row-refine-window.elf",
+      "sha256": "1a6b5a2ebe6c9309a1f739b268db2e38e5bf782a3efc5fbbb20e30fe188300b3"
+    },
+    {
+      "id": 611,
+      "file": "gfx1201/row-channel-refine-down.elf",
+      "source": "experiments/native-aco/elf/row-channel-refine-down.elf",
+      "sha256": "af3e77536040e27a7109b4acbebd68580d590c597f9cfb268329753fa9785e5e"
+    },
+    {
+      "id": 612,
+      "file": "gfx1201/row-channel-refine.elf",
+      "source": "experiments/native-aco/elf/row-channel-refine.elf",
+      "sha256": "f2b3e3701a5762e047c71a15631a0545e59f3f4fcb7017f2fb2dfeb9ee14d252"
+    },
+    {
+      "id": 613,
+      "file": "gfx1201/row-head-int.elf",
+      "source": "experiments/native-aco/elf/row-head-int.elf",
+      "sha256": "4fd83f356dfcaf2b6836d09573388963c370ba127905350efb192156d4003264"
+    },
+    {
+      "id": 641,
+      "file": "gfx1201/column-unet-4.elf",
+      "source": "experiments/native-aco/elf/column-unet-4.elf",
+      "sha256": "7131bcd18494fb602fb483a8bbd4ae686ea31b1c6bb4922ec136edaabef9ddf4"
+    },
+    {
+      "id": 642,
+      "file": "gfx1201/column-unet-6.elf",
+      "source": "experiments/native-aco/elf/column-unet-6.elf",
+      "sha256": "fcf13c605d01f9cb9de73fb4f0830f455d69b40694f797da15812dcd2cf0b17c"
+    },
+    {
+      "id": 643,
+      "file": "gfx1201/column-unet-8.elf",
+      "source": "experiments/native-aco/elf/column-unet-8.elf",
+      "sha256": "faeaabb2c3589babbe938aa453407a96a26a33095f555770a6e990ce4f73340a"
+    },
+    {
+      "id": 644,
+      "file": "gfx1201/column-unet-10.elf",
+      "source": "experiments/native-aco/elf/column-unet-10.elf",
+      "sha256": "b70a787a14125ee5881bcb09ee6cbf1e815a63757894633daeedabd2ebb5e3d5"
+    },
+    {
+      "id": 645,
+      "file": "gfx1201/column-window-0.elf",
+      "source": "experiments/native-aco/elf/column-window-0.elf",
+      "sha256": "d3d61798d90a08734096193640ab791bf23f323d80ded1887a9a778de2cd9d14"
+    },
+    {
+      "id": 646,
+      "file": "gfx1201/column-window-1.elf",
+      "source": "experiments/native-aco/elf/column-window-1.elf",
+      "sha256": "3e9ee3071f9afbbeeae60449ac53a01f6925d41dd206edd83097c4bb30ba72d0"
+    },
+    {
+      "id": 647,
+      "file": "gfx1201/column-window-2.elf",
+      "source": "experiments/native-aco/elf/column-window-2.elf",
+      "sha256": "6ff65689a870d5a0b7008fb7acdf4b41fb6e3731b8e41b34f51a1380bad817c0"
+    },
+    {
+      "id": 648,
+      "file": "gfx1201/column-window-3.elf",
+      "source": "experiments/native-aco/elf/column-window-3.elf",
+      "sha256": "85803a727bde0a95489f1d3b36eeccbb36556ef7c2b3f13145f23a17b09c3773"
+    },
+    {
+      "id": 653,
+      "file": "gfx1201/column-coarse.elf",
+      "source": "experiments/native-aco/elf/column-coarse.elf",
+      "sha256": "f9b2fb1771d57bf76a271764af73538a5898a86524a57e5ec0c62d65e6ccd1ba"
+    },
+    {
+      "id": 669,
+      "file": "gfx1201/decoder-padded-5.elf",
+      "source": "experiments/native-aco/elf/decoder-padded-5.elf",
+      "sha256": "dfc7fb03b046444f0b308d97211809424a3de63a4e96f3f20504eb4c3c5b2498"
+    },
+    {
+      "id": 670,
+      "file": "gfx1201/decoder-padded-7.elf",
+      "source": "experiments/native-aco/elf/decoder-padded-7.elf",
+      "sha256": "bc3a58033d3bfb2714c9306df67b92cd151dcab7b274b8d7e593316c71c4338e"
+    },
+    {
+      "id": 671,
+      "file": "gfx1201/decoder-padded-9.elf",
+      "source": "experiments/native-aco/elf/decoder-padded-9.elf",
+      "sha256": "4eefbebe4355c62454bc18c1d9f625be932c12e718ac2e1b2ba07d51312fba1a"
+    },
+    {
+      "id": 740,
+      "file": "gfx1201/clear-splat-view.elf",
+      "source": "experiments/native-aco/elf/clear-splat-view.elf",
+      "sha256": "bcc584510473168ec4f14a8405bd148bcba3ecb71e76deab4d275ba9bae50bbc"
+    },
+    {
+      "id": 792,
+      "file": "gfx1201/matrix-selftest.elf",
+      "source": "experiments/native-aco/elf/matrix-selftest.elf",
+      "sha256": "c432d08c08dded86254487a8567f12545f1ee484d33b347166326c64b05ca40d"
+    },
+    {
+      "id": 1505,
+      "file": "gfx1100/505.elf",
+      "source": "experiments/native-aco/rdna3/elf/505.elf",
+      "sha256": "c92754b7cc4af59dfae7b89d3cd46cab0f2fb00482f5a7718ba2bc9a28876dbd"
+    },
+    {
+      "id": 1530,
+      "file": "gfx1100/530.elf",
+      "source": "experiments/native-aco/rdna3/elf/530.elf",
+      "sha256": "ae8b23068a6dc89105b7e55998a3d5122f8d237ebd16dd8ee1d73c977e3c61f0"
+    },
+    {
+      "id": 1531,
+      "file": "gfx1100/531.elf",
+      "source": "experiments/native-aco/rdna3/elf/531.elf",
+      "sha256": "57b7c8c43bf04a0ae86b68495828609111e36d4c6a9086ab43dd7bded7b827bc"
+    },
+    {
+      "id": 1532,
+      "file": "gfx1100/532.elf",
+      "source": "experiments/native-aco/rdna3/elf/532.elf",
+      "sha256": "6c323ee34845ed98cbccbe770ab863772bcf4c24f094c0da847de0c10d53b59c"
+    },
+    {
+      "id": 1533,
+      "file": "gfx1100/533.elf",
+      "source": "experiments/native-aco/rdna3/elf/533.elf",
+      "sha256": "aaa320d8f4814809cf0daeec0e8db1cb6167f36106c3a6ce057e9f39e2461a93"
+    },
+    {
+      "id": 1534,
+      "file": "gfx1100/534.elf",
+      "source": "experiments/native-aco/rdna3/elf/534.elf",
+      "sha256": "128230d9d58b089bc23217155415434f8a35708ca9f807da926b0d032dc111fb"
+    },
+    {
+      "id": 1535,
+      "file": "gfx1100/535.elf",
+      "source": "experiments/native-aco/rdna3/elf/535.elf",
+      "sha256": "a53b49e117fb855d28fad4d82ea1cd167afa1255e6ec32b905a68a9a4f7e4fee"
+    },
+    {
+      "id": 1536,
+      "file": "gfx1100/536.elf",
+      "source": "experiments/native-aco/rdna3/elf/536.elf",
+      "sha256": "931ccfc75a91fe5dc22665a883cc5d7497aa92f7310af789824a6288d53fe814"
+    },
+    {
+      "id": 1537,
+      "file": "gfx1100/537.elf",
+      "source": "experiments/native-aco/rdna3/elf/537.elf",
+      "sha256": "3e2eef6e5e42d500bab7a8ebef80ad3455d23c41089a27aba01193f98cbb41e4"
+    },
+    {
+      "id": 1541,
+      "file": "gfx1100/541.elf",
+      "source": "experiments/native-aco/rdna3/elf/541.elf",
+      "sha256": "f55ede0feefea2612b8afc258f19b97891d1b922f7b27e72b4ae561bfce34d15"
+    },
+    {
+      "id": 1542,
+      "file": "gfx1100/542.elf",
+      "source": "experiments/native-aco/rdna3/elf/542.elf",
+      "sha256": "7583f04a6dbadc61d851e58cf4a9bc2813540f1f0104a1c63998dd62fae68543"
+    },
+    {
+      "id": 1610,
+      "file": "gfx1100/610.elf",
+      "source": "experiments/native-aco/rdna3/elf/610.elf",
+      "sha256": "e09674f8f0d7ead84e7745d80d73a227a4a49c2373125ff3167639b9e3eb6bc5"
+    },
+    {
+      "id": 1611,
+      "file": "gfx1100/611.elf",
+      "source": "experiments/native-aco/rdna3/elf/611.elf",
+      "sha256": "33789c71e902c2e6193a40046c2926b074968808ba293a0911f2eac019652681"
+    },
+    {
+      "id": 1612,
+      "file": "gfx1100/612.elf",
+      "source": "experiments/native-aco/rdna3/elf/612.elf",
+      "sha256": "319f0cc299e50ad3a747a3dce12e24fed66d477cde6bfe40cbb2cbc3f68c0e62"
+    },
+    {
+      "id": 1613,
+      "file": "gfx1100/613.elf",
+      "source": "experiments/native-aco/rdna3/elf/613.elf",
+      "sha256": "77b6022809f691b1832f2e312339b858990c835018f669480c6b1e969fa7ec4b"
+    },
+    {
+      "id": 1641,
+      "file": "gfx1100/641.elf",
+      "source": "experiments/native-aco/rdna3/elf/641.elf",
+      "sha256": "375ae089fb10392c112a5ad28b873adf0fd10a2f75cbce17383834962c9ed534"
+    },
+    {
+      "id": 1642,
+      "file": "gfx1100/642.elf",
+      "source": "experiments/native-aco/rdna3/elf/642.elf",
+      "sha256": "581c61d3ea7362ff65e9238df5a556ec80027f7f7aa1fe86fb1b345696581c1d"
+    },
+    {
+      "id": 1643,
+      "file": "gfx1100/643.elf",
+      "source": "experiments/native-aco/rdna3/elf/643.elf",
+      "sha256": "a0d3c691413373270a6cd8b0fa18ad3c707d46a2e685fc4c1669b96be9eef41d"
+    },
+    {
+      "id": 1644,
+      "file": "gfx1100/644.elf",
+      "source": "experiments/native-aco/rdna3/elf/644.elf",
+      "sha256": "e244c8f3fa98da5e6bb1dd676f78c3ef2c6c384f7d86e4b6be473b998e09962a"
+    },
+    {
+      "id": 1645,
+      "file": "gfx1100/645.elf",
+      "source": "experiments/native-aco/rdna3/elf/645.elf",
+      "sha256": "d73a6c8e4090827f7875f699a9d8b388ff3b081507f9ecff6bc9f12a7289d555"
+    },
+    {
+      "id": 1646,
+      "file": "gfx1100/646.elf",
+      "source": "experiments/native-aco/rdna3/elf/646.elf",
+      "sha256": "3ea809e460681b66d8fe0ec11f921efc0a068ed10557123ad0b5c5787d16aac2"
+    },
+    {
+      "id": 1647,
+      "file": "gfx1100/647.elf",
+      "source": "experiments/native-aco/rdna3/elf/647.elf",
+      "sha256": "b7c1c37262d34227499674348771484cb52ccee0932e0f6104a64204304a4498"
+    },
+    {
+      "id": 1648,
+      "file": "gfx1100/648.elf",
+      "source": "experiments/native-aco/rdna3/elf/648.elf",
+      "sha256": "5f54215cfc5ed7f4039258c9e0879c9e1b410b838b86f05d32b263412402e461"
+    },
+    {
+      "id": 1653,
+      "file": "gfx1100/653.elf",
+      "source": "experiments/native-aco/rdna3/elf/653.elf",
+      "sha256": "219e1457d7509900cef8b11546364b3c34b77a2c96f1f282055289385f639bc7"
+    },
+    {
+      "id": 1669,
+      "file": "gfx1100/669.elf",
+      "source": "experiments/native-aco/rdna3/elf/669.elf",
+      "sha256": "b35b7dc4b30befb5809468c34d14ba66bfc6619725f36f72c639545417d87d50"
+    },
+    {
+      "id": 1670,
+      "file": "gfx1100/670.elf",
+      "source": "experiments/native-aco/rdna3/elf/670.elf",
+      "sha256": "5bf888aa839e703bdde4303acd562dcf2b8a7a4cac66723462c9ab1a7fe4696d"
+    },
+    {
+      "id": 1671,
+      "file": "gfx1100/671.elf",
+      "source": "experiments/native-aco/rdna3/elf/671.elf",
+      "sha256": "93ed93bbfc5ca3047f686879a6496bc1551c03fe2839b04e284fd0d7dadf21c8"
+    },
+    {
+      "id": 1740,
+      "file": "gfx1100/740.elf",
+      "source": "experiments/native-aco/rdna3/elf/740.elf",
+      "sha256": "cb64d6b6fe45298f365bccbc2c68b4314a8567cf443291fded8fcd2a5c6f33c0"
+    },
+    {
+      "id": 1792,
+      "file": "gfx1100/792.elf",
+      "source": "experiments/native-aco/rdna3/elf/792.elf",
+      "sha256": "1b4b771a1292c9f8fd944556545cccdd9b97e003e34b80350b41031dba8d2b1e"
+    }
+  ]
+}
